@@ -177,3 +177,103 @@ func TestReceipts(t *testing.T) {
 		t.Fatalf("derived receipt fields wrong: %+v", got)
 	}
 }
+
+// A body or receipts fetched for a block already below the logs window (e.g.
+// by eth_getBlockByNumber with full transactions) must still be pruned.
+func TestPruneLateBody(t *testing.T) {
+	c, err := Open("", params.MergedTestChainConfig, Windows{Headers: 8, Logs: 2, Reorg: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	g := genesis()
+	c.AddHeader(g)
+	blocks := mkChain(g, 20, 'a', true)
+	for _, b := range blocks[:10] {
+		c.AddHeader(b.Header())
+		c.SetHead(b.Hash())
+	}
+	late, inWindow := blocks[4], blocks[9]
+	if late.NumberU64() >= c.LowestBodies() {
+		t.Fatalf("block #%d is inside the logs window (from #%d)", late.NumberU64(), c.LowestBodies())
+	}
+	c.AddBlock(late)
+	r := &types.Receipt{Status: 1, CumulativeGasUsed: 21000, GasUsed: 21000}
+	if err := c.SetReceipts(late.Hash(), types.Receipts{r}); err != nil {
+		t.Fatal(err)
+	}
+	c.AddBlock(inWindow)
+	for _, b := range blocks[10:] {
+		c.AddHeader(b.Header())
+		c.SetHead(b.Hash())
+		if b.NumberU64() == 11 && (c.Body(late.Hash()) != nil || c.HasReceipts(late.Hash())) {
+			t.Fatal("body/receipts stored below the logs window survived the next prune")
+		}
+	}
+	if c.Body(late.Hash()) != nil || c.HasReceipts(late.Hash()) {
+		t.Fatal("body/receipts stored below the logs window never pruned")
+	}
+	if c.Body(inWindow.Hash()) != nil {
+		t.Fatal("body outside logs window retained")
+	}
+}
+
+// A side-chain block's header leaves the window before the logs window
+// passes it, so its body and receipts must go with the header.
+func TestPruneSideBody(t *testing.T) {
+	c, err := Open("", params.MergedTestChainConfig, Windows{Headers: 300, Logs: 8, Reorg: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	g := genesis()
+	c.AddHeader(g)
+	blocks := mkChain(g, 30, 'a', true)
+	side := mkChain(blocks[8].Header(), 1, 's', true)[0]
+	for _, b := range blocks[:10] {
+		c.AddBlock(b)
+		c.SetHead(b.Hash())
+	}
+	c.AddBlock(side)
+	r := &types.Receipt{Status: 1, CumulativeGasUsed: 21000, GasUsed: 21000}
+	if err := c.SetReceipts(side.Hash(), types.Receipts{r}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range blocks[10:] {
+		c.AddHeader(b.Header())
+		c.SetHead(b.Hash())
+	}
+	if c.Header(side.Hash()) != nil {
+		t.Fatal("side header outside reorg window retained")
+	}
+	if c.Body(side.Hash()) != nil || c.HasReceipts(side.Hash()) {
+		t.Fatal("body/receipts of a dropped side block never pruned")
+	}
+}
+
+// Receipts stored before their header is known must not be mistaken for a
+// block below the prune watermark.
+func TestReceiptsBeforeHeader(t *testing.T) {
+	c, err := Open("", params.MergedTestChainConfig, Windows{Headers: 8, Logs: 2, Reorg: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	g := genesis()
+	c.AddHeader(g)
+	blocks := mkChain(g, 12, 'a', true)
+	for _, b := range blocks[:10] {
+		c.AddHeader(b.Header())
+		c.SetHead(b.Hash())
+	}
+	next := blocks[10]
+	r := &types.Receipt{Status: 1, CumulativeGasUsed: 21000, GasUsed: 21000}
+	if err := c.SetReceipts(next.Hash(), types.Receipts{r}); err != nil {
+		t.Fatal(err)
+	}
+	c.AddHeader(next.Header())
+	c.SetHead(next.Hash())
+	if !c.HasReceipts(next.Hash()) {
+		t.Fatal("receipts of the head block pruned because they arrived before its header")
+	}
+}

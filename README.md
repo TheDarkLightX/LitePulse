@@ -40,7 +40,7 @@ estimates, receipts and recent logs, and broadcasts your transactions.
 
 It runs next to an **official, unmodified** PulseChain consensus client
 (lighthouse-pulse; checkpoint sync, JWT Engine API) and gets all execution
-data from the **PulseChain devp2p network**, using the same `eth/68` and `snap/1`
+data from the **PulseChain devp2p network**, using the same `eth/69` and `snap/1`
 protocols go-pulse nodes use to sync each other:
 
 * **No full state on disk.** The accounts, storage slots and contract code a

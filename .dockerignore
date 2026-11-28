@@ -1,8 +1,8 @@
-**/.git
-prysm-pulse
-pulsechain-mainnet
-deploy/data
-deploy/measurements
-go-pulse/build/_workspace
-go-pulse/tests/testdata
+# The pulselite image is built with the repository root as context (for
+# version.json); send only the Go module and the version file.
+*
+!version.json
+!pulselite
 pulselite/bin
+**/*.exe
+**/.git

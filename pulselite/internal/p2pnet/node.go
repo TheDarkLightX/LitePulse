@@ -1,5 +1,5 @@
 // Package p2pnet is a minimal devp2p client for the PulseChain network. It
-// speaks eth/68 (headers, bodies, receipts, transaction broadcast) and snap/1
+// speaks eth/69 or eth/68 (headers, bodies, receipts, transaction broadcast) and snap/1
 // (account/storage range proofs, bytecodes, trie nodes) to ordinary go-pulse
 // peers, so state can be retrieved without any RPC provider.
 //
@@ -10,6 +10,7 @@
 package p2pnet
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -76,12 +78,22 @@ func (ethENR) ENRKey() string { return "eth" }
 // without snap (erigon, reth, some go-pulse versions) are kept only up to
 // maxEthOnly, for history and transaction broadcast. Dropped peers are not
 // redialled or accepted again for evictBan.
+//
+// Timeouts and empty answers to state requests count as strikes too, so
+// peers that never answer are replaced even when no other peer answers
+// either. Those are banned only for silentBan: when every peer goes quiet,
+// the cause may be this node's own connection.
 const (
 	evictStrikes = 3
 	evictIdle    = 2 * time.Minute
 	evictBan     = 30 * time.Minute
+	silentBan    = 5 * time.Minute
 	maxEthOnly   = 4
 )
+
+// errUnexpected marks a response whose message type does not match the
+// request it claims to answer.
+var errUnexpected = errors.New("unexpected response type")
 
 type peer struct {
 	id        string
@@ -96,6 +108,14 @@ type peer struct {
 	fails     atomic.Int32
 	served    atomic.Int64 // unix nano of the last state (snap) response
 	strikes   atomic.Int32 // state requests another peer answered first since then
+	ethVer    atomic.Uint32
+}
+
+// prefersState reports whether state requests should go to this peer before
+// others: it speaks eth/69 (the current go-pulse release) or has served
+// state before.
+func (p *peer) prefersState() bool {
+	return p.ethVer.Load() == eth.ETH69 || p.served.Load() > 0
 }
 
 func (p *peer) lastServed() time.Time {
@@ -103,6 +123,14 @@ func (p *peer) lastServed() time.Time {
 		return time.Unix(0, t)
 	}
 	return p.connected
+}
+
+// penalise slows the peer down in the ordering and benches repeat offenders.
+func (p *peer) penalise(latency time.Duration) {
+	p.latency.Add(int64(latency / time.Microsecond))
+	if f := p.fails.Add(1); f >= 5 {
+		p.benched.Store(time.Now().Add(time.Duration(min(f-4, 6)) * 2 * time.Second).UnixNano())
+	}
 }
 
 func (p *peer) rw(snapProto bool) p2p.MsgReadWriter {
@@ -129,7 +157,24 @@ type Node struct {
 
 	reqID   atomic.Uint64
 	pmu     sync.Mutex
-	pending map[uint64]chan any
+	pending map[uint64]*pendingReq
+
+	good *goodPeers
+}
+
+// pendingReq binds a request ID to the peer it was sent to and to the
+// response message it expects. ch is nil once the requester has abandoned
+// the request, so a late answer from that peer is dropped without penalty.
+type pendingReq struct {
+	peer      string
+	snapProto bool
+	code      uint64
+	ch        chan response
+}
+
+type response struct {
+	v   any
+	err error
 }
 
 // New creates the node (not started).
@@ -156,7 +201,8 @@ func New(cfg Config) (*Node, error) {
 		peers:   make(map[string]*peer),
 		dialMix: enode.NewFairMix(0),
 		evicted: make(map[enode.ID]time.Time),
-		pending: make(map[uint64]chan any),
+		pending: make(map[uint64]*pendingReq),
+		good:    loadGoodPeers(filepath.Join(cfg.DataDir, "good-peers.txt")),
 	}
 	n.srv = &p2p.Server{Config: p2p.Config{
 		PrivateKey:     key,
@@ -168,8 +214,10 @@ func New(cfg Config) (*Node, error) {
 		DiscoveryV4:    true,
 		NodeDatabase:   filepath.Join(cfg.DataDir, "nodes"),
 		Protocols: []p2p.Protocol{
-			{Name: eth.ProtocolName, Version: eth.ETH68, Length: 17, Run: n.runEth,
+			// devp2p runs the highest eth version both sides support.
+			{Name: eth.ProtocolName, Version: eth.ETH69, Length: 18, Run: n.ethRunner(eth.ETH69),
 				DialCandidates: n.dialMix, Attributes: []enr.Entry{&ethENR{ForkID: n.status().ForkID}}},
+			{Name: eth.ProtocolName, Version: eth.ETH68, Length: 17, Run: n.ethRunner(eth.ETH68)},
 			{Name: snap.ProtocolName, Version: snap.SNAP1, Length: 8, Run: n.runSnap},
 		},
 		Logger: log.Root(),
@@ -215,7 +263,12 @@ func (n *Node) Start() error {
 		it := enode.AsyncFilter(d.RandomNodes(), resolve, 16)
 		n.dialMix.AddSource(enode.NewBufferIter(enode.Filter(it, n.dialable), 4))
 	}
-	log.Info("P2P node started", "enode", n.srv.Self().URLv4(), "maxPeers", n.cfg.MaxPeers)
+	// Static peers are dialled right away and redialled whenever they drop.
+	good := n.good.nodes()
+	for _, nd := range good {
+		n.srv.AddPeer(nd)
+	}
+	log.Info("P2P node started", "enode", n.srv.Self().URLv4(), "maxPeers", n.cfg.MaxPeers, "knownStatePeers", len(good))
 	go n.reportLoop()
 	return nil
 }
@@ -231,12 +284,12 @@ func (n *Node) isEvicted(id enode.ID) bool {
 	return time.Now().Before(n.evicted[id])
 }
 
-// ban reports whether id was not banned already.
-func (n *Node) ban(id enode.ID) bool {
+// ban bans id for d and reports whether it was not banned already.
+func (n *Node) ban(id enode.ID, d time.Duration) bool {
 	n.emu.Lock()
 	defer n.emu.Unlock()
 	already := time.Now().Before(n.evicted[id])
-	n.evicted[id] = time.Now().Add(evictBan)
+	n.evicted[id] = time.Now().Add(d)
 	if !already {
 		metrics.P2PEvicted.Inc()
 	}
@@ -257,9 +310,9 @@ func (n *Node) ethOnlyPeers() int {
 	return c
 }
 
-// evict disconnects a peer that does not serve state and bans it for a while.
-func (n *Node) evict(pp *peer) {
-	if !n.ban(pp.p.ID()) {
+// evict disconnects a peer that does not serve state and bans it for d.
+func (n *Node) evict(pp *peer, d time.Duration) {
+	if !n.ban(pp.p.ID(), d) {
 		return
 	}
 	log.Debug("Dropping peer that does not serve state", "peer", pp.id[:8], "name", pp.p.Fullname(),
@@ -275,8 +328,17 @@ func (n *Node) strikeLosers(order []*peer, winner *peer) {
 			return
 		}
 		if pp.strikes.Add(1) >= evictStrikes && time.Since(pp.lastServed()) > evictIdle {
-			n.evict(pp)
+			n.evict(pp, evictBan)
 		}
+	}
+}
+
+// strikeSilent records a strike against a peer that timed out or answered a
+// state request empty. strikeLosers only runs when some peer answers, so
+// without this a node whose snap peers all stopped answering would keep them.
+func (n *Node) strikeSilent(pp *peer) {
+	if pp.strikes.Add(1) >= evictStrikes && time.Since(pp.lastServed()) > evictIdle {
+		n.evict(pp, silentBan)
 	}
 }
 
@@ -363,9 +425,34 @@ func (n *Node) status() *eth.StatusPacket68 {
 	}
 }
 
-func (n *Node) handshake(rw p2p.MsgReadWriter) error {
+// status69 is the eth/69 status. No block history is served (body and
+// receipt requests are answered empty), so the announced range is the head.
+func (n *Node) status69() *eth.StatusPacket69 {
+	st := n.status()
+	latest := uint64(0)
+	if h := n.cfg.Head(); h != nil {
+		latest = h.Number.Uint64()
+	}
+	return &eth.StatusPacket69{
+		ProtocolVersion: eth.ETH69,
+		NetworkID:       st.NetworkID,
+		Genesis:         st.Genesis,
+		ForkID:          st.ForkID,
+		EarliestBlock:   latest,
+		LatestBlock:     latest,
+		LatestBlockHash: st.Head,
+	}
+}
+
+func (n *Node) handshake(rw p2p.MsgReadWriter, version uint) error {
 	errc := make(chan error, 2)
-	go func() { errc <- p2p.Send(rw, eth.StatusMsg, n.status()) }()
+	go func() {
+		var st any = n.status()
+		if version == eth.ETH69 {
+			st = n.status69()
+		}
+		errc <- p2p.Send(rw, eth.StatusMsg, st)
+	}()
 	go func() {
 		msg, err := rw.ReadMsg()
 		if err != nil {
@@ -377,18 +464,33 @@ func (n *Node) handshake(rw p2p.MsgReadWriter) error {
 			errc <- fmt.Errorf("first message is not status (code %d)", msg.Code)
 			return
 		}
-		var st eth.StatusPacket68
-		if err := msg.Decode(&st); err != nil {
-			errc <- err
-			return
+		var (
+			network uint64
+			genesis common.Hash
+			fork    forkid.ID
+		)
+		if version == eth.ETH69 {
+			var st eth.StatusPacket69
+			if err := msg.Decode(&st); err != nil {
+				errc <- err
+				return
+			}
+			network, genesis, fork = st.NetworkID, st.Genesis, st.ForkID
+		} else {
+			var st eth.StatusPacket68
+			if err := msg.Decode(&st); err != nil {
+				errc <- err
+				return
+			}
+			network, genesis, fork = st.NetworkID, st.Genesis, st.ForkID
 		}
 		switch {
-		case st.NetworkID != n.cfg.NetworkID:
-			errc <- fmt.Errorf("network id %d", st.NetworkID)
-		case st.Genesis != n.cfg.Genesis.Hash():
+		case network != n.cfg.NetworkID:
+			errc <- fmt.Errorf("network id %d", network)
+		case genesis != n.cfg.Genesis.Hash():
 			errc <- errors.New("genesis mismatch")
 		default:
-			errc <- n.filter(st.ForkID)
+			errc <- n.filter(fork)
 		}
 	}()
 	timeout := time.After(5 * time.Second)
@@ -405,31 +507,37 @@ func (n *Node) handshake(rw p2p.MsgReadWriter) error {
 	return nil
 }
 
-func (n *Node) runEth(p *p2p.Peer, rw p2p.MsgReadWriter) error {
+// ethRunner returns the protocol Run function for one eth version.
+func (n *Node) ethRunner(version uint) func(*p2p.Peer, p2p.MsgReadWriter) error {
+	return func(p *p2p.Peer, rw p2p.MsgReadWriter) error { return n.runEth(p, rw, version) }
+}
+
+func (n *Node) runEth(p *p2p.Peer, rw p2p.MsgReadWriter, version uint) error {
 	if n.isEvicted(p.ID()) {
 		return p2p.DiscUselessPeer
 	}
-	if err := n.handshake(rw); err != nil {
+	if err := n.handshake(rw, version); err != nil {
 		log.Trace("eth handshake failed", "peer", p.ID(), "err", err)
 		return err
 	}
 	if !hasSnap(p) && n.ethOnlyPeers() >= maxEthOnly {
-		n.ban(p.ID())
+		n.ban(p.ID(), evictBan)
 		log.Debug("Dropping peer without snap", "peer", p.ID(), "name", p.Fullname())
 		return p2p.DiscUselessPeer
 	}
 	pp := n.getPeer(p)
+	pp.ethVer.Store(uint32(version))
 	pp.mu.Lock()
 	pp.ethRW = rw
 	pp.mu.Unlock()
 	defer n.dropProto(pp, false)
-	log.Debug("eth peer connected", "peer", p.ID(), "name", p.Fullname())
+	log.Debug("eth peer connected", "peer", p.ID(), "name", p.Fullname(), "version", version)
 	for {
 		msg, err := rw.ReadMsg()
 		if err != nil {
 			return err
 		}
-		if err := n.handleEth(rw, msg); err != nil {
+		if err := n.handleEth(pp, rw, msg, version); err != nil {
 			msg.Discard()
 			return err
 		}
@@ -437,21 +545,33 @@ func (n *Node) runEth(p *p2p.Peer, rw p2p.MsgReadWriter) error {
 	}
 }
 
-func (n *Node) handleEth(rw p2p.MsgReadWriter, msg p2p.Msg) error {
+func (n *Node) handleEth(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg, version uint) error {
 	switch msg.Code {
 	case eth.BlockHeadersMsg:
 		var res eth.BlockHeadersPacket
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(res.RequestId, []*types.Header(res.BlockHeadersRequest))
+		n.deliver(pp, false, msg.Code, res.RequestId, []*types.Header(res.BlockHeadersRequest))
 	case eth.BlockBodiesMsg:
 		var res eth.BlockBodiesPacket
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(res.RequestId, []*eth.BlockBody(res.BlockBodiesResponse))
+		n.deliver(pp, false, msg.Code, res.RequestId, []*eth.BlockBody(res.BlockBodiesResponse))
 	case eth.ReceiptsMsg:
+		if version == eth.ETH69 {
+			var res eth.ReceiptsPacket[*eth.ReceiptList69]
+			if err := msg.Decode(&res); err != nil {
+				return err
+			}
+			list, err := receipts69(res.List)
+			if err != nil {
+				return err
+			}
+			n.deliver(pp, false, msg.Code, res.RequestId, list)
+			break
+		}
 		var res struct {
 			RequestId uint64
 			List      []types.Receipts
@@ -459,7 +579,7 @@ func (n *Node) handleEth(rw p2p.MsgReadWriter, msg p2p.Msg) error {
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(res.RequestId, res.List)
+		n.deliver(pp, false, msg.Code, res.RequestId, res.List)
 	case eth.GetBlockHeadersMsg:
 		var req eth.GetBlockHeadersPacket
 		if err := msg.Decode(&req); err != nil {
@@ -509,7 +629,7 @@ func (n *Node) runSnap(p *p2p.Peer, rw p2p.MsgReadWriter) error {
 		if err != nil {
 			return err
 		}
-		if err := n.handleSnap(rw, msg); err != nil {
+		if err := n.handleSnap(pp, rw, msg); err != nil {
 			msg.Discard()
 			return err
 		}
@@ -517,32 +637,32 @@ func (n *Node) runSnap(p *p2p.Peer, rw p2p.MsgReadWriter) error {
 	}
 }
 
-func (n *Node) handleSnap(rw p2p.MsgReadWriter, msg p2p.Msg) error {
+func (n *Node) handleSnap(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg) error {
 	switch msg.Code {
 	case snap.AccountRangeMsg:
 		res := new(snap.AccountRangePacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res)
 	case snap.StorageRangesMsg:
 		res := new(snap.StorageRangesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res)
 	case snap.ByteCodesMsg:
 		res := new(snap.ByteCodesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res)
 	case snap.TrieNodesMsg:
 		res := new(snap.TrieNodesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res)
 	case snap.GetAccountRangeMsg:
 		var req snap.GetAccountRangePacket
 		if err := msg.Decode(&req); err != nil {
@@ -571,14 +691,66 @@ func (n *Node) handleSnap(rw p2p.MsgReadWriter, msg p2p.Msg) error {
 	return nil
 }
 
-func (n *Node) deliver(id uint64, v any) {
+// unsolicitedPenalty is the latency penalty for a response that matches no
+// request sent to that peer.
+const unsolicitedPenalty = time.Second
+
+// deliver hands a response to the request it answers. The response must come
+// from the peer the request was sent to. A response from any other peer, or
+// for an ID that is not pending, is dropped and counts against the sender.
+// A response of the wrong message type fails the request for that peer.
+func (n *Node) deliver(pp *peer, snapProto bool, code, id uint64, v any) {
 	n.pmu.Lock()
-	ch := n.pending[id]
+	req := n.pending[id]
+	if req == nil || req.peer != pp.id {
+		n.pmu.Unlock()
+		log.Debug("Dropped unsolicited p2p response", "peer", pp.id, "code", code, "id", id)
+		metrics.P2PRequests("unsolicited").Inc()
+		pp.penalise(unsolicitedPenalty)
+		return
+	}
 	delete(n.pending, id)
 	n.pmu.Unlock()
-	if ch != nil {
-		ch <- v
+	if req.ch == nil {
+		return // the requester gave up (hedge lost): not the peer's fault
 	}
+	if req.snapProto != snapProto || req.code != code {
+		req.ch <- response{err: errUnexpected}
+		return
+	}
+	req.ch <- response{v: v}
+}
+
+// as converts a response to the type the request expects.
+func as[T any](v any) (T, error) {
+	r, ok := v.(T)
+	if !ok {
+		var zero T
+		return zero, errUnexpected
+	}
+	return r, nil
+}
+
+// receipts69 converts eth/69 receipt lists, which carry no bloom filters, to
+// full receipts through their consensus encoding (EncodeIndex restores the
+// transaction type and recomputes the bloom).
+func receipts69(lists []*eth.ReceiptList69) ([]types.Receipts, error) {
+	out := make([]types.Receipts, len(lists))
+	var buf bytes.Buffer
+	for i, l := range lists {
+		rs := make(types.Receipts, l.Len())
+		for j := range rs {
+			buf.Reset()
+			l.EncodeIndex(j, &buf)
+			r := new(types.Receipt)
+			if err := r.UnmarshalBinary(buf.Bytes()); err != nil {
+				return nil, fmt.Errorf("receipt %d of block %d: %w", j, i, err)
+			}
+			rs[j] = r
+		}
+		out[i] = rs
+	}
+	return out, nil
 }
 
 // candidates returns usable peers ordered by load and latency.
@@ -601,6 +773,11 @@ func (n *Node) candidates(snapProto bool) []*peer {
 		list = benched // better a slow peer than none
 	}
 	sort.Slice(list, func(i, j int) bool {
+		if snapProto {
+			if pi, pj := list[i].prefersState(), list[j].prefersState(); pi != pj {
+				return pi
+			}
+		}
 		li, lj := list[i].inflite.Load(), list[j].inflite.Load()
 		if li != lj {
 			return li < lj
@@ -629,27 +806,34 @@ const (
 )
 
 // attempt sends one request to one peer and waits for a checked response.
-func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto bool, timeout time.Duration,
+// want is the message code of the expected response.
+func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto bool, want uint64, timeout time.Duration,
 	send func(rw p2p.MsgReadWriter, id uint64) error, check func(any) error) (any, error) {
 	rw := pp.rw(snapProto)
 	if rw == nil {
 		return nil, errors.New("peer disconnected")
 	}
 	id := n.reqID.Add(1)
-	ch := make(chan any, 1)
+	req := &pendingReq{peer: pp.id, snapProto: snapProto, code: want, ch: make(chan response, 1)}
 	n.pmu.Lock()
-	n.pending[id] = ch
+	n.pending[id] = req
 	n.pmu.Unlock()
 	pp.inflite.Add(1)
 	start := time.Now()
 	reason := ""
 	err := send(rw, id)
 	var res any
+	answered := false
 	if err != nil {
 		reason = "send"
 	} else {
 		select {
-		case res = <-ch:
+		case r := <-req.ch:
+			answered = true
+			res, err = r.v, r.err
+			if err != nil {
+				reason = "unexpected"
+			}
 		case <-time.After(timeout):
 			err, reason = errors.New("request timeout"), "timeout"
 		case <-ctx.Done():
@@ -657,9 +841,22 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 		}
 	}
 	pp.inflite.Add(-1)
-	if res == nil {
+	if !answered {
 		n.pmu.Lock()
-		delete(n.pending, id)
+		if err == errAbandoned && n.pending[id] == req {
+			// Keep the ID bound to the peer for a while, so its late answer
+			// is dropped quietly instead of counting as unsolicited.
+			n.pending[id] = &pendingReq{peer: pp.id}
+			time.AfterFunc(timeout, func() {
+				n.pmu.Lock()
+				if r := n.pending[id]; r != nil && r.ch == nil {
+					delete(n.pending, id)
+				}
+				n.pmu.Unlock()
+			})
+		} else {
+			delete(n.pending, id)
+		}
 		n.pmu.Unlock()
 	}
 	if err == errAbandoned {
@@ -683,7 +880,9 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 		}
 		pp.fails.Store(0)
 		if snapProto {
-			pp.served.Store(time.Now().UnixNano())
+			if pp.served.Swap(time.Now().UnixNano()) == 0 {
+				n.rememberGood(pp)
+			}
 			pp.strikes.Store(0)
 		}
 		metrics.P2PRequests("ok").Inc()
@@ -694,18 +893,40 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 	metrics.P2PRequests("fail").Inc()
 	metrics.P2PKind(kind, reason).Inc()
 	// Penalise slow/empty peers in the ordering and bench repeat offenders.
-	pp.latency.Add(int64(timeout / time.Microsecond / 4))
-	if f := pp.fails.Add(1); f >= 5 {
-		pp.benched.Store(time.Now().Add(time.Duration(min(f-4, 6)) * 2 * time.Second).UnixNano())
+	pp.penalise(timeout / 4)
+	if snapProto && (reason == "timeout" || reason == "empty") {
+		n.strikeSilent(pp)
 	}
-	return nil, fmt.Errorf("peer %s: %w", pp.id[:8], err)
+	return nil, fmt.Errorf("peer %s: %w", shortID(pp.id), err)
+}
+
+// rememberGood records a peer that served state so later starts dial it
+// first. Inbound peers are skipped: their address carries a temporary port.
+func (n *Node) rememberGood(pp *peer) {
+	if n.good == nil || pp.p == nil || pp.p.Inbound() {
+		return
+	}
+	nd := pp.p.Node()
+	if nd == nil || nd.IP() == nil || nd.TCP() == 0 {
+		return
+	}
+	if n.good.add(nd) {
+		log.Info("Remembered peer that serves state", "peer", shortID(pp.id), "name", pp.p.Fullname(), "eth", pp.ethVer.Load())
+	}
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // request sends a request to up to attempts distinct peers until a response
 // passes check. If a peer has not answered within hedge, the request is
 // also sent to the next best peer (hedged request) and the first valid
 // answer wins, so a single slow or state-less peer does not stall callers.
-func (n *Node) request(parent context.Context, kind string, snapProto bool, timeout time.Duration, attempts int,
+func (n *Node) request(parent context.Context, kind string, snapProto bool, want uint64, timeout time.Duration, attempts int,
 	send func(rw p2p.MsgReadWriter, id uint64) error, check func(any) error) (any, error) {
 	// Losing hedged attempts are cancelled as soon as one attempt succeeds.
 	ctx, cancel := context.WithCancel(parent)
@@ -726,7 +947,16 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, time
 				launched++
 				order = append(order, c)
 				go func(pp *peer) {
-					v, err := n.attempt(ctx, kind, pp, snapProto, timeout, send, check)
+					// A bug in a response check must fail this peer's
+					// attempt, not the whole process.
+					defer func() {
+						if r := recover(); r != nil {
+							log.Error("P2P request panicked", "kind", kind, "peer", shortID(pp.id), "panic", r, "stack", string(debug.Stack()))
+							pp.penalise(timeout / 4)
+							results <- result{pp, nil, fmt.Errorf("peer %s: request panicked: %v", shortID(pp.id), r)}
+						}
+					}()
+					v, err := n.attempt(ctx, kind, pp, snapProto, want, timeout, send, check)
 					results <- result{pp, v, err}
 				}(c)
 				return true
@@ -796,10 +1026,13 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, time
 
 // AccountRange requests a single-key account range proof.
 func (n *Node) AccountRange(ctx context.Context, root, key common.Hash) (*snap.AccountRangePacket, error) {
-	res, err := n.request(ctx, "account", true, 4*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "account", true, snap.AccountRangeMsg, 4*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, snap.GetAccountRangeMsg, &snap.GetAccountRangePacket{ID: id, Root: root, Origin: key, Limit: key, Bytes: 1})
 	}, func(v any) error {
-		r := v.(*snap.AccountRangePacket)
+		r, err := as[*snap.AccountRangePacket](v)
+		if err != nil {
+			return err
+		}
 		if len(r.Accounts) == 0 && len(r.Proof) == 0 {
 			return errEmpty
 		}
@@ -808,17 +1041,20 @@ func (n *Node) AccountRange(ctx context.Context, root, key common.Hash) (*snap.A
 	if err != nil {
 		return nil, err
 	}
-	return res.(*snap.AccountRangePacket), nil
+	return as[*snap.AccountRangePacket](res)
 }
 
 // StorageRange requests a single-slot storage range proof for one account.
 func (n *Node) StorageRange(ctx context.Context, root, account, slot common.Hash) (*snap.StorageRangesPacket, error) {
-	res, err := n.request(ctx, "storage", true, 4*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "storage", true, snap.StorageRangesMsg, 4*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, snap.GetStorageRangesMsg, &snap.GetStorageRangesPacket{
 			ID: id, Root: root, Accounts: []common.Hash{account}, Origin: slot.Bytes(), Limit: slot.Bytes(), Bytes: 1,
 		})
 	}, func(v any) error {
-		r := v.(*snap.StorageRangesPacket)
+		r, err := as[*snap.StorageRangesPacket](v)
+		if err != nil {
+			return err
+		}
 		if len(r.Slots) == 0 && len(r.Proof) == 0 {
 			return errEmpty
 		}
@@ -827,15 +1063,19 @@ func (n *Node) StorageRange(ctx context.Context, root, account, slot common.Hash
 	if err != nil {
 		return nil, err
 	}
-	return res.(*snap.StorageRangesPacket), nil
+	return as[*snap.StorageRangesPacket](res)
 }
 
 // ByteCodes requests contract code by hash.
 func (n *Node) ByteCodes(ctx context.Context, hashes []common.Hash) ([][]byte, error) {
-	res, err := n.request(ctx, "codes", true, 5*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "codes", true, snap.ByteCodesMsg, 5*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, snap.GetByteCodesMsg, &snap.GetByteCodesPacket{ID: id, Hashes: hashes, Bytes: 4 << 20})
 	}, func(v any) error {
-		if len(v.(*snap.ByteCodesPacket).Codes) == 0 {
+		r, err := as[*snap.ByteCodesPacket](v)
+		if err != nil {
+			return err
+		}
+		if len(r.Codes) == 0 {
 			return errEmpty
 		}
 		return nil
@@ -843,15 +1083,23 @@ func (n *Node) ByteCodes(ctx context.Context, hashes []common.Hash) ([][]byte, e
 	if err != nil {
 		return nil, err
 	}
-	return res.(*snap.ByteCodesPacket).Codes, nil
+	r, err := as[*snap.ByteCodesPacket](res)
+	if err != nil {
+		return nil, err
+	}
+	return r.Codes, nil
 }
 
 // TrieNodes requests trie nodes by path.
 func (n *Node) TrieNodes(ctx context.Context, root common.Hash, paths []snap.TrieNodePathSet) ([][]byte, error) {
-	res, err := n.request(ctx, "trienodes", true, 5*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "trienodes", true, snap.TrieNodesMsg, 5*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, snap.GetTrieNodesMsg, &snap.GetTrieNodesPacket{ID: id, Root: root, Paths: paths, Bytes: 2 << 20})
 	}, func(v any) error {
-		if len(v.(*snap.TrieNodesPacket).Nodes) == 0 {
+		r, err := as[*snap.TrieNodesPacket](v)
+		if err != nil {
+			return err
+		}
+		if len(r.Nodes) == 0 {
 			return errEmpty
 		}
 		return nil
@@ -859,15 +1107,22 @@ func (n *Node) TrieNodes(ctx context.Context, root common.Hash, paths []snap.Tri
 	if err != nil {
 		return nil, err
 	}
-	return res.(*snap.TrieNodesPacket).Nodes, nil
+	r, err := as[*snap.TrieNodesPacket](res)
+	if err != nil {
+		return nil, err
+	}
+	return r.Nodes, nil
 }
 
 // Headers requests headers; check validates the (untrusted) result.
 func (n *Node) Headers(ctx context.Context, req *eth.GetBlockHeadersRequest, check func([]*types.Header) error) ([]*types.Header, error) {
-	res, err := n.request(ctx, "headers", false, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "headers", false, eth.BlockHeadersMsg, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, eth.GetBlockHeadersMsg, &eth.GetBlockHeadersPacket{RequestId: id, GetBlockHeadersRequest: req})
 	}, func(v any) error {
-		hs := v.([]*types.Header)
+		hs, err := as[[]*types.Header](v)
+		if err != nil {
+			return err
+		}
 		if len(hs) == 0 {
 			return errEmpty
 		}
@@ -876,15 +1131,18 @@ func (n *Node) Headers(ctx context.Context, req *eth.GetBlockHeadersRequest, che
 	if err != nil {
 		return nil, err
 	}
-	return res.([]*types.Header), nil
+	return as[[]*types.Header](res)
 }
 
 // Bodies requests block bodies; check validates the result.
 func (n *Node) Bodies(ctx context.Context, hashes []common.Hash, check func([]*eth.BlockBody) error) ([]*eth.BlockBody, error) {
-	res, err := n.request(ctx, "bodies", false, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "bodies", false, eth.BlockBodiesMsg, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, eth.GetBlockBodiesMsg, &eth.GetBlockBodiesPacket{RequestId: id, GetBlockBodiesRequest: hashes})
 	}, func(v any) error {
-		bs := v.([]*eth.BlockBody)
+		bs, err := as[[]*eth.BlockBody](v)
+		if err != nil {
+			return err
+		}
 		if len(bs) == 0 {
 			return errEmpty
 		}
@@ -893,15 +1151,18 @@ func (n *Node) Bodies(ctx context.Context, hashes []common.Hash, check func([]*e
 	if err != nil {
 		return nil, err
 	}
-	return res.([]*eth.BlockBody), nil
+	return as[[]*eth.BlockBody](res)
 }
 
 // Receipts requests block receipts; check validates the result.
 func (n *Node) Receipts(ctx context.Context, hashes []common.Hash, check func([]types.Receipts) error) ([]types.Receipts, error) {
-	res, err := n.request(ctx, "receipts", false, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
+	res, err := n.request(ctx, "receipts", false, eth.ReceiptsMsg, 8*time.Second, 6, func(rw p2p.MsgReadWriter, id uint64) error {
 		return p2p.Send(rw, eth.GetReceiptsMsg, &eth.GetReceiptsPacket{RequestId: id, GetReceiptsRequest: hashes})
 	}, func(v any) error {
-		rs := v.([]types.Receipts)
+		rs, err := as[[]types.Receipts](v)
+		if err != nil {
+			return err
+		}
 		if len(rs) == 0 {
 			return errEmpty
 		}
@@ -910,7 +1171,7 @@ func (n *Node) Receipts(ctx context.Context, hashes []common.Hash, check func([]
 	if err != nil {
 		return nil, err
 	}
-	return res.([]types.Receipts), nil
+	return as[[]types.Receipts](res)
 }
 
 // BroadcastTx sends a transaction to up to 8 peers. It returns the number of
