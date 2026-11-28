@@ -31,8 +31,9 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/proof"
 )
 
-// ClientVersion is reported by web3_clientVersion.
-var ClientVersion = "pulselite/v0.1.0"
+// ClientVersion is reported by web3_clientVersion; cmd/pulselite sets the
+// release version.
+var ClientVersion = "pulselite"
 
 // Backend bundles what the RPC handlers need.
 type Backend struct {
@@ -699,6 +700,10 @@ type feeHistoryResult struct {
 	GasUsedRatio []float64        `json:"gasUsedRatio"`
 }
 
+// maxFeeHistoryPercentiles caps the reward percentiles of one eth_feeHistory
+// call, as geth does.
+const maxFeeHistoryPercentiles = 100
+
 // FeeHistory implements eth_feeHistory over the block window.
 func (api *EthAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDecimal64, lastBlock rpc.BlockNumber, percentiles []float64) (*feeHistoryResult, error) {
 	last, err := api.headerByNumber(lastBlock)
@@ -714,6 +719,9 @@ func (api *EthAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDecimal6
 	}
 	if count > 1024 {
 		count = 1024
+	}
+	if len(percentiles) > maxFeeHistoryPercentiles {
+		return nil, fmt.Errorf("invalid reward percentile: over the query limit %d", maxFeeHistoryPercentiles)
 	}
 	for i, p := range percentiles {
 		if p < 0 || p > 100 || (i > 0 && p < percentiles[i-1]) {

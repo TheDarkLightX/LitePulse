@@ -1,17 +1,22 @@
 # syntax=docker/dockerfile:1.7
-# Build context: this directory. All Go dependencies (including the go-pulse
+# Build context: the repository root (only pulselite/ and version.json are
+# sent, see /.dockerignore). All Go dependencies (including the go-pulse
 # packages used) are vendored in ./vendor, so the build downloads no Go
 # modules; GOPROXY=off makes any attempt fail instead of fetching.
 FROM golang:1.24-bookworm AS build
 ENV GOFLAGS=-mod=vendor GOPROXY=off
 WORKDIR /src/pulselite
-COPY . .
+COPY pulselite/ .
+COPY version.json /src/version.json
 # Windows checkouts with core.autocrlf=true rewrite vendored .c/.h to CRLF;
 # that breaks the C compiler ("invalid digit in octal constant"). Normalize.
 RUN find vendor -type f \( -name '*.c' -o -name '*.h' -o -name '*.go' \) \
       -exec sed -i 's/\r$//' {} +
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    go build -trimpath -ldflags "-s -w" -o /out/ ./cmd/pulselite ./cmd/litecheck
+    VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /src/version.json) && \
+    if [ -z "$VERSION" ]; then echo "no \"version\" in version.json" >&2; exit 1; fi && \
+    go build -trimpath -ldflags "-s -w -X github.com/pulsechainlite/pulselite/internal/engineapi.Version=$VERSION" \
+      -o /out/ ./cmd/pulselite ./cmd/litecheck
 
 FROM debian:bookworm-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

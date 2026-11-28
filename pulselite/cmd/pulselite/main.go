@@ -156,6 +156,7 @@ func run() error {
 		log.Warn("Experimental validating mode enabled", "mode", cfg.Mode)
 	}
 	chainCfg := params.PulseChainConfig
+	rpcapi.ClientVersion = "pulselite/v" + engineapi.Version
 	log.Info("Starting pulselite", "version", engineapi.Version, "mode", cfg.Mode, "chainId", chainCfg.ChainID,
 		"cacheMax", cfg.CacheMaxBytes, "diskLimit", cfg.DiskLimit, "upstreams", upstream.RedactAll(cfg.Upstreams))
 

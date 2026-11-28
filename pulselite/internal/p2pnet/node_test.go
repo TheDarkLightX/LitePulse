@@ -82,3 +82,40 @@ func TestEvictNonServingPeers(t *testing.T) {
 		t.Error("winner or peers asked after it were struck")
 	}
 }
+
+// Peers that time out or answer empty must be evicted even when no other
+// peer answers (strikeLosers never runs then), with the shorter ban.
+func TestEvictSilentPeers(t *testing.T) {
+	n := testNode()
+	mk := func(b byte, connected time.Time) *peer {
+		p := p2p.NewPeer(enode.ID{b}, "test", nil)
+		return &peer{id: p.ID().String(), p: p, connected: connected}
+	}
+	old := time.Now().Add(-time.Hour)
+	silent, fresh, recent := mk(1, old), mk(2, time.Now()), mk(3, old)
+	recent.served.Store(time.Now().UnixNano())
+
+	for i := 0; i < evictStrikes-1; i++ {
+		for _, pp := range []*peer{silent, fresh, recent} {
+			n.strikeSilent(pp)
+		}
+	}
+	if n.isEvicted(silent.p.ID()) {
+		t.Fatal("peer evicted before reaching the strike limit")
+	}
+	for _, pp := range []*peer{silent, fresh, recent} {
+		n.strikeSilent(pp)
+	}
+	if !n.isEvicted(silent.p.ID()) {
+		t.Fatal("silent peer that never served state was not evicted")
+	}
+	if until := n.evicted[silent.p.ID()]; time.Until(until) > silentBan {
+		t.Errorf("silent peer banned for %s, want at most %s", time.Until(until).Round(time.Second), silentBan)
+	}
+	if n.isEvicted(fresh.p.ID()) {
+		t.Error("newly connected peer evicted within its grace period")
+	}
+	if n.isEvicted(recent.p.ID()) {
+		t.Error("peer that served state recently was evicted")
+	}
+}

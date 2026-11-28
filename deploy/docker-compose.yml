@@ -21,7 +21,9 @@ volumes:
 services:
   execution:
     build:
-      context: ../pulselite
+      # Repository root, for version.json (see /.dockerignore).
+      context: ..
+      dockerfile: pulselite/Dockerfile
     image: pulselite:local
     restart: unless-stopped
     stop_grace_period: 1m

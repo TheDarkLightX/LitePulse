@@ -30,8 +30,10 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/verified"
 )
 
-// Version is reported via engine_getClientVersionV1 and web3_clientVersion.
-const Version = "0.1.0"
+// Version is reported via engine_getClientVersionV1, web3_clientVersion and
+// the dashboard. Release builds set it from the repository's version.json
+// (-ldflags "-X github.com/pulsechainlite/pulselite/internal/engineapi.Version=...").
+var Version = "dev"
 
 // Hooks lets the node react to engine events.
 type Hooks struct {

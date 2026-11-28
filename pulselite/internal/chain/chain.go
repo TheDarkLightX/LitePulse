@@ -63,7 +63,8 @@ type Chain struct {
 	final   common.Hash
 	lowest  uint64 // lowest canonical number in the index
 
-	bodyPruned uint64 // bodies/receipts below this number have been deleted
+	bodyPruned uint64                 // bodies/receipts below this number have been deleted
+	late       map[common.Hash]uint64 // bodies/receipts stored below bodyPruned, by number
 }
 
 // Open opens the chain window at dir. Pass dir == "" for an in-memory store.
@@ -87,6 +88,7 @@ func Open(dir string, cfg *params.ChainConfig, win Windows) (*Chain, error) {
 		canon:   make(map[uint64]common.Hash),
 		valid:   make(map[common.Hash]bool),
 		txs:     make(map[common.Hash]TxLoc),
+		late:    make(map[common.Hash]uint64),
 	}
 	if err := c.load(); err != nil {
 		db.Close()
@@ -170,6 +172,7 @@ func (c *Chain) AddBlock(b *types.Block) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.noteLateLocked(b.Hash(), b.NumberU64())
 	if c.canon[b.NumberU64()] == b.Hash() {
 		c.indexTxsLocked(b.Hash(), b.NumberU64(), body)
 	}
@@ -245,7 +248,26 @@ func (c *Chain) SetReceipts(hash common.Hash, receipts types.Receipts) error {
 	if err != nil {
 		return err
 	}
-	return c.db.Put(numKey(prefixReceipts, hash), enc)
+	if err := c.db.Put(numKey(prefixReceipts, hash), enc); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Without the header the block number is unknown; treating it as 0 would
+	// queue the receipts for deletion at the next prune.
+	if h := c.headers[hash]; h != nil {
+		c.noteLateLocked(hash, h.Number.Uint64())
+	}
+	return nil
+}
+
+// noteLateLocked records a body or receipts stored below the prune
+// watermark, which pruneLocked would otherwise never revisit. Callers write
+// first and note after, so a prune running in between cannot be missed.
+func (c *Chain) noteLateLocked(hash common.Hash, n uint64) {
+	if n < c.bodyPruned {
+		c.late[hash] = n
+	}
 }
 
 // HasReceipts reports whether receipts are stored for hash.
@@ -545,7 +567,8 @@ func (c *Chain) LowestBodies() uint64 {
 // pruneLocked updates the in-memory window and returns the keys to delete;
 // the caller deletes them after releasing the lock. Bodies and receipts are
 // pruned once per block using a watermark so already-pruned blocks never
-// generate repeated tombstones.
+// generate repeated tombstones; ones stored later below the watermark are
+// tracked in late and deleted here too.
 func (c *Chain) pruneLocked() [][]byte {
 	head := c.headNumberLocked()
 	var dels [][]byte
@@ -563,6 +586,10 @@ func (c *Chain) pruneLocked() [][]byte {
 				delete(set, hash)
 				if canonical {
 					delete(c.canon, n)
+				} else {
+					// Side blocks leave before the watermark reaches them.
+					dels = append(dels, numKey(prefixBody, hash), numKey(prefixReceipts, hash))
+					delete(c.late, hash)
 				}
 			case n < bodyLimit && n >= c.bodyPruned:
 				dels = append(dels, numKey(prefixBody, hash), numKey(prefixReceipts, hash))
@@ -570,6 +597,12 @@ func (c *Chain) pruneLocked() [][]byte {
 		}
 		if len(set) == 0 {
 			delete(c.byNum, n)
+		}
+	}
+	for hash, n := range c.late {
+		if n < bodyLimit {
+			dels = append(dels, numKey(prefixBody, hash), numKey(prefixReceipts, hash))
+			delete(c.late, hash)
 		}
 	}
 	if bodyLimit > c.bodyPruned {
