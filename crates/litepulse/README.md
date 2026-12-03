@@ -45,3 +45,8 @@ plus directories listed in `--disk.watch` have an 8 GB ceiling. Use
 `--disk.limit` and `--disk.total-limit` to set explicit ceilings. A disk
 limit violation exits with a failure status. SIGINT and SIGTERM stop new
 work and allow active HTTP handlers up to ten seconds to finish.
+
+The wallet workload tools can freeze requests at a sampled block and
+compare JSON-RPC answers from the Rust and Go services. See the
+[workload guide](../../bench/WORKLOAD.md) for the sampler, paired driver
+and timing eligibility rules.
