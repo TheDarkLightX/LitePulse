@@ -206,6 +206,10 @@ struct Timing {
     alloc_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alloc_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_work: Option<rpc::PeerWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_pin: Option<rpc::StatePin>,
 }
 
 #[derive(Serialize)]
@@ -391,7 +395,7 @@ impl Driver {
         }
         self.sequence = sequence;
         self.last_dispatch = Some(start);
-        let response = rpc::exchange(
+        let mut response = rpc::exchange(
             &self.client,
             &self.endpoints[endpoint_index],
             request,
@@ -411,6 +415,8 @@ impl Driver {
             connection_id: response.connection_id,
             alloc_count: response.alloc_count,
             alloc_bytes: response.alloc_bytes,
+            peer_work: response.peer_work,
+            state_pin: response.state_pin.take(),
         };
         let outcome = response.decode(&timing.rpc_id, batch_len);
         Ok((Some(timing), outcome))

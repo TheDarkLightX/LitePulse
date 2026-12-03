@@ -331,6 +331,23 @@ pub(crate) fn encode_batch(id: &str, params: &[Value]) -> Result<Vec<u8>, serde_
     serde_json::to_vec(&packets)
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct PeerWork {
+    waves: u64,
+    exchanges: u64,
+    messages_sent: u64,
+    payload_sent: u64,
+    payload_received: u64,
+    frame_sent: u64,
+    frame_received: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct StatePin {
+    number: u64,
+    hash: String,
+}
+
 pub(crate) struct WireReply {
     pub(crate) status: Option<u16>,
     pub(crate) response_bytes: usize,
@@ -338,6 +355,8 @@ pub(crate) struct WireReply {
     pub(crate) connection_id: Option<u64>,
     pub(crate) alloc_count: Option<u64>,
     pub(crate) alloc_bytes: Option<u64>,
+    pub(crate) peer_work: Option<PeerWork>,
+    pub(crate) state_pin: Option<StatePin>,
     response: Result<Vec<u8>, Outcome>,
 }
 
@@ -384,6 +403,8 @@ pub(crate) async fn exchange(
                 connection_id: None,
                 alloc_count: None,
                 alloc_bytes: None,
+                peer_work: None,
+                state_pin: None,
                 response: Err(transport_error(error)),
             };
         }
@@ -402,6 +423,31 @@ pub(crate) async fn exchange(
     let connection_id = number_header("x-litepulse-connection");
     let alloc_count = number_header("x-litepulse-alloc-count");
     let alloc_bytes = number_header("x-litepulse-alloc-bytes");
+    let peer_work = (|| {
+        Some(PeerWork {
+            waves: number_header("x-litepulse-round-trips")?,
+            exchanges: number_header("x-litepulse-peer-exchanges")?,
+            messages_sent: number_header("x-litepulse-peer-messages-sent")?,
+            payload_sent: number_header("x-litepulse-peer-payload-sent")?,
+            payload_received: number_header("x-litepulse-peer-payload-received")?,
+            frame_sent: number_header("x-litepulse-peer-frame-sent")?,
+            frame_received: number_header("x-litepulse-peer-frame-received")?,
+        })
+    })();
+    let state_pin = (|| {
+        let headers = response.headers();
+        let number = headers
+            .get("x-litepulse-state-block-number")?
+            .to_str()
+            .ok()?;
+        let number = u64::from_str_radix(number.strip_prefix("0x")?, 16).ok()?;
+        let hash = headers
+            .get("x-litepulse-state-block-hash")?
+            .to_str()
+            .ok()?
+            .to_owned();
+        Some(StatePin { number, hash })
+    })();
     let mut body = Vec::new();
     let mut response_bytes = 0;
     let result = loop {
@@ -438,6 +484,8 @@ pub(crate) async fn exchange(
         connection_id,
         alloc_count,
         alloc_bytes,
+        peer_work,
+        state_pin,
         response: result,
     }
 }
