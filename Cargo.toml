@@ -1,3 +1,8 @@
 [workspace]
-members = ["crates/litepulse-bench", "crates/litepulse-verify"]
+members = [
+    "crates/litepulse-bench",
+    "crates/litepulse-netprobe",
+    "crates/litepulse-verify",
+    "crates/litepulse-wire",
+]
 resolver = "3"
