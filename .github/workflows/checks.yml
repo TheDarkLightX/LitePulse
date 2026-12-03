@@ -26,6 +26,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: No build output or cache is tracked
+        run: |
+          if git ls-files | grep -E '(^|/)(__pycache__|target)/|\.py[co]$'; then
+            echo "these files are build output or caches and must not be committed" >&2
+            exit 1
+          fi
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install || rustup show
       - name: Format
