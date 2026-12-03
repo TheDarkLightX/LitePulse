@@ -418,11 +418,6 @@ impl Run<'_> {
         log: &mut File,
     ) -> Result<Value> {
         let mut timing = RequestTiming::default();
-        let bytes = match &request.message {
-            Payload::Eth(message) => message.encode(),
-            Payload::Snap(message) => message.encode(),
-        };
-        save(out, &format!("{}.request.rlp", request.name), Some(&bytes))?;
         let start = Instant::now();
         let until = deadline(start, request.timeout, self.stop);
         let result = match &request.message {
@@ -430,6 +425,11 @@ impl Run<'_> {
             Payload::Snap(message) => session.request_snap(message, until, &mut timing),
         };
         let end = Instant::now();
+        save(
+            out,
+            &format!("{}.request.rlp", request.name),
+            timing.request_payload.as_deref(),
+        )?;
         let (class, error) = outcome(&result, end >= self.stop);
         if let Ok(response) = result {
             save(

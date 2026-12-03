@@ -178,6 +178,8 @@ pub struct RequestTiming {
     /// Monotonic elapsed time including any in-flight peer control messages.
     pub elapsed: Duration,
     pub sent: Option<MessageSize>,
+    /// The exact canonical payload supplied to framing.
+    pub request_payload: Option<Vec<u8>>,
     /// Populated when a response for the request is present.
     pub received: Option<MessageSize>,
 }
@@ -313,7 +315,7 @@ impl Session {
         self.request(
             CAPABILITY_START + request.code(),
             id,
-            &request.encode(),
+            request.encode(),
             until,
             timing,
         )
@@ -333,20 +335,14 @@ impl Session {
             _ => return Err(Error::NotRequest),
         };
         let offset = self.snap_offset.ok_or(Error::NoSnap)?;
-        self.request(
-            offset + request.code(),
-            id,
-            &request.encode(),
-            until,
-            timing,
-        )
+        self.request(offset + request.code(), id, request.encode(), until, timing)
     }
 
     fn request(
         &mut self,
         code: u64,
         id: u64,
-        payload: &[u8],
+        payload: Vec<u8>,
         until: Instant,
         timing: &mut RequestTiming,
     ) -> Result<Response, Error> {
@@ -354,7 +350,8 @@ impl Session {
         timing.sent = None;
         timing.received = None;
         self.link.io_mut().until = until;
-        let result = self.exchange_request(code, id, payload, timing);
+        let result = self.exchange_request(code, id, &payload, timing);
+        timing.request_payload = Some(payload);
         timing.elapsed = start.elapsed();
         result
     }

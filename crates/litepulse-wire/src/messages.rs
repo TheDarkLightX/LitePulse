@@ -62,7 +62,7 @@ pub struct Hello<'a> {
     pub extension: Vec<Item<'a>>,
 }
 
-/// https://github.com/ethereum/devp2p/blob/master/rlpx.md#p2p-capability
+/// <https://github.com/ethereum/devp2p/blob/master/rlpx.md#p2p-capability>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum P2p<'a> {
     Hello(Hello<'a>),
@@ -292,7 +292,7 @@ impl BlockOrigin {
     }
 }
 
-/// https://github.com/ethereum/devp2p/blob/master/caps/eth.md
+/// <https://github.com/ethereum/devp2p/blob/master/caps/eth.md>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Eth<'a> {
     Status(Status<'a>),
@@ -516,7 +516,7 @@ pub struct Slot<'a> {
     pub body: &'a [u8],
 }
 
-/// https://github.com/ethereum/devp2p/blob/master/caps/snap.md
+/// <https://github.com/ethereum/devp2p/blob/master/caps/snap.md>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Snap<'a> {
     GetAccountRange {
