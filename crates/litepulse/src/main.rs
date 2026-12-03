@@ -12,6 +12,8 @@ use std::{
     time::Instant,
 };
 
+use litepulse_verify::consensus::HeadAuthority;
+
 use litepulse::{
     Rpc,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
@@ -20,6 +22,7 @@ use litepulse::{
     head::{Beacon, HeaderWindow, WindowConfig},
     jwt::JwtSecret,
     peers::PeerPool,
+    read::Keccak,
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
     status::{STATUS_POLL_INTERVAL, Status},
@@ -46,7 +49,7 @@ struct Source {
     disk_limit: u64,
 }
 
-fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
+fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let mut address = None;
     let mut beacon = None;
@@ -105,14 +108,14 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
     };
     let state_cache = match (state_entries, code_bytes) {
         (Some(entries), Some(bytes)) => Some((entries, bytes)),
-        (None, None) if !cfg!(feature = "provisional-head") || beacon.is_none() => None,
+        (None, None) if beacon.is_none() => None,
         _ => return Err("set both --state.cache-entries and --state.code-cache-bytes".into()),
     };
     let source = match (beacon, response_bytes, peers, datadir) {
         (None, None, None, None) => None,
         (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
             let beacon = Beacon::new(&beacon, response_bytes)?;
-            let window = HeaderWindow::new(windows)?;
+            let window = HeaderWindow::with_authority(windows, authority)?;
             let disk_limit = disk_limits.execution;
             let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
             std::fs::create_dir_all(&datadir)?;
@@ -294,9 +297,8 @@ fn report_drain(listener: &str, drain: Drain) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(feature = "provisional-head")]
-    eprintln!("LitePulse built with provisional-head");
-    let Some(settings) = settings()? else {
+    let authority = HeadAuthority::take(Keccak).ok_or("consensus authority already acquired")?;
+    let Some(settings) = settings(authority)? else {
         println!("{USAGE}");
         return Ok(());
     };

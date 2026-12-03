@@ -475,7 +475,13 @@ mod tests {
         encode_bytes(&mut payload, &ordered::root(&Keccak, transactions).unwrap());
         encode_bytes(&mut payload, &ordered::root(&Keccak, &[]).unwrap());
         encode_bytes(&mut payload, &[0; BLOOM_BYTES]);
-        for value in [0, 1, 30_000_000, 0, 1] {
+        // PulseChain's Shanghai activation in litepulse-verify/src/header.rs.
+        let (number, timestamp) = if withdrawals.is_some() {
+            (17_233_000, 1_683_786_515)
+        } else {
+            (1, 1)
+        };
+        for value in [0, number, 30_000_000, 0, timestamp] {
             encode_uint(&mut payload, value);
         }
         encode_bytes(&mut payload, &[]);

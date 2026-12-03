@@ -12,7 +12,11 @@ use std::{
     sync::Arc,
 };
 
-use litepulse_verify::{consensus::TrustedRoot, header, rlp, trie::Digest};
+use litepulse_verify::{
+    consensus::{AuthenticatedHead, HeadAuthority, TrustedHeader, TrustedRoot},
+    header, rlp,
+    trie::Digest,
+};
 use litepulse_wire::chain::Head as WireHead;
 use sha3::{Digest as _, Keccak256};
 
@@ -26,8 +30,7 @@ const STATE_WINDOW: u64 = 120;
 // pulselite/internal/config/config.go:214–215 leaves space for BLOCKHASH's 256 ancestors.
 const MIN_HEADERS_WINDOW: u64 = 300;
 
-// Zero-based execution-header RLP field positions from litepulse-verify's header codec.
-const NUMBER_FIELD: usize = 8;
+// Zero-based execution-header RLP field position from the kernel header codec.
 const TIMESTAMP_FIELD: usize = 11;
 
 /// A pointer obtained from the configured consensus endpoint.
@@ -69,29 +72,34 @@ impl HeadClaim {
         }
     }
 
-    /// Check the exact wire bytes and their metadata against the consensus claim.
-    pub fn check_header(&self, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
-        let header = Header::check(wire, self.hash, self.number)?;
+    fn check_metadata(&self, header: &Header) -> Result<(), HeaderError> {
+        if header.number != self.number {
+            return Err(HeaderError::NumberMismatch);
+        }
         if header.timestamp != self.timestamp {
             return Err(HeaderError::TimestampMismatch);
         }
         if header.state_root != self.state_root {
             return Err(HeaderError::StateRootMismatch);
         }
-        Ok(Arc::new(header))
+        Ok(())
     }
 }
 
-/// A checked execution header. This type carries no proof-issuing authority.
+struct TrustedLink {
+    nomination: Arc<AuthenticatedHead<Keccak>>,
+    header: TrustedHeader<Keccak>,
+}
+
+/// A checked execution header. State root access goes through the window.
 ///
 /// ```compile_fail,E0451
 /// use litepulse::head::Header;
 /// let fake = Header {
 ///     wire: Box::new([]), hash: [0; 32], number: 0, timestamp: 0,
-///     parent_hash: [0; 32], state_root: [0; 32],
+///     parent_hash: [0; 32], state_root: [0; 32], trust: None,
 /// };
 /// ```
-#[derive(Debug, Eq, PartialEq)]
 pub struct Header {
     wire: Box<[u8]>,
     hash: Digest,
@@ -99,7 +107,26 @@ pub struct Header {
     timestamp: u64,
     parent_hash: Digest,
     state_root: Digest,
+    trust: Option<TrustedLink>,
 }
+
+impl fmt::Debug for Header {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Header")
+            .field("hash", &self.hash)
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Header {
+    fn eq(&self, other: &Self) -> bool {
+        self.wire == other.wire
+    }
+}
+
+impl Eq for Header {}
 
 impl Header {
     fn check(wire: &[u8], hash: Digest, number: u64) -> Result<Self, HeaderError> {
@@ -108,22 +135,47 @@ impl Header {
             return Err(HeaderError::HashMismatch);
         }
         let decoded = header::Header::decode(wire).map_err(HeaderError::InvalidHeader)?;
-        let fields = rlp::decode(wire)
-            .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
-            .items()
-            .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
-        if uint_field(fields.clone(), NUMBER_FIELD)? != number {
+        if decoded.number() != number {
             return Err(HeaderError::NumberMismatch);
         }
-        let timestamp = uint_field(fields, TIMESTAMP_FIELD)?;
         Ok(Self {
             wire: wire.into(),
             hash,
             number,
-            timestamp,
+            timestamp: timestamp(wire)?,
             parent_hash: decoded.parent_hash(),
             state_root: decoded.state_root(),
+            trust: None,
         })
+    }
+
+    fn from_trusted(wire: &[u8], trust: TrustedLink) -> Result<Self, HeaderError> {
+        Ok(Self {
+            wire: wire.into(),
+            hash: trust.header.block_hash(),
+            number: trust.header.number(),
+            timestamp: timestamp(wire)?,
+            parent_hash: trust.header.parent_hash(),
+            state_root: trust.header.state_root().digest(),
+            trust: Some(trust),
+        })
+    }
+
+    fn check_parent(&self, wire: &[u8], number: u64) -> Result<Self, HeaderError> {
+        let Some(child) = &self.trust else {
+            return Self::check(wire, self.parent_hash, number);
+        };
+        let parent = child
+            .nomination
+            .verify_parent(&child.header, wire)
+            .map_err(kernel_error)?;
+        Self::from_trusted(
+            wire,
+            TrustedLink {
+                nomination: Arc::clone(&child.nomination),
+                header: parent,
+            },
+        )
     }
 
     pub fn wire(&self) -> &[u8] {
@@ -153,15 +205,8 @@ impl Header {
 
 #[cfg(test)]
 pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
-    let fields = rlp::decode(wire)
-        .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
-        .items()
-        .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
-    Ok(Arc::new(Header::check(
-        wire,
-        hash,
-        uint_field(fields, NUMBER_FIELD)?,
-    )?))
+    let decoded = header::Header::decode(wire).map_err(HeaderError::InvalidHeader)?;
+    Ok(Arc::new(Header::check(wire, hash, decoded.number())?))
 }
 
 #[cfg(test)]
@@ -172,9 +217,13 @@ pub(crate) fn fixture_window() -> HeaderWindow {
     window
 }
 
-fn uint_field(mut fields: rlp::Items<'_>, position: usize) -> Result<u64, HeaderError> {
+fn timestamp(wire: &[u8]) -> Result<u64, HeaderError> {
+    let mut fields = rlp::decode(wire)
+        .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
+        .items()
+        .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
     let bytes = fields
-        .nth(position)
+        .nth(TIMESTAMP_FIELD)
         .and_then(rlp::Item::bytes)
         .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
     if bytes.len() > size_of::<u64>() {
@@ -251,6 +300,16 @@ impl fmt::Display for HeaderError {
 
 impl std::error::Error for HeaderError {}
 
+fn kernel_error(error: header::Error) -> HeaderError {
+    match error {
+        header::Error::HeaderHashMismatch | header::Error::ParentHashMismatch => {
+            HeaderError::HashMismatch
+        }
+        header::Error::ParentNumberMismatch => HeaderError::NumberMismatch,
+        error => HeaderError::InvalidHeader(error),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockSelector {
     Latest,
@@ -309,6 +368,7 @@ impl std::error::Error for ResolveError {}
 
 /// The canonical contiguous chain and recently replaced headers, indexed by hash.
 pub struct HeaderWindow {
+    authority: Option<HeadAuthority<Keccak>>,
     config: WindowConfig,
     canonical: BTreeMap<u64, Digest>,
     headers: HashMap<Digest, Arc<Header>>,
@@ -324,6 +384,7 @@ impl HeaderWindow {
             return Err(ConfigError);
         }
         Ok(Self {
+            authority: None,
             config,
             canonical: BTreeMap::new(),
             headers: HashMap::new(),
@@ -332,18 +393,48 @@ impl HeaderWindow {
         })
     }
 
+    /// Create the window owned by the configured consensus ingress.
+    pub fn with_authority(
+        config: WindowConfig,
+        authority: HeadAuthority<Keccak>,
+    ) -> Result<Self, ConfigError> {
+        Ok(Self {
+            authority: Some(authority),
+            ..Self::new(config)?
+        })
+    }
+
+    fn check_claim(&mut self, claim: &HeadClaim, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
+        if let Some(stored) = self.headers.get(&claim.hash)
+            && stored.wire() == wire
+        {
+            claim.check_metadata(stored)?;
+            return Ok(Arc::clone(stored));
+        }
+        let header = match &mut self.authority {
+            Some(authority) => {
+                let nomination = Arc::new(authority.authenticate(claim.hash));
+                let header = TrustedHeader::from_head(&nomination, wire).map_err(kernel_error)?;
+                Header::from_trusted(wire, TrustedLink { nomination, header })?
+            }
+            None => Header::check(wire, claim.hash, claim.number)?,
+        };
+        claim.check_metadata(&header)?;
+        Ok(Arc::new(header))
+    }
+
     pub fn config(&self) -> WindowConfig {
         self.config
     }
 
     /// Publish a consensus-named head. Earlier canonical headers beyond a gap
     /// become eligible only by hash until the parent links are verified.
-    pub fn observe_head(
+    pub(crate) fn observe_head(
         &mut self,
         claim: &HeadClaim,
         wire: &[u8],
     ) -> Result<Arc<Header>, HeaderError> {
-        let incoming = claim.check_header(wire)?;
+        let incoming = self.check_claim(claim, wire)?;
         let bottom = incoming.number.saturating_sub(self.config.headers);
         let mut path = Vec::new();
         let mut header = &incoming;
@@ -412,12 +503,9 @@ impl HeaderWindow {
     }
 
     /// Update safe using a claim directly received for the safe pointer.
-    pub fn observe_safe(
-        &mut self,
-        claim: &HeadClaim,
-        wire: &[u8],
-    ) -> Result<Arc<Header>, HeaderError> {
-        let header = claim.check_header(wire)?;
+    #[cfg(test)]
+    fn observe_safe(&mut self, claim: &HeadClaim, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
+        let header = self.check_claim(claim, wire)?;
         self.check_ptr_age(&header)?;
         self.headers.insert(header.hash, Arc::clone(&header));
         self.safe = Some(header.hash);
@@ -425,12 +513,12 @@ impl HeaderWindow {
     }
 
     /// Update finalized when the consensus endpoint advances its checkpoint.
-    pub fn observe_finalized(
+    pub(crate) fn observe_finalized(
         &mut self,
         claim: &HeadClaim,
         wire: &[u8],
     ) -> Result<Arc<Header>, HeaderError> {
-        let header = claim.check_header(wire)?;
+        let header = self.check_claim(claim, wire)?;
         self.check_ptr_age(&header)?;
         if let Some(existing) = self.finalized.and_then(|hash| self.headers.get(&hash))
             && existing.number >= header.number
@@ -486,16 +574,17 @@ impl HeaderWindow {
         headers
             .try_reserve_exact(wires.len())
             .map_err(|_| HeaderError::Allocation)?;
-        let mut expected_hash = child.parent_hash;
-        let mut previous_number = child.number;
+        let stored = self
+            .headers
+            .get(&child.hash)
+            .ok_or(HeaderError::StaleBackfill)?;
         for wire in wires {
-            let number = previous_number
+            let child = headers.last().unwrap_or(stored);
+            let number = child
+                .number
                 .checked_sub(1)
                 .ok_or(HeaderError::OutsideWindow)?;
-            let parent = Header::check(wire, expected_hash, number)?;
-            expected_hash = parent.parent_hash;
-            previous_number = parent.number;
-            headers.push(Arc::new(parent));
+            headers.push(Arc::new(child.check_parent(wire, number)?));
         }
         Ok(headers)
     }
@@ -573,24 +662,10 @@ impl HeaderWindow {
         if self.canonical.get(&header.number) != Some(&header.hash) {
             return Err(ResolveError::NonCanonical(header.hash));
         }
-        let root = issue_root(&header)?;
+        let trust = header.trust.as_ref().ok_or(ResolveError::RootUnavailable)?;
+        let root = trust.header.state_root();
         Ok((header, root))
     }
-}
-
-#[cfg(feature = "provisional-head")]
-fn issue_root(header: &Header) -> Result<TrustedRoot<Keccak>, ResolveError> {
-    use litepulse_verify::consensus::AuthenticatedHead;
-
-    // The window publishes a head only after the consensus claim checks its
-    // hash, and publishes ancestors only after checks against their children.
-    let head = AuthenticatedHead::provisional(header.hash, Keccak);
-    TrustedRoot::from_header(&head, header.wire()).map_err(|_| ResolveError::RootUnavailable)
-}
-
-#[cfg(not(feature = "provisional-head"))]
-fn issue_root(_: &Header) -> Result<TrustedRoot<Keccak>, ResolveError> {
-    Err(ResolveError::RootUnavailable)
 }
 
 #[cfg(test)]
@@ -901,9 +976,8 @@ mod tests {
         assert!(window.backfill_tip().is_none());
     }
 
-    #[cfg(not(feature = "provisional-head"))]
     #[test]
-    fn default_build_cannot_issue_a_root_for_an_admitted_head() {
+    fn window_without_consensus_authority_cannot_issue_a_root() {
         let window = fixture_window();
         assert!(window.resolve(BlockSelector::Latest).is_ok());
         assert!(matches!(
@@ -912,13 +986,16 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "provisional-head")]
     #[test]
     fn roots_require_a_named_head_and_checked_in_window_ancestors() {
-        let mut window = HeaderWindow::new(WindowConfig {
-            state: 1, // Exercise both sides of the closest historical boundary.
-            ..WindowConfig::default()
-        })
+        let authority = HeadAuthority::take(Keccak).unwrap();
+        let mut window = HeaderWindow::with_authority(
+            WindowConfig {
+                state: 1, // Exercise both sides of the closest historical boundary.
+                ..WindowConfig::default()
+            },
+            authority,
+        )
         .unwrap();
         let (old, old_wire) = fixture([0; 32], 0, 3);
         let (parent, parent_wire) = fixture(old.hash, 1, 4);
@@ -965,5 +1042,24 @@ mod tests {
             window.resolve_state(BlockSelector::Number(old.number)),
             Err(ResolveError::OutsideWindow(_))
         ));
+        let (successor, successor_wire) = fixture(latest.hash, 3, 5);
+        window.observe_head(&successor, &successor_wire).unwrap();
+        assert_eq!(
+            window
+                .resolve_state(BlockSelector::Latest)
+                .unwrap()
+                .1
+                .digest(),
+            successor.state_root
+        );
+        // The old head is independently trusted and remains on the linked chain.
+        assert_eq!(
+            window
+                .resolve_state(BlockSelector::Number(latest.number))
+                .unwrap()
+                .1
+                .digest(),
+            latest.state_root
+        );
     }
 }

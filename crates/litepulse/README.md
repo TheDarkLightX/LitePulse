@@ -14,7 +14,9 @@ cargo run --locked -p litepulse -- \
   --beacon http://127.0.0.1:3500 \
   --beacon.max-response-bytes "$BEACON_MAX_RESPONSE_BYTES" \
   --peers /path/to/serving-peers.txt \
-  --datadir /path/to/litepulse-data
+  --datadir /path/to/litepulse-data \
+  --state.cache-entries "$STATE_CACHE_ENTRIES" \
+  --state.code-cache-bytes "$STATE_CODE_CACHE_BYTES"
 ```
 
 LitePulse follows the execution hash announced by the configured Beacon URL.
@@ -29,15 +31,14 @@ directory already has remembered peers.
 The binary prints the bound address and the block hash of each accepted
 head. It checks block bodies and receipts against those headers and serves
 recent block, transaction, receipt, log, and fee queries from verified data.
-The default build refuses state reads and calls. Build with
-`--features provisional-head` to enable proof-backed `eth_getBalance`,
+The service provides proof-backed `eth_getBalance`,
 `eth_getTransactionCount`, `eth_getStorageAt` and `eth_getCode` at the
-latest block or a linked block inside the state window. Supply
-`--state.cache-entries` for retained account and storage entries and
-`--state.code-cache-bytes` for retained code and its index entries.
-The experimental build identifies itself at startup and in `/api/status`.
-Its head module authenticates the claims supplied to the kernel's root
-issuer. The service has no local transaction pool.
+latest block or a linked block inside the state window. The configured
+consensus ingress owns the kernel's authority to name execution headers.
+Ancestor roots are derived through the kernel's checked parent links.
+Supply a positive `--state.cache-entries` limit for retained account and
+storage entries and `--state.code-cache-bytes` for retained code and its
+index entries. The service has no local transaction pool.
 
 State responses report SNAP waves, completed exchanges and bytes in
 `x-litepulse-*` headers. A wave can send several requests. Payload bytes
@@ -55,8 +56,8 @@ to the same latest head. Validator execution and deposit history are pending.
 `GET /ready` returns the status of each readiness check and responds
 with 503 while a check is pending or failing. `GET /api/status` gives the
 operational snapshot. `GET /metrics` exposes Prometheus text metrics on
-the same listener. With the experimental feature, the state check requires
-a verified WPLS account proof from a recent canonical head.
+the same listener. The state check requires a verified WPLS account proof
+from a recent canonical head.
 
 The default execution-directory ceiling is 3 GiB. The execution directory
 plus directories listed in `--disk.watch` have an 8 GB ceiling. Use

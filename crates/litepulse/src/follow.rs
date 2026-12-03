@@ -45,7 +45,7 @@ impl Follower {
         }
     }
 
-    pub fn window(&self) -> &RwLock<HeaderWindow> {
+    pub(crate) fn window(&self) -> &RwLock<HeaderWindow> {
         &self.window
     }
 

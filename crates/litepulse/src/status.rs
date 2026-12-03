@@ -665,7 +665,6 @@ impl Snapshot {
         status.extend([
             ("version".into(), json!(env!("CARGO_PKG_VERSION"))),
             ("mode".into(), json!("rpc")),
-            ("provisionalHead".into(), json!(cfg!(feature = "provisional-head"))),
             ("validation".into(), json!(false)),
             ("chainId".into(), json!(PULSE_CHAIN_ID)),
             ("uptimeSec".into(), json!(self.uptime.as_secs())),
