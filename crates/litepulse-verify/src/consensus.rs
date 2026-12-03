@@ -1,6 +1,7 @@
 //! Authority-bearing results for use by consensus ingestion.
 
 use crate::{
+    header::{self, Header},
     hex_prefix::Nibbles,
     state::{self, Account, Address, Word},
     trie::{self, Digest, Hasher},
@@ -115,36 +116,148 @@ impl<H: Hasher> TrustedRoot<H> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+mod channel {
     use super::*;
-    use tiny_keccak::{Hasher as _, Keccak};
 
-    struct TestKeccak;
-    impl Hasher for TestKeccak {
-        fn hash(&self, bytes: &[u8]) -> Digest {
-            let mut engine = Keccak::v256();
-            let mut result = Digest::default();
-            engine.update(bytes);
-            engine.finalize(&mut result);
-            result
+    /// A head notification received across the authenticated consensus boundary.
+    ///
+    /// The notification carries the hash adapter selected by that boundary.
+    ///
+    /// ```compile_fail,E0451
+    /// use litepulse_verify::consensus::AuthenticatedHead;
+    /// fn forge<H>(hash: H) -> AuthenticatedHead<H> {
+    ///     AuthenticatedHead { block_hash: [0; 32], hash }
+    /// }
+    /// ```
+    pub struct AuthenticatedHead<H> {
+        block_hash: Digest,
+        hash: H,
+    }
+
+    impl<H: Hasher + Clone> TrustedRoot<H> {
+        /// Decode and authenticate the execution header named by the notification.
+        ///
+        /// The root is read from the verified header. A borrowed notification
+        /// allows retrying if a peer supplies an invalid header.
+        pub fn from_header(
+            head: &AuthenticatedHead<H>,
+            wire: &[u8],
+        ) -> Result<Self, header::Error> {
+            let header = Header::decode(wire)?;
+            let hash = head.hash.clone();
+            header.check_hash(&hash, head.block_hash)?;
+            Ok(Self {
+                digest: header.state_root(),
+                hash,
+            })
         }
     }
 
-    #[test]
-    fn sealed_authority_can_verify_and_refuse() -> Result<(), trie::Error> {
-        let leaf = [0xc2, 0x20, 0x01];
-        let hash = TestKeccak;
-        // This fixture chooses its checkpoint before invoking the public verifier.
-        let trusted = TrustedRoot {
-            digest: hash.hash(&leaf),
-            hash,
-        };
-        let key = Nibbles::from_nibbles(&[]).map_err(trie::Error::HexPrefix)?;
-        let verified = trusted.verify(key, &[&leaf])?;
-        assert_eq!(verified.root(), trusted.digest());
-        assert_eq!(verified.into_value(), Some(&[1][..]));
-        assert!(trusted.verify(key, &[trie::EMPTY_TRIE]).is_err());
-        Ok(())
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::rlp;
+        use alloc::vec::Vec;
+        use tiny_keccak::{Hasher as _, Keccak};
+
+        #[derive(Clone, Copy)]
+        struct TestKeccak;
+
+        impl Hasher for TestKeccak {
+            fn hash(&self, bytes: &[u8]) -> Digest {
+                let mut engine = Keccak::v256();
+                let mut result = Digest::default();
+                engine.update(bytes);
+                engine.finalize(&mut result);
+                result
+            }
+        }
+
+        fn head_for(wire: &[u8]) -> AuthenticatedHead<TestKeccak> {
+            AuthenticatedHead {
+                block_hash: TestKeccak.hash(wire),
+                hash: TestKeccak,
+            }
+        }
+
+        fn header_wire(state_root: &Digest) -> Result<Vec<u8>, rlp::Error> {
+            let zero_digest = Digest::default();
+            // A legacy header has a 2048-bit bloom and a 64-bit nonce.
+            let bloom = [0; 2048 / u8::BITS as usize];
+            let nonce = [0; size_of::<u64>()];
+            let author = Address::default();
+            let fields: &[&[u8]] = &[
+                &zero_digest, // Parent hash.
+                &zero_digest, // Ommers hash.
+                &author,
+                state_root,
+                &zero_digest, // Transactions root.
+                &zero_digest, // Receipts root.
+                &bloom,
+                &[],          // Difficulty.
+                &[],          // Block number.
+                &[],          // Gas limit.
+                &[],          // Gas used.
+                &[],          // Timestamp.
+                &[],          // Extra data.
+                &zero_digest, // Mix hash.
+                &nonce,
+            ];
+            let encoded: Vec<_> = fields
+                .iter()
+                .map(|field| rlp::encode_bytes(field))
+                .collect::<Result<_, _>>()?;
+            rlp::encode_encoded_list(encoded.iter().map(Vec::as_slice))
+        }
+
+        #[test]
+        fn header_authority_matrix() -> Result<(), rlp::Error> {
+            let first_root = Digest::default();
+            let other_root = [1; size_of::<Digest>()];
+            let first = header_wire(&first_root)?;
+            let other = header_wire(&other_root)?;
+            // An empty list is canonical RLP with no execution-header fields.
+            let candidates: &[(&[u8], Result<Digest, header::Error>)] = &[
+                (&first, Ok(first_root)),
+                (&other, Ok(other_root)),
+                (&[0xc0], Err(header::Error::FieldCount)),
+            ];
+            for (named, _) in candidates {
+                let head = head_for(named);
+                for (supplied, decoded) in candidates {
+                    let expected = if supplied == named {
+                        *decoded
+                    } else {
+                        decoded.and(Err(header::Error::HeaderHashMismatch))
+                    };
+                    let result = TrustedRoot::from_header(&head, supplied);
+                    assert_eq!(result.map(|root| root.digest()), expected);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn root_from_named_header_verifies_state() -> Result<(), rlp::Error> {
+            let leaf = [0xc2, 0x20, 0x01];
+            let state_root = TestKeccak.hash(&leaf);
+            let named_wire = header_wire(&state_root)?;
+            let unrelated = header_wire(&Digest::default())?;
+            let head = head_for(&named_wire);
+            let key = Nibbles::from_nibbles(&[]);
+
+            let wrong = TrustedRoot::from_header(&head, &unrelated);
+            assert!(matches!(wrong, Err(header::Error::HeaderHashMismatch)));
+
+            let verified = TrustedRoot::from_header(&head, &named_wire)
+                .ok()
+                .zip(key.ok())
+                .and_then(|(root, key)| root.verify(key, &[&leaf]).ok());
+            assert_eq!(verified.as_ref().map(Verified::root), Some(state_root));
+            assert_eq!(verified.and_then(Verified::into_value), Some(&[1][..]));
+            Ok(())
+        }
     }
 }
+
+pub use channel::AuthenticatedHead;
