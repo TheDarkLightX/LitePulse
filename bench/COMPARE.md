@@ -245,6 +245,8 @@ axis and, as text, the medians, the ratio of medians, its bootstrap interval
 and the verdict. The order of the rows is fixed in the script and does not
 depend on the results. No kind is left out; one the script has no name for
 is drawn under its raw name. The same summary always gives the same bytes.
+`--table FILE` also writes those rows as a Markdown table, with the same
+order, rounding and words.
 
 The scanner exits nonzero for known local identities, home paths, enodes,
 non-loopback IP addresses and unscannable files. Use `--name` for the known

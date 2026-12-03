@@ -83,6 +83,22 @@ class ChartTest(unittest.TestCase):
             self.assertEqual(len(dots), 2 * 6 + 2)  # two per row and two in the legend
             self.assertTrue(all(float(node.attrib["r"]) >= 4 for node in dots))
 
+    def test_table_has_the_figure_rows_in_the_same_order_and_words(self):
+        data = summary()
+        lines = chart.table(data, "Go service", "LitePulse (Rust)").splitlines()
+        body = [line.split("|")[1].strip() for line in lines[2:]]
+        expected = []
+        for title, items in chart.rows(data):
+            expected.append(f"**{title}**")
+            expected.extend(name for name, _ in items)
+        self.assertEqual(body, expected)
+        self.assertIn("| Balance | 90.0 | 30.0 | **3.0×** | 2.5–3.5× | **at least 2× faster** | 8 |", lines)
+        self.assertIn("| Gas estimate, plain transfer | 40.0 | 60.0 | 0.67× | 0.50–0.80× | slower | 8 |", lines)
+        self.assertIn("| Transaction receipt | 5.00 | 0.50 | 10× | — | too few pairs | 5 |", lines)
+        ranked = chart.table(summary(speed_ratio_suppression="traced"), "Go service", "LitePulse (Rust)")
+        self.assertNotIn("**at least", ranked)
+        self.assertIn("not ranked", ranked)
+
     def test_rounding_keeps_a_ratio_just_under_two_visible(self):
         self.assertEqual(chart.multiple(1.96), "1.96×")
         self.assertEqual(chart.multiple(1.996), "2.0×")

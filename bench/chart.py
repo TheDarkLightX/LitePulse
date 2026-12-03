@@ -199,14 +199,13 @@ def render(summary, theme, upstream_name, candidate_name, source):
             for role, right in zip(ROLES, column_right):
                 out.append(text(right, baseline, milliseconds(medians[role]), anchor="end", numeric=True))
             ratio, interval = row["ratio_of_medians"], row["bootstrap_95"]
-            decided = row["verdict"] == "at least 2x faster"
+            decided = row["verdict"] == "at least 2x faster" and not suppressed and interval is not None
             out.append(text(column_right[2], baseline, "—" if ratio is None else multiple(ratio), anchor="end",
                             numeric=True, weight=600 if decided else None))
             out.append(text(column_right[3], baseline,
                             "—" if interval is None else f"{multiple(interval[0])[:-1]}–{multiple(interval[1])}",
                             anchor="end", numeric=True, fill="muted"))
-            verdict = ("not ranked" if suppressed else "too few pairs" if interval is None
-                       else VERDICTS.get(row["verdict"], row["verdict"]))
+            verdict = verdict_words(row, suppressed)
             out.append(text(column_right[3] + 14, baseline, verdict, weight=600 if decided else None,
                             fill="ink" if decided or row["verdict"] == "slower" else "muted"))
             y += ROW
@@ -218,6 +217,38 @@ def render(summary, theme, upstream_name, candidate_name, source):
     return "\n".join(out) + "\n"
 
 
+def verdict_words(row, suppressed):
+    if suppressed:
+        return "not ranked"
+    if row["bootstrap_95"] is None:
+        return "too few pairs"
+    return VERDICTS.get(row["verdict"], row["verdict"])
+
+
+def table(summary, upstream_name, candidate_name):
+    """The figure's rows as a Markdown table: the same kinds, order, rounding and words."""
+    if summary.get("schema") != SUMMARY_SCHEMA:
+        raise ValueError("expected a comparison summary")
+    suppressed = summary.get("speed_ratio_suppression")
+    lines = [f"| Request | {upstream_name}, median ms | {candidate_name}, median ms | Go ÷ Rust | 95% interval | Verdict | Pairs |",
+             "|---|---:|---:|---:|---:|---|---:|"]
+    for title, items in rows(summary):
+        lines.append(f"| **{title}** | | | | | | |")
+        for name, row in items:
+            ratio, interval = row["ratio_of_medians"], row["bootstrap_95"]
+            decided = row["verdict"] == "at least 2x faster" and not suppressed and interval is not None
+            words = verdict_words(row, suppressed)
+            lines.append("| " + " | ".join((
+                name,
+                *(milliseconds(row[f"{role}_latency_ns"]["median"]) for role in ROLES),
+                "—" if ratio is None else f"**{multiple(ratio)}**" if decided else multiple(ratio),
+                "—" if interval is None else f"{multiple(interval[0])[:-1]}–{multiple(interval[1])}",
+                f"**{words}**" if decided else words,
+                f"{row['compared']:,}",
+            )) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path, help="summary.json from bench/report.py")
@@ -225,6 +256,7 @@ def main(argv=None):
     parser.add_argument("--upstream-name", default="Go service")
     parser.add_argument("--candidate-name", default="LitePulse (Rust)")
     parser.add_argument("--source", default="summary.json", help="how the figure names its data")
+    parser.add_argument("--table", type=Path, help="also write the rows as a Markdown table to this file")
     args = parser.parse_args(argv)
     try:
         summary = json.loads(args.summary.read_text(encoding="utf-8"))
@@ -232,6 +264,8 @@ def main(argv=None):
         for theme in THEMES:
             (args.out / f"comparison-{theme}.svg").write_text(
                 render(summary, theme, args.upstream_name, args.candidate_name, args.source), encoding="utf-8")
+        if args.table:
+            args.table.write_text(table(summary, args.upstream_name, args.candidate_name), encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"chart: {error}", file=sys.stderr)
         return 1
