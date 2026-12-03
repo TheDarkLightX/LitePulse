@@ -26,6 +26,10 @@ spec.loader.exec_module(fixtures)
 # Allows a real binary to open its ephemeral listener and the relay to deliver
 # its first poll, while forcing a readiness timeout before the production grace.
 EMPTY_STARTUP_SECONDS = 8
+# The fixtures write a few kilobytes: the free-space guard is exercised by its own test.
+NO_DISK_GUARD = ("--min-free-bytes", "0")
+# More than any filesystem holds: a 64-bit byte count's largest value.
+UNREACHABLE_FREE_BYTES = (1 << 64) - 1
 
 
 def command(*args):
@@ -38,7 +42,8 @@ def read(file):
 
 def run_driver(driver, *args):
     cpu = str(min(os.sched_getaffinity(0)))
-    return subprocess.run(command(HERE / "compare.py", *args, "--driver", driver, "--driver-cpus", cpu),
+    return subprocess.run(command(HERE / "compare.py", *args, "--driver", driver, "--driver-cpus", cpu,
+                                  *(() if "--min-free-bytes" in args else NO_DISK_GUARD)),
                           text=True, capture_output=True)
 
 
@@ -61,6 +66,40 @@ class OfflineBeacon(BaseHTTPRequestHandler):
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_limits_are_the_callers_to_state(self):
+        cpu = str(min(os.sched_getaffinity(0)))
+        base = ("attach", "--out", "unused", "--driver", "unused", "--driver-cpus", cpu, "--workload", "unused",
+                "--upstream", "http://127.0.0.1:1", "--candidate", "http://127.0.0.1:2")
+        for extra, flag in (((), "--min-free-bytes"),
+                            ((*NO_DISK_GUARD, "--upstream-ready", "http://127.0.0.1:1/ready"), "--startup-seconds")):
+            result = subprocess.run(command(HERE / "compare.py", *base, *extra), text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(flag, result.stderr)
+
+    @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    def test_free_space_guard_stops_before_any_request(self):
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            services = [fixtures.serve(role, stack) for role in ("upstream", "candidate")]
+            plan = root / "fixture.json"
+            plan.write_text(json.dumps({
+                "version": 1, "head_anchor": {"number": hex(fixtures.ANCHOR_HEIGHT),
+                                               "hash": fixtures.block_hash(fixtures.ANCHOR_HEIGHT)},
+                "requests": [fixtures.request("balance", "cold", "eth_getBalance",
+                                              ["0x1", hex(fixtures.ANCHOR_HEIGHT)])],
+            }))
+            out = root / "results"
+            result = run_driver(os.environ["LITEPULSE_BENCH_BINARY"], "attach", "--out", out,
+                                "--upstream", f"http://127.0.0.1:{services[0].server_port}",
+                                "--candidate", f"http://127.0.0.1:{services[1].server_port}",
+                                "--workload", plan, "--min-free-bytes", str(UNREACHABLE_FREE_BYTES))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            manifest = read(out / "manifest.json")
+            self.assertEqual(manifest["status"], "stopped")
+            self.assertEqual(manifest["stop_reason"], "disk free-space guard tripped")
+            self.assertEqual(manifest["profile"]["min_free_bytes"], UNREACHABLE_FREE_BYTES)
+            self.assertFalse((out / "cohort-0001" / "rpc.jsonl").exists())
+
     @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
     def test_attach_and_report_replay(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
@@ -115,6 +154,7 @@ class ComparisonTest(unittest.TestCase):
             cpu = str(min(os.sched_getaffinity(0)))
             argv = command(HERE / "compare.py", "attach", "--out", out, "--workload", plan,
                            "--driver", os.environ["LITEPULSE_BENCH_BINARY"], "--driver-cpus", cpu,
+                           *NO_DISK_GUARD,
                            "--upstream", f"http://127.0.0.1:{left.server_port}",
                            "--candidate", f"http://127.0.0.1:{right.server_port}")
             raw = out / "cohort-0001" / "rpc.jsonl"

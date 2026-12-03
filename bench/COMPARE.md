@@ -53,6 +53,7 @@ python3.12 bench/compare.py spawn \
   --beacon "$BEACON" --peers "$PEER_FILE" --sampler "$SAMPLER" \
   --out comparison-trial --replicates 2 --cohorts 1 \
   --go-cpus "$GO_CPUS" --rust-cpus "$RUST_CPUS" --driver-cpus "$DRIVER_CPUS" \
+  --startup-seconds "$STARTUP_SECONDS" --min-free-bytes "$MIN_FREE_BYTES" \
   --rust-arg=--beacon.max-response-bytes --rust-arg="$BEACON_MAX_RESPONSE_BYTES" \
   --rust-arg=--state.cache-entries --rust-arg="$STATE_CACHE_ENTRIES" \
   --rust-arg=--state.code-cache-bytes --rust-arg="$STATE_CODE_CACHE_BYTES" \
@@ -99,10 +100,15 @@ flight globally. Sampler calls leave a 500 ms gap after completion. The
 request, which includes the Go 20 s EVM budget, the 5 s HTTP allowance and 1 s
 for local transport. If you change the Go EVM deadline, set
 `--timeout-ms` to the new deadline plus 6 s and record the profile.
-The same client deadline applies to both arms. The head-change control waits up to 90 s. Startup allows
-300 s by default and readiness polls use the Go service's 5 s cadence. A caller
-can override the startup deadline explicitly. The root and output filesystems
-must each have at least 6 GiB free.
+The same client deadline applies to both arms. The head-change control waits up to 90 s.
+Readiness polls use the Go service's 5 s cadence.
+
+Two limits are yours to state, because nothing outside your machine defines
+them. `--startup-seconds` is how long each service may take, from its start, to
+open its listeners and to pass readiness for the first time. `--min-free-bytes`
+is the free space below which the run stops, checked on the root filesystem
+and on the output filesystem. Zero turns that check off. The manifest records
+both values.
 [SNAP hedge](../pulselite/internal/p2pnet/node.go#L862)
 [EVM budget](../pulselite/internal/config/config.go#L131)
 [HTTP allowance](../pulselite/cmd/pulselite/main.go#L344)

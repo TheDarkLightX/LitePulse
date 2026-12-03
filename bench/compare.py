@@ -39,14 +39,12 @@ PACE_MS = 500
 RPC_TIMEOUT_MS = 26_000
 # pulselite/internal/status/status.go:35,42,189.
 HEAD_WAIT_MS = 90_000
-STARTUP_SECONDS = 300
 READY_POLL_SECONDS = 5
 # Vendor p2p/server.go:53,857 (30 seconds) and p2p/dial.go:41-43 (35).
 DIAL_GAP_SECONDS = 35
 # pulselite/cmd/pulselite/main.go:466 and crates/litepulse/src/runtime.rs:24
 # give handlers ten seconds, plus the same one-second local exit allowance.
 STOP_SECONDS = 11
-DISK_FREE_BYTES = 6 << 30  # Registered root-drive stop line.
 STAT_BLOCK_BYTES = 512  # Linux stat(2) st_blocks unit.
 KIB = 1024  # Linux /proc labels its KiB counters kB.
 POLL_SECONDS = PACE_MS / 1000
@@ -111,6 +109,13 @@ def url(value):
             or parsed.fragment or parsed.query):
         raise argparse.ArgumentTypeError("expected an HTTP(S) URL without credentials, query or fragment")
     return value.rstrip("/")
+
+
+def free_bytes(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
 
 
 def beacon_url(value):
@@ -217,7 +222,10 @@ def parser():
         mode.add_argument("--replicates", type=positive)
         mode.add_argument("--cohorts", type=positive)
         mode.add_argument("--targets", type=Path, help="prior summary.json's per-stratum sample targets")
-        mode.add_argument("--startup-seconds", type=positive, default=STARTUP_SECONDS)
+        mode.add_argument("--startup-seconds", type=positive,
+                          help="deadline for listeners and first readiness, per service, from its start")
+        mode.add_argument("--min-free-bytes", type=free_bytes, required=True,
+                          help="stop when the root or output filesystem has less free space; 0 disables the guard")
         mode.add_argument("--timeout-ms", type=positive,
                           help="shared driver and sampler deadline (default 26000)")
     launch.add_argument("--go", type=Path, required=True)
@@ -257,7 +265,7 @@ class Comparison:
                          "binaries": {}, "cohorts": [], "listeners": {}, "ready_seconds": {},
                          "profile": {"pace_ms": PACE_MS, "timeout_ms": args.timeout_ms, "head_wait_ms": HEAD_WAIT_MS,
                                      "startup_seconds": args.startup_seconds, "readiness_poll_seconds": READY_POLL_SECONDS,
-                                     "disk_free_bytes": DISK_FREE_BYTES, "driver_cpus": args.driver_cpus,
+                                     "min_free_bytes": args.min_free_bytes, "driver_cpus": args.driver_cpus,
                                      "replicates": args.replicates}}
         source = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, text=True, capture_output=True)
         self.manifest["commit"] = source.stdout.strip() if source.returncode == 0 else None
@@ -368,7 +376,7 @@ class Comparison:
         if self.interrupted is not None:
             raise Stopped(f"interrupted by {signal.Signals(self.interrupted).name}")
         for path in (Path("/"), self.out):
-            if shutil.disk_usage(path).free < DISK_FREE_BYTES:
+            if shutil.disk_usage(path).free < self.args.min_free_bytes:
                 raise Stopped("disk free-space guard tripped")
 
     def http_ready(self, endpoint, timeout=LOCAL_TIMEOUT_SECONDS):
@@ -664,6 +672,11 @@ def refused_upstream(enabled):
 
 
 def validate(cli, args):
+    # No outside definition fixes how long a service may take to start: the caller states it
+    # whenever the runner waits for a listener or for readiness.
+    waits = args.mode == "spawn" or args.upstream_ready or args.candidate_ready
+    if waits and args.startup_seconds is None:
+        cli.error("waiting for listeners or readiness requires --startup-seconds")
     args.out = args.out.resolve()
     args.driver = args.driver.resolve(strict=True)
     peers = []
