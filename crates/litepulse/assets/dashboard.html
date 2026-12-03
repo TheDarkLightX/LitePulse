@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
 <title>LitePulse</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzBkMTExNyIvPjxwb2x5bGluZSBwb2ludHM9IjMsMTcgMTAsMTcgMTMsOCAxNywyNSAyMCwxMyAyMywxNyAyOSwxNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjM2VjZjhlIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+">
 <style>
 :root {
   --bg: #0d1117; --panel: #151b23; --line: #262e3a; --text: #e6eaf0; --dim: #93a0b0;
@@ -24,7 +25,8 @@
 body { margin: 0; background: var(--bg); color: var(--text);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 40px; }
-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px;
+  padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 h1 { font-size: 20px; margin: 0; letter-spacing: .01em; display: flex; align-items: center; gap: 8px; }
 h1 svg { width: 34px; height: 18px; stroke: var(--good); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 10px; }
@@ -32,10 +34,16 @@ h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacin
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
   border: 1px solid currentColor; font-size: 13px; font-weight: 600; }
 .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill { background: color-mix(in srgb, currentColor 12%, transparent); }
+.pill.good::before { animation: beat 2.4s ease-out infinite; }
+@keyframes beat { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 60%, transparent); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
 .good { color: var(--good); } .wait { color: var(--wait); } .bad { color: var(--bad); }
 .grid { display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; grid-column: span 12; min-width: 0; }
 @media (min-width: 760px) { .half { grid-column: span 6; } .third { grid-column: span 4; } }
+.state { border-left-width: 3px; transition: border-color .4s ease; }
+.state[data-state=good] { border-left-color: var(--good); } .state[data-state=wait] { border-left-color: var(--wait); }
+.state[data-state=bad] { border-left-color: var(--bad); }
 .summary { font-size: 17px; margin: 0 0 12px; }
 ul.checks { list-style: none; margin: 0; padding: 0; }
 ul.checks li { display: grid; grid-template-columns: 22px 1fr; gap: 2px 6px; padding: 7px 0; border-top: 1px solid var(--line); }
@@ -46,7 +54,10 @@ dt { color: var(--dim); } dd { margin: 0; text-align: right; font-variant-numeri
 .big { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.15; }
 .sub { color: var(--dim); font-size: 13px; }
 .meter { height: 6px; border-radius: 3px; background: var(--bar); overflow: hidden; margin: 6px 0 2px; }
-.meter i { display: block; height: 100%; width: 0; background: var(--accent); }
+.meter i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width .4s ease; }
+.spark { display: flex; align-items: flex-end; gap: 3px; height: 36px; margin-top: 6px; }
+.spark i { flex: 1; min-height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; opacity: .8; }
+.spark i:last-child { opacity: 1; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 6px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--dim); font-weight: 500; font-size: 12px; border-top: 0; }
@@ -59,7 +70,8 @@ td .meter { width: 72px; display: inline-block; vertical-align: middle; margin: 
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 code, .url { font-family: var(--mono); font-size: 13px; background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 9px; overflow-wrap: anywhere; }
-pre { margin: 10px 0 0; }
+.codebox { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; }
+pre { flex: 1; min-width: 0; margin: 0; }
 pre code { display: block; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
 button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 12px; cursor: pointer; }
@@ -67,6 +79,10 @@ button:hover { border-color: var(--accent); } button:focus-visible { outline: 2p
 .note { color: var(--dim); font-size: 13px; margin: 10px 0 0; }
 footer { color: var(--dim); font-size: 13px; margin-top: 18px; }
 a { color: var(--accent); }
+tbody tr:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+tr.new td { animation: arrive 1.8s ease-out; }
+@keyframes arrive { from { background: color-mix(in srgb, var(--good) 24%, transparent); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -79,7 +95,7 @@ a { color: var(--accent); }
 </header>
 
 <div class="grid">
-  <section class="card half" aria-labelledby="h-ready">
+  <section id="readyCard" class="card half state" data-state="wait" aria-labelledby="h-ready">
     <h2 id="h-ready">Readiness</h2>
     <p id="summary" class="summary">Waiting for the first status report.</p>
     <ul id="checks" class="checks"></ul>
@@ -95,7 +111,7 @@ a { color: var(--accent); }
     </dl>
     <div class="row" style="margin-top:12px"><button id="addChain" type="button">Add to browser wallet</button><span id="walletMsg" class="sub" role="status"></span></div>
     <p id="hostNote" class="note" hidden>This address works from this computer only. From another device, use this computer's network address and make sure the service listens on it.</p>
-    <pre><code id="curl"></code></pre>
+    <div class="codebox"><pre><code id="curl"></code></pre><button id="copyCurl" type="button" aria-label="Copy the command">Copy</button></div>
   </section>
 
   <section class="card third" aria-labelledby="h-head">
@@ -108,12 +124,15 @@ a { color: var(--accent); }
       <dt>Base fee</dt><dd id="baseFee">&ndash;</dd>
       <dt>Gas price</dt><dd id="gasPrice">&ndash;</dd>
     </dl>
+    <div class="sub" style="margin-top:12px">Gas used, recent blocks</div>
+    <div id="spark" class="spark" role="img" aria-label="No block yet"></div>
   </section>
 
   <section class="card third" aria-labelledby="h-peers">
     <h2 id="h-peers">Peers and consensus</h2>
     <div id="peers" class="big">&ndash;</div>
     <div id="peersSub" class="sub">&nbsp;</div>
+    <div class="meter" role="img" aria-label="Share of connected peers offering state"><i id="peerBar"></i></div>
     <dl style="margin-top:10px">
       <dt>Consensus client</dt><dd id="cl">&ndash;</dd>
       <dt>Head slot</dt><dd id="slot">&ndash;</dd>
@@ -191,9 +210,19 @@ function meter(id, used, cap) {
 }
 function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
 
+// The head's age is counted on between polls once a second, because it is shown in whole seconds.
+const AGE_TICK_MS = 1000;
+// How long a button says "Copied" before its own label returns: time to read one word.
+const COPY_NOTE_MS = 2000;
+let headSeen = null, seenBlocks = null;
+function showHeadAge() {
+  set("headAge", headSeen ? age(headSeen.age + (performance.now() - headSeen.at) / 1000) + " old" : " ");
+}
+
 function render(s) {
   const state = s.ready ? "good" : s.state === "starting" ? "wait" : "bad";
   $("pill").className = "pill " + state;
+  $("readyCard").dataset.state = state;
   set("pill", s.ready ? "Ready" : s.state === "starting" ? "Starting" : "Not ready");
   set("summary", s.summary || "");
   set("version", [s.version ? "version " + s.version : "", s.mode ? s.mode + " mode" : ""].filter(Boolean).join(" · "));
@@ -214,7 +243,8 @@ function render(s) {
 
   const h = s.head || {};
   set("head", num(h.number) ? "#" + int(h.number) : "–");
-  set("headAge", num(h.ageSec) ? age(h.ageSec) + " old" : " ");
+  headSeen = num(h.ageSec) ? { age: h.ageSec, at: performance.now() } : null;
+  showHeadAge();
   const lag = num(s.networkHead) && num(h.number) ? s.networkHead - h.number : null;
   set("netHead", num(s.networkHead) ? "#" + int(s.networkHead) + (lag > 0 ? " (" + int(lag) + " ahead)" : "") : "–");
   set("finalized", num(s.finalized) ? "#" + int(s.finalized) : "–");
@@ -225,6 +255,7 @@ function render(s) {
   const p = s.p2p || {};
   set("peers", num(p.snap) ? int(p.snap) : "–");
   set("peersSub", num(p.snap) ? "peers offering state" + (num(p.eth) ? ", " + int(p.eth) + " connected" : "") : " ");
+  $("peerBar").style.width = num(p.snap) && num(p.eth) && p.eth > 0 ? (Math.min(1, p.snap / p.eth) * 100).toFixed(0) + "%" : "0";
   const c = s.consensus || {};
   set("cl", c.reachable === false ? "unreachable" : c.isSyncing ? "syncing" : c.reachable ? (c.isOptimistic ? "following (optimistic)" : "following") : "–");
   $("cl").className = c.reachable === false ? "bad" : c.isSyncing ? "wait" : "";
@@ -245,8 +276,10 @@ function render(s) {
   const rows = Array.isArray(s.recentBlocks) ? s.recentBlocks : [];
   if (rows.length) {
     const body = $("blocks"); body.replaceChildren();
+    const spark = $("spark"), shares = []; spark.replaceChildren();
     for (const b of rows) {
       const tr = document.createElement("tr");
+      if (seenBlocks && typeof b.hash === "string" && !seenBlocks.has(b.hash)) tr.className = "new";
       const used = num(b.gasUsed) && num(b.gasLimit) && b.gasLimit > 0 ? b.gasUsed / b.gasLimit : null;
       const gasCell = cell(used === null ? "–" : Math.round(used * 100) + "%");
       if (used !== null) { const m = document.createElement("span"); m.className = "meter"; const i = document.createElement("i"); i.style.width = (used * 100).toFixed(0) + "%"; m.append(i); gasCell.append(m); }
@@ -255,7 +288,15 @@ function render(s) {
       tr.append(cell(num(b.number) ? "#" + int(b.number) : "–"), hashCell, cell(age(b.ageSec)),
         cell(num(b.txs) && b.txs >= 0 ? int(b.txs) : "–"), gasCell, cell(fee(b.baseFeeGwei, true)));
       body.append(tr);
+      if (used !== null) {
+        // Rows arrive newest first; the strip reads oldest to newest, left to right.
+        const bar = document.createElement("i"), share = Math.round(used * 100) + "%";
+        bar.style.height = share; bar.title = (num(b.number) ? "#" + int(b.number) + ": " : "") + share;
+        spark.prepend(bar); shares.unshift(share);
+      }
     }
+    seenBlocks = new Set(rows.map(b => b.hash).filter(hash => typeof hash === "string"));
+    spark.setAttribute("aria-label", shares.length ? "Gas used in the last " + shares.length + " blocks, oldest first: " + shares.join(", ") : "No block yet");
   }
   const w = s.window || {};
   if (num(h.number) && num(w.logsFrom) && h.number >= w.logsFrom) set("logsWin", "the latest " + int(h.number - w.logsFrom + 1) + " blocks");
@@ -280,10 +321,15 @@ const rpcUrl = location.origin + location.pathname.replace(/[^/]*$/, "");
 set("rpcUrl", rpcUrl);
 set("curl", "curl -s " + rpcUrl + " -H 'content-type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}'");
 $("hostNote").hidden = !/^(localhost|127\.|\[::1\])/.test(location.host);
-$("copy").addEventListener("click", async () => {
-  try { await navigator.clipboard.writeText(rpcUrl); set("copy", "Copied"); } catch (error) { set("copy", "Select and copy"); }
-  setTimeout(() => set("copy", "Copy"), 2000);
-});
+function copier(id, text) {
+  const label = $(id).textContent;
+  $(id).addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); set(id, "Copied"); } catch (error) { set(id, "Select and copy"); }
+    setTimeout(() => set(id, label), COPY_NOTE_MS);
+  });
+}
+copier("copy", rpcUrl);
+copier("copyCurl", $("curl").textContent);
 $("addChain").addEventListener("click", async () => {
   if (!window.ethereum || !window.ethereum.request) { set("walletMsg", "No browser wallet found. Enter the values above in your wallet by hand."); return; }
   try {
@@ -293,7 +339,7 @@ $("addChain").addEventListener("click", async () => {
     set("walletMsg", "Sent to your wallet.");
   } catch (error) { set("walletMsg", "The wallet declined: " + (error && error.message ? error.message : "no reason given")); }
 });
-tick(); setInterval(tick, POLL_MS);
+tick(); setInterval(tick, POLL_MS); setInterval(showHeadAge, AGE_TICK_MS);
 </script>
 </body>
 </html>
