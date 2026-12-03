@@ -9,6 +9,7 @@ use std::{
 
 use k256::{PublicKey, SecretKey};
 use litepulse_wire::{
+    chain::{GENESIS, Head},
     discovery::{Endpoint, Neighbor},
     messages::{Eth, Snap},
     session::{
@@ -24,6 +25,13 @@ use crate::{
 };
 
 const CLIENT: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+// The Go discovery filter uses NewStaticFilter at (block 0, time 0).
+// ETH Status still validates against the active head when the session opens.
+const STATIC_DISCOVERY_HEAD: Head = Head {
+    number: 0,
+    timestamp: 0,
+    hash: GENESIS,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Order {
@@ -443,12 +451,12 @@ impl PeerPool {
         });
     }
 
-    pub fn offer_discovered(&mut self, candidate: &DiscoveredCandidate, probe: Probe) {
+    pub fn offer_discovered(&mut self, candidate: &DiscoveredCandidate) {
         let fork_only = candidate
             .enr
             .as_ref()
             .and_then(|record| record.fork_id())
-            .is_some_and(|fork| probe.head.accepts_fork(fork));
+            .is_some_and(|fork| STATIC_DISCOVERY_HEAD.accepts_fork(fork));
         let signed = candidate.signed_peer();
         self.offer(Address {
             peer: candidate.learned.neighbor.clone(),
@@ -863,6 +871,27 @@ fn close(session: Session, attempt: &mut Attempt, stop: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatible_discovery_uses_the_static_head() {
+        // The first PulseChain block is at Shanghai activation. From block
+        // zero that checksum is a recognized future lineage under rule 3.
+        let current = Head {
+            number: 17_233_000,
+            timestamp: 1_683_786_515,
+            hash: GENESIS,
+        };
+        let mut fork = current.fork_id();
+        fork.next = 1;
+        assert!(STATIC_DISCOVERY_HEAD.accepts_fork(fork));
+        assert!(!current.accepts_fork(fork));
+        assert!(
+            !STATIC_DISCOVERY_HEAD.accepts_fork(litepulse_wire::messages::ForkId {
+                hash: [0; 4],
+                next: 0,
+            })
+        );
+    }
 
     #[test]
     fn configured_scope_survives_candidate_selection_and_frontier_refresh() {

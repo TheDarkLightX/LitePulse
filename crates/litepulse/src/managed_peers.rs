@@ -177,7 +177,7 @@ pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::R
             if let Some(worker) = pass.as_ref() {
                 let finished = worker.finished();
                 for candidate in worker.candidates.try_iter() {
-                    pool.offer_discovered(&candidate, probe);
+                    pool.offer_discovered(&candidate);
                 }
                 if finished && let Some(worker) = pass.take() {
                     worker.finish()?;

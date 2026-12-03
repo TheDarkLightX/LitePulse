@@ -98,7 +98,8 @@ admitted peers so one can replace a failed peer.
 The signed policy prioritizes signed compatible fork records that advertise
 SNAP. It widens at discovery exhaustion or after the SNAP response interval
 without an eligible preferred candidate. The fork policy uses the Go
-[compatible fork filter](../../pulselite/internal/p2pnet/node.go#L288).
+[static fork filter](../../pulselite/internal/p2pnet/node.go#L288).
+Session Status is checked again against the active head.
 The adaptive policy reduces the number of new attempts when a peer is held.
 
 At most 16 outbound attempts can be in flight. The service also permits at most

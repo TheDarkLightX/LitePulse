@@ -352,7 +352,7 @@ fn run(
                         && (!config.bootnodes_only
                             || candidate.learned.source == DiscoverySource::Bootnode)
                     {
-                        pool.offer_discovered(&candidate, probe);
+                        pool.offer_discovered(&candidate);
                     }
                 }
                 if discovery_finished {
