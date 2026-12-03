@@ -159,7 +159,7 @@ pub enum DiscoveryStage {
 #[derive(Debug)]
 pub enum DiscoveryEvent {
     Learned(LearnedNode),
-    Candidate(DiscoveredCandidate),
+    Candidate(Box<DiscoveredCandidate>),
     QueryError {
         node: Hash,
         observed: Duration,
@@ -256,6 +256,7 @@ pub fn discover(
     seeds: impl IntoIterator<Item = Neighbor>,
     config: DiscoveryConfig,
     cancel: &AtomicBool,
+    allow_query: impl Fn(&Neighbor) -> bool,
     mut emit: impl FnMut(DiscoveryEvent),
 ) -> Result<DiscoveryStats, DiscoveryError> {
     if config.deadline <= config.start {
@@ -302,6 +303,9 @@ pub fn discover(
                 DiscoveryStop::Exhausted
             };
         };
+        if !allow_query(&learned.neighbor) {
+            continue;
+        }
         if stats.queries == config.max_queries.get() {
             break DiscoveryStop::QueryLimit;
         }
@@ -323,13 +327,13 @@ pub fn discover(
         let predicted_peer = enr
             .as_ref()
             .and_then(|enr| enr.predicted_peer(&learned.neighbor, head));
-        emit(DiscoveryEvent::Candidate(DiscoveredCandidate {
+        emit(DiscoveryEvent::Candidate(Box::new(DiscoveredCandidate {
             learned,
             observed: config.start.elapsed(),
             udp_bonded,
             enr,
             predicted_peer,
-        }));
+        })));
         if config.follow_neighbors
             && let Some(peer) = peer
         {

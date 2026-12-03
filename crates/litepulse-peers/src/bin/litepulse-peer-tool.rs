@@ -6,6 +6,7 @@ use std::{
     error::Error,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
+    net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::Path,
     sync::{
@@ -150,6 +151,7 @@ struct Config {
     queries: NonZeroUsize,
     warm_age: Duration,
     exclude: BTreeSet<PeerId>,
+    exclude_ips: BTreeSet<IpAddr>,
     bootnodes_only: bool,
 }
 
@@ -176,13 +178,25 @@ impl Config {
             return Err("hold must be zero for census or positive for start".into());
         }
         let mut exclude = BTreeSet::new();
+        let mut exclude_ips = BTreeSet::new();
+        if let Some(addresses) = data.get("exclude_ips") {
+            for address in addresses.as_array().ok_or("exclude_ips must be an array")? {
+                let address: IpAddr = address
+                    .as_str()
+                    .ok_or("exclude_ips entries must be addresses")?
+                    .parse()?;
+                exclude_ips.insert(address.to_canonical());
+            }
+        }
         if let Some(value) = data.get("exclude") {
             for value in value.as_array().ok_or("exclude must be an array")? {
                 let value = value
                     .as_str()
                     .ok_or("exclude entries must be IDs or enodes")?;
                 let id = if value.starts_with("enode://") {
-                    parse_enode(value)?.node_id()
+                    let peer = parse_enode(value)?;
+                    exclude_ips.insert(peer.endpoint.ip.to_canonical());
+                    peer.node_id()
                 } else {
                     decode_hash(value)?
                 };
@@ -214,6 +228,7 @@ impl Config {
             queries: nonzero(&data, "max_queries")?,
             warm_age: Duration::from_secs(uint(&data, "remember_age_secs")?),
             exclude,
+            exclude_ips,
             bootnodes_only: data
                 .get("bootnodes_only")
                 .and_then(Value::as_bool)
@@ -271,7 +286,11 @@ fn run(
         }),
     )?;
     for (&id, record) in &remembered.peers {
-        if !config.exclude.contains(&id) {
+        if !config.exclude.contains(&id)
+            && !config
+                .exclude_ips
+                .contains(&record.peer.endpoint.ip.to_canonical())
+        {
             pool.offer_remembered(record.clone());
         }
     }
@@ -281,6 +300,8 @@ fn run(
     thread::scope(|scope| -> Result<()> {
         let discovery_key = key.clone();
         let cancel_discovery = &cancel;
+        let discovery_exclude = &config.exclude;
+        let excluded_addresses = &config.exclude_ips;
         let discovery = scope.spawn(move || {
             discover(
                 &discovery_key,
@@ -294,6 +315,10 @@ fn run(
                     follow_neighbors: !config.bootnodes_only,
                 },
                 cancel_discovery,
+                |peer| {
+                    !discovery_exclude.contains(&peer.node_id())
+                        && !excluded_addresses.contains(&peer.endpoint.ip.to_canonical())
+                },
                 |event| {
                     let _ = tx.send(event);
                 },

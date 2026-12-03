@@ -19,7 +19,7 @@ use crate::{
     Life, PeerId, Probe, ProbeError, Remembered, VerifiedAccount,
     discovery::{DiscoveredCandidate, is_public},
     lifecycle::{Ledger, Resting},
-    probe::Probing,
+    probe::{Negotiated, Probing},
 };
 
 const CLIENT: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
@@ -389,9 +389,14 @@ impl PeerPool {
                 .checked_add(self.limits.connect_timeout)
                 .unwrap_or(stop)
                 .min(stop);
-            let wait = self.policy.probe_timeout;
+            let window = AttemptWindow {
+                started: now,
+                dial_stop,
+                stop,
+                wait: self.policy.probe_timeout,
+            };
             let worker = thread::Builder::new().spawn(move || {
-                let completion = attempt(id, peer, &key, probe, now, dial_stop, stop, wait);
+                let completion = attempt(id, peer, &key, probe, window);
                 let _ = tx.send(completion);
             });
             let worker = match worker {
@@ -523,16 +528,26 @@ impl Drop for PeerPool {
     }
 }
 
+struct AttemptWindow {
+    started: Instant,
+    dial_stop: Instant,
+    stop: Instant,
+    wait: Duration,
+}
+
 fn attempt(
     id: PeerId,
     peer: Neighbor,
     key: &SecretKey,
     probe: Probe,
-    started: Instant,
-    dial_stop: Instant,
-    stop: Instant,
-    wait: Duration,
+    window: AttemptWindow,
 ) -> Completion {
+    let AttemptWindow {
+        started,
+        dial_stop,
+        stop,
+        wait,
+    } = window;
     let mut connection = ConnectionObservation::default();
     let connected = Session::connect_observed(
         peer.endpoint.tcp_addr(),
@@ -560,8 +575,8 @@ fn attempt(
         outcome: AttemptOutcome::Verified,
     };
     let probing = match connected.map(Probing::begin) {
-        Ok(Ok(probing)) => probing,
-        Ok(Err(session)) => {
+        Ok(Negotiated::Snap(probing)) => probing,
+        Ok(Negotiated::EthOnly(session)) => {
             attempt.outcome = AttemptOutcome::Probe(ProbeError::Wire(session::Error::NoSnap));
             close(session, &mut attempt, stop);
             return Completion {

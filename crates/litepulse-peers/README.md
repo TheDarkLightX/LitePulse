@@ -45,7 +45,7 @@ Policy JSON requires `seconds`, `max_dials`, `max_queries`, `max_nodes`,
 for a census. Orders are `any`, `signed`, `signed-only`, and `fork-only`.
 For `signed`, an optional `widen_ms` adds an idle deadline to the discovery
 exhaustion rule. A run attempts each admitted identity at most once. Use
-`exclude` to skip a list of enode URLs or IDs, and `bootnodes_only` to disable
+`exclude` to skip a list of enode URLs or IDs. Use `exclude_ips` for explicit address exclusions and `bootnodes_only` to disable
 the discovery walk. The tool writes JSONL to a new trace file with discovery
 events, phase durations, socket bytes, and state proof outcomes.
 

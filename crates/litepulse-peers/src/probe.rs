@@ -86,6 +86,11 @@ pub(crate) struct Probing {
     session: Session,
 }
 
+pub(crate) enum Negotiated {
+    Snap(Probing),
+    EthOnly(Session),
+}
+
 pub(crate) struct ProbeResult {
     pub session: Session,
     pub verified: Result<VerifiedAccount, ProbeError>,
@@ -94,11 +99,11 @@ pub(crate) struct ProbeResult {
 }
 
 impl Probing {
-    pub(crate) fn begin(session: Session) -> Result<Self, Session> {
+    pub(crate) fn begin(session: Session) -> Negotiated {
         if session.supports_snap() {
-            Ok(Self { session })
+            Negotiated::Snap(Self { session })
         } else {
-            Err(session)
+            Negotiated::EthOnly(session)
         }
     }
 
