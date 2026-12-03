@@ -244,6 +244,14 @@ impl Discovery<'_> {
             return Ok((false, None, vec![]));
         }
 
+        // Match go-pulse ensureBond: leave a full response window for their
+        // Ping, our Pong and processing of that endpoint proof before ENRRequest.
+        // Receipt of our own Pong alone establishes only their endpoint.
+        let bond_deadline = deadline(Instant::now(), RESPONSE_WINDOW, self.stop);
+        self.receive_until(peer, bond_deadline, [0; size_of::<Hash>()], |_, _| {
+            Ok(false)
+        })?;
+
         let mut enr = None;
         let request = Payload::EnrRequest {
             expires: expiration()?,
@@ -287,7 +295,7 @@ impl Discovery<'_> {
         &self,
         peer: &Neighbor,
         request: &Payload<'_>,
-        mut receive: impl FnMut(Packet<'_>, Hash) -> Result<bool>,
+        receive: impl FnMut(Packet<'_>, Hash) -> Result<bool>,
     ) -> Result<()> {
         let address = peer.endpoint.udp_addr();
         let socket = self.socket(address)?;
@@ -301,6 +309,18 @@ impl Discovery<'_> {
             return Ok(());
         }
         socket.send_to(&packet, address)?;
+        self.receive_until(peer, end, token, receive)
+    }
+
+    fn receive_until(
+        &self,
+        peer: &Neighbor,
+        end: Instant,
+        token: Hash,
+        mut receive: impl FnMut(Packet<'_>, Hash) -> Result<bool>,
+    ) -> Result<()> {
+        let address = peer.endpoint.udp_addr();
+        let socket = self.socket(address)?;
         // The extra byte distinguishes an oversize datagram from a maximum-sized
         // datagram on platforms that truncate a UDP receive buffer.
         let mut buffer = [0; MAX_DATAGRAM + 1];
