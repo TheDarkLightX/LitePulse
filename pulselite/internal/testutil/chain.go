@@ -84,6 +84,11 @@ const GenesisSlots = 300
 // storage writes and deletions (trie collapses), contract creation,
 // self-destruct and withdrawals.
 func NewChain(n int) *Chain {
+	return NewChainWithAlloc(n, nil)
+}
+
+// NewChainWithAlloc adds fixture accounts to the generated genesis state.
+func NewChainWithAlloc(n int, extra types.GenesisAlloc) *Chain {
 	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	c := &Chain{
 		Config:   Config(),
@@ -109,6 +114,9 @@ func NewChain(n int) *Chain {
 	// Plenty of unrelated accounts so the account trie has real depth.
 	for i := 0; i < 400; i++ {
 		alloc[common.BigToAddress(big.NewInt(int64(0x10000+i*977)))] = types.Account{Balance: big.NewInt(int64(i + 1))}
+	}
+	for address, account := range extra {
+		alloc[address] = account
 	}
 	genesis := &core.Genesis{
 		Config:     c.Config,

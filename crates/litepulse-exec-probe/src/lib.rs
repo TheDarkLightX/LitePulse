@@ -2,6 +2,8 @@
 
 mod blocking;
 mod discovery;
+mod estimate;
+mod estimate_replay;
 mod fixture;
 
 use std::cell::RefCell;
@@ -9,15 +11,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::time::Instant;
 
 use revm::bytecode::Bytecode;
-use revm::context::result::{EVMError, ExecutionResult, InvalidTransaction};
+use revm::context::result::{EVMError, ExecutionResult, HaltReason};
 use revm::context::{BlockEnv, TxEnv};
 use revm::context_interface::transaction::{AccessList, AccessListItem};
 use revm::database::CacheDB;
 use revm::database_interface::DBErrorMarker;
-use revm::handler::MainnetContext;
+use revm::handler::{FrameResult, Handler, MainnetContext};
 use revm::primitives::{Address, B256, TxKind, U256, hardfork::SpecId};
 use revm::state::AccountInfo;
 use revm::{DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainnetEvm};
@@ -31,11 +34,6 @@ use crate::fixture::{
 
 // PulseChain's vendored chain configuration identifies this chain.
 const PULSE_CHAIN_ID: u64 = 369;
-// The intrinsic gas lower bound for an empty-calldata call under Shanghai.
-const CALL_INTRINSIC_GAS: u64 = 21_000;
-// The incumbent exposes a 20% estimate cushion at the RPC boundary.
-const ESTIMATE_PAD_DENOMINATOR: u64 = 5;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadKey {
     Account(Address),
@@ -106,6 +104,35 @@ impl DatabaseRef for Access<'_> {
 type Engine<'a> = MainnetEvm<MainnetContext<CacheDB<Access<'a>>>>;
 type EngineError = EVMError<ReadKey>;
 
+// Fee-free simulations discard the journal. The final credit of zero cannot
+// affect their return value, gas or logs. Keep Shanghai's beneficiary warmth
+// and every interpreter read and validation, including the value balance check.
+struct FeeFreeCall<'a>(PhantomData<&'a ()>);
+
+impl<'a> Handler for FeeFreeCall<'a> {
+    type Evm = Engine<'a>;
+    type Error = EngineError;
+    type HaltReason = HaltReason;
+
+    fn reward_beneficiary(
+        &self,
+        _evm: &mut Self::Evm,
+        _result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn replay_call(evm: &mut Engine<'_>) -> Result<ExecutionResult, EngineError> {
+    let tx = &evm.ctx.tx;
+    if tx.gas_price != 0 || tx.gas_priority_fee.unwrap_or_default() != 0 {
+        return evm.replay().map(|execution| execution.result);
+    }
+    let result = FeeFreeCall(PhantomData).run(evm);
+    let _ = evm.finalize();
+    result
+}
+
 fn block_env(head: &Header) -> Result<BlockEnv, Failure> {
     Ok(BlockEnv {
         number: word(&head.number)?,
@@ -140,7 +167,7 @@ fn tx_env(input: &Input, signed: bool) -> Result<TxEnv, Failure> {
                     .collect::<Result<_, _>>()?,
             })
         })
-        .collect::<Result<_, Failure>>()?;
+        .collect::<Result<Vec<_>, Failure>>()?;
     let mut tx = TxEnv {
         caller: fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&input.from)?.into(),
         gas_limit: input.gas,
@@ -165,7 +192,7 @@ fn tx_env(input: &Input, signed: bool) -> Result<TxEnv, Failure> {
             .transpose()?
             .unwrap_or(TxKind::Create),
         nonce: input.nonce,
-        chain_id: signed.then_some(PULSE_CHAIN_ID),
+        chain_id: (signed || input.typed || !access_list.is_empty()).then_some(PULSE_CHAIN_ID),
         data: bytes(&input.data)?.into(),
         value: word(&input.value)?,
         access_list: AccessList(access_list),
@@ -225,46 +252,9 @@ fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
 }
 
 fn run_at(evm: &mut Engine<'_>, base: &TxEnv, gas: u64) -> Result<ExecutionResult, EngineError> {
-    let mut tx = base.clone();
-    tx.gas_limit = gas;
-    Ok(evm.transact(tx)?.result)
-}
-
-// Independent exact-search fixture candidate. These transfer and storage
-// fixtures have a monotone success predicate over their gas limits. The
-// caller times the search separately from verifying execution at its answer.
-fn estimate(evm: &mut Engine<'_>, tx: &TxEnv) -> Result<(u64, ExecutionResult), EngineError> {
-    let first = run_at(evm, tx, CALL_INTRINSIC_GAS);
-    if let Err(EVMError::Database(key)) = first {
-        return Err(EVMError::Database(key));
-    }
-    if first.as_ref().is_ok_and(ExecutionResult::is_success) {
-        let gas = CALL_INTRINSIC_GAS * (ESTIMATE_PAD_DENOMINATOR + 1) / ESTIMATE_PAD_DENOMINATOR;
-        return Ok((gas, first?));
-    }
-    let mut unsuccessful = CALL_INTRINSIC_GAS;
-    let mut successful = tx.gas_limit;
-    let mut last = run_at(evm, tx, successful)?;
-    if !last.is_success() {
-        return Ok((successful, last));
-    }
-    while successful - unsuccessful > 1 {
-        let gas = unsuccessful + (successful - unsuccessful) / 2;
-        match run_at(evm, tx, gas) {
-            Ok(result) if result.is_success() => {
-                successful = gas;
-                last = result;
-            }
-            Ok(_)
-            | Err(EVMError::Transaction(InvalidTransaction::CallGasCostMoreThanGasLimit {
-                ..
-            })) => {
-                unsuccessful = gas;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok((successful + successful / ESTIMATE_PAD_DENOMINATOR, last))
+    evm.ctx.tx = base.clone();
+    evm.ctx.tx.gas_limit = gas;
+    replay_call(evm)
 }
 
 struct PreparedCase {
@@ -316,9 +306,11 @@ impl PreparedCase {
 
     fn execute(&self, evm: &mut Engine<'_>) -> Result<(ExecutionResult, Option<u64>), EngineError> {
         if self.estimate {
-            estimate(evm, &self.tx).map(|(gas, result)| (result, Some(gas)))
-        } else {
+            estimate_replay::estimate_case(evm, &self.tx).map(|(gas, result)| (result, Some(gas)))
+        } else if self.signed {
             evm.replay().map(|result| (result.result, None))
+        } else {
+            replay_call(evm).map(|result| (result, None))
         }
     }
 
@@ -473,14 +465,14 @@ impl WarmFixture {
         let address =
             |text| fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(text).map(Address::from);
         let mut evm = prepare(&self.state, None, &self.head, false);
-        let tx = TxEnv {
+        evm.ctx.tx = TxEnv {
             caller: address(from)?,
             gas_limit: self.call_gas_limit,
             kind: TxKind::Call(address(to)?),
             data: bytes(calldata)?.into(),
             ..TxEnv::default()
         };
-        let result = evm.transact(tx)?.result;
+        let result = replay_call(&mut evm)?;
         if !result.is_success() {
             return Err(format!("verified fixture call failed: {result:?}").into());
         }
@@ -495,6 +487,9 @@ pub fn run_cli() -> Result<(), Failure> {
     let mode = arguments.next().ok_or("mode required")?;
     let file = arguments.next().ok_or("fixture file required")?;
     let output = arguments.next().ok_or("output file required")?;
+    if mode == "estimate-check" {
+        return estimate_replay::run(file, output);
+    }
     let datasets: Vec<Dataset> = serde_json::from_reader(fs::File::open(file)?)?;
     let mut checks = Vec::new();
     let mut samples: BTreeMap<&str, Vec<Sample>> = BTreeMap::new();
