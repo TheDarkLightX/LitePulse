@@ -6,7 +6,7 @@ A version 1 workload has a `requests` array in cold, warm, head-change order and
 
 A cold or warm case may set `batch` and put objects containing a method and positional params in the top-level `params` array. The driver sends one HTTP request and matches replies to child IDs before comparing them. Pass `--new-connection` to disable the client's connection pool.
 
-The driver checks the frozen anchor against each endpoint before measurement when present. It dispatches a single RPC at a time. Primary order alternates per case and the oracle follows the primary pair for conformance cases. When measuring a head change, the driver primes the hot key on the common current primary head and checks that the reported head stayed fixed across priming. It waits for the immediate canonical child to become the head on both primaries. The measured state request specifies that child by a canonical block-hash selector.
+The driver checks the frozen anchor against each endpoint before measurement when present. It dispatches a single RPC at a time. Primary order alternates per case and the oracle follows the primary pair for conformance cases. Pass `--candidate-first` to start a cohort with the candidate. When measuring a head change, the driver primes the hot key on the common current primary head and checks that the reported head stayed fixed across priming. It waits for the immediate canonical child to become the head on both primaries. The measured state request specifies that child by a canonical block-hash selector.
 
 ## Raw rows
 

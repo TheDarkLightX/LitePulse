@@ -520,6 +520,11 @@ All flags have `PULSELITE_*` environment equivalents (see `deploy/.env`).
 | `--cache.max-bytes` / `--disk.limit` / `--disk.total-limit` | rpc: `1GiB` / `3GiB` / `8GB`; validator/full: `4GiB` / `10GiB` / `25GB` | cache cap; hard limits (execution / execution+consensus), exceeding them exits non-zero. Empty env values use the mode default |
 | `--exec.deadline` | `7s` | experimental modes: max time `newPayload` waits before answering `SYNCING` |
 
+## Reproduce the Go and Rust comparison
+
+The [paired comparison runbook](bench/COMPARE.md) builds both arms, freezes the
+wallet workload, and produces raw observations and a versioned results table.
+
 ## Metrics
 
 `pulselite_p2p_peers`, `pulselite_p2p_snap_peers`,
