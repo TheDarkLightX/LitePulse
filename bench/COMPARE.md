@@ -54,11 +54,19 @@ python3.12 bench/compare.py spawn \
   --out comparison-trial --replicates 2 --cohorts 1 \
   --go-cpus "$GO_CPUS" --rust-cpus "$RUST_CPUS" --driver-cpus "$DRIVER_CPUS" \
   --startup-seconds "$STARTUP_SECONDS" --min-free-bytes "$MIN_FREE_BYTES" \
+  --rust-arg=--http.max-connections --rust-arg="$HTTP_MAX_CONNECTIONS" \
   --rust-arg=--beacon.max-response-bytes --rust-arg="$BEACON_MAX_RESPONSE_BYTES" \
+  --rust-arg=--headers.cache-bytes --rust-arg="$HEADERS_CACHE_BYTES" \
+  --rust-arg=--history.body-cache-bytes --rust-arg="$HISTORY_BODY_CACHE_BYTES" \
+  --rust-arg=--history.receipt-cache-bytes --rust-arg="$HISTORY_RECEIPT_CACHE_BYTES" \
   --rust-arg=--state.cache-entries --rust-arg="$STATE_CACHE_ENTRIES" \
+  --rust-arg=--state.cache-bytes --rust-arg="$STATE_CACHE_BYTES" \
   --rust-arg=--state.code-cache-bytes --rust-arg="$STATE_CODE_CACHE_BYTES" \
   --rust-arg=--exec.read-set-bytes --rust-arg="$EXEC_READ_SET_BYTES"
 ```
+
+The Rust service refuses to start without each of these limits. Its
+[README](../crates/litepulse/README.md) says what each one bounds.
 
 For a full run choose the replicate count and cohort count in advance.
 `--targets comparison-trial/summary.json` carries the trial's per-stratum

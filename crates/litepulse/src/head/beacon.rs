@@ -14,6 +14,8 @@ use super::HeadClaim;
 
 // The incumbent uses this request deadline in pulselite/internal/follow/beacon.go:26.
 pub const BEACON_DEADLINE: Duration = Duration::from_secs(15);
+// Preserve std's native BufReader default (sys/io/mod.rs in Rust 1.97).
+const BEACON_READ_BUFFER_BYTES: usize = 8 * 1024;
 const BLINDED_BLOCKS: &str = "/eth/v1/beacon/blinded_blocks/";
 const HEAD_EVENTS: &str = "/eth/v1/events?topics=head";
 const EVENT_STREAM: &str = "text/event-stream";
@@ -140,6 +142,25 @@ impl Beacon {
         })
     }
 
+    pub(crate) fn response_limit(&self) -> usize {
+        self.response_bytes.get()
+    }
+
+    /// One event watcher keeps a cloned endpoint, two read buffers, and one
+    /// capped line each for HTTP chunk framing and event parsing.
+    pub fn retained_bytes(&self) -> Option<usize> {
+        [
+            self.authority.capacity(),
+            self.host.capacity(),
+            self.authority.len(),
+            self.host.len(),
+            self.response_limit().checked_mul(2)?,
+            2 * BEACON_READ_BUFFER_BYTES,
+        ]
+        .into_iter()
+        .try_fold(0, usize::checked_add)
+    }
+
     pub fn head(&self) -> Result<HeadClaim, BeaconError> {
         self.execution_payload("head")
     }
@@ -166,7 +187,7 @@ impl Beacon {
             return Err(BeaconError::InvalidHttp("expected text/event-stream"));
         }
         Ok(HeadEvents {
-            reader: BufReader::new(response.body),
+            reader: BufReader::with_capacity(BEACON_READ_BUFFER_BYTES, response.body),
             limit: self.response_bytes.get(),
             state: EventParser::default(),
         })
@@ -212,7 +233,10 @@ impl Beacon {
                 self.authority,
             );
             stream.write_all(request.as_bytes())?;
-            return parse_response(BufReader::new(stream), self.response_bytes.get());
+            return parse_response(
+                BufReader::with_capacity(BEACON_READ_BUFFER_BYTES, stream),
+                self.response_bytes.get(),
+            );
         }
         Err(last_error.into())
     }
@@ -498,6 +522,7 @@ fn limited_line(
     ends_line: impl Fn(u8) -> bool,
 ) -> io::Result<bool> {
     line.clear();
+    let limit = *budget;
     loop {
         let buffered = reader.fill_buf()?;
         if buffered.is_empty() {
@@ -506,6 +531,12 @@ fn limited_line(
         let end = buffered.iter().copied().position(&ends_line);
         let count = end.map_or(buffered.len(), |end| end + 1);
         *budget = budget.checked_sub(count).ok_or_else(too_large)?;
+        let needed = line.len().checked_add(count).ok_or_else(too_large)?;
+        if needed > line.capacity() {
+            let grown = line.capacity().saturating_mul(2).max(needed).min(limit);
+            line.try_reserve_exact(grown - line.len())
+                .map_err(io::Error::other)?;
+        }
         line.extend_from_slice(&buffered[..count]);
         reader.consume(count);
         if end.is_some() {

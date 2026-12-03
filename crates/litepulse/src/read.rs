@@ -185,6 +185,13 @@ impl StateValue<'_> {
     }
 }
 
+/// Backing retained by the verified state and bytecode caches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StateCacheUsage {
+    pub arena: crate::CacheUsage,
+    pub code: Option<crate::CacheUsage>,
+}
+
 pub struct Reader {
     cache: Mutex<Store>,
 }
@@ -197,12 +204,34 @@ impl Reader {
         }
     }
 
-    /// Also retain code by hash, charging each payload and its map entry to
-    /// a logical byte budget selected by the caller.
+    /// Also retain code by hash under a requested-backing byte cap.
     pub fn with_code_cache(max_values: NonZeroUsize, max_code_bytes: NonZeroUsize) -> Self {
         Self {
             cache: Mutex::new(Store::new(max_values, Some(max_code_bytes))),
         }
+    }
+
+    /// Place explicit requested-backing caps on state and retained bytecode.
+    pub fn with_byte_caps(
+        max_values: NonZeroUsize,
+        state_bytes: NonZeroUsize,
+        code_bytes: NonZeroUsize,
+    ) -> Self {
+        Self {
+            cache: Mutex::new(Store::with_caps(
+                max_values,
+                Some(state_bytes),
+                Some(code_bytes),
+            )),
+        }
+    }
+
+    pub fn cache_usage(&self) -> Result<StateCacheUsage, Error> {
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| Error::CacheUnavailable)?
+            .usage())
     }
 
     pub fn new_head(&self, root: &TrustedRoot<Keccak>) -> Result<(), Error> {

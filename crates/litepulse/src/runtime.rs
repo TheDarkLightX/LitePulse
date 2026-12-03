@@ -7,6 +7,7 @@ use std::{
     net::{
         IpAddr, Ipv4Addr, Ipv6Addr, Shutdown as SocketShutdown, SocketAddr, TcpListener, TcpStream,
     },
+    num::NonZeroUsize,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -38,7 +39,7 @@ struct Shared {
 struct State {
     deadline: Option<Instant>,
     next_id: u64,
-    connections: HashMap<u64, Connection>,
+    connections: Connections,
 }
 
 struct Connection {
@@ -46,7 +47,100 @@ struct Connection {
     active: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ConnectionId {
+    Dynamic(u64),
+    Slot(usize),
+}
+
+enum Admission {
+    Accepted(Lease),
+    Full,
+    Stopping,
+}
+
+enum Connections {
+    Dynamic(HashMap<u64, Connection>),
+    Bounded(Box<[Option<Connection>]>),
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self::Dynamic(HashMap::new())
+    }
+}
+
+impl Connections {
+    fn iter(&self) -> impl Iterator<Item = &Connection> {
+        let (dynamic, bounded) = match self {
+            Self::Dynamic(connections) => (Some(connections.values()), None),
+            Self::Bounded(slots) => (None, Some(slots.iter().flatten())),
+        };
+        dynamic
+            .into_iter()
+            .flatten()
+            .chain(bounded.into_iter().flatten())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dynamic(connections) => connections.len(),
+            Self::Bounded(_) => self.iter().count(),
+        }
+    }
+
+    fn get_mut(&mut self, id: ConnectionId) -> Option<&mut Connection> {
+        match (self, id) {
+            (Self::Dynamic(connections), ConnectionId::Dynamic(id)) => connections.get_mut(&id),
+            (Self::Bounded(slots), ConnectionId::Slot(index)) => slots.get_mut(index)?.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn remove(&mut self, id: ConnectionId) {
+        match (self, id) {
+            (Self::Dynamic(connections), ConnectionId::Dynamic(id)) => {
+                connections.remove(&id);
+            }
+            (Self::Bounded(slots), ConnectionId::Slot(index)) => slots[index] = None,
+            _ => {}
+        }
+    }
+}
+
+/// Controlled requested backing for the fixed registry and idle HTTP read buffers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpRetention {
+    pub connections: usize,
+    pub connection_cap: usize,
+    pub registry_bytes: usize,
+    pub read_buffer_bytes_per_connection: usize,
+    pub retained_bytes_upper: usize,
+    pub cap: usize,
+}
+
 impl Shutdown {
+    pub fn http_retention(&self) -> Option<HttpRetention> {
+        let state = self.state();
+        let Connections::Bounded(slots) = &state.connections else {
+            return None;
+        };
+        let connections = state.connections.len();
+        let connection_cap = slots.len();
+        let registry_bytes = size_of_val(slots.as_ref());
+        let read_buffer_bytes_per_connection = serve::HTTP_READ_BUFFER_BYTES;
+        let retained_bytes_upper = registry_bytes + connections * read_buffer_bytes_per_connection;
+        let cap = registry_bytes + connection_cap * read_buffer_bytes_per_connection;
+        Some(HttpRetention {
+            connections,
+            connection_cap,
+            registry_bytes,
+            read_buffer_bytes_per_connection,
+            retained_bytes_upper,
+            cap,
+        })
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.state().deadline
     }
@@ -138,7 +232,7 @@ impl Shutdown {
         state.deadline = Some(deadline);
         for connection in state
             .connections
-            .values()
+            .iter()
             .filter(|connection| !connection.active)
         {
             let _ = connection.socket.shutdown(SocketShutdown::Both);
@@ -147,24 +241,39 @@ impl Shutdown {
         (deadline, true)
     }
 
-    fn admit(&self, socket: &TcpStream) -> io::Result<Option<Lease>> {
+    fn admit(&self, socket: &TcpStream) -> io::Result<Admission> {
         let mut state = self.state();
         if state.deadline.is_some() {
-            return Ok(None);
+            return Ok(Admission::Stopping);
         }
-        let id = state.next_id;
-        let next_id = id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("HTTP connection identity exhausted"))?;
-        state.connections.insert(
-            id,
-            Connection {
-                socket: socket.try_clone()?,
-                active: false,
-            },
-        );
-        state.next_id = next_id;
-        Ok(Some(Lease {
+        let next_id = state.next_id;
+        let id = match &mut state.connections {
+            Connections::Dynamic(connections) => {
+                let following_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("HTTP connection identity exhausted"))?;
+                connections.insert(
+                    next_id,
+                    Connection {
+                        socket: socket.try_clone()?,
+                        active: false,
+                    },
+                );
+                state.next_id = following_id;
+                ConnectionId::Dynamic(next_id)
+            }
+            Connections::Bounded(slots) => {
+                let Some(index) = slots.iter().position(Option::is_none) else {
+                    return Ok(Admission::Full);
+                };
+                slots[index] = Some(Connection {
+                    socket: socket.try_clone()?,
+                    active: false,
+                });
+                ConnectionId::Slot(index)
+            }
+        };
+        Ok(Admission::Accepted(Lease {
             shutdown: self.clone(),
             id,
         }))
@@ -176,10 +285,10 @@ impl Shutdown {
             .shared
             .changed
             .wait_timeout_while(self.state(), remaining, |state| {
-                !state.connections.is_empty()
+                state.connections.len() != 0
             })
             .unwrap_or_else(PoisonError::into_inner);
-        for connection in state.connections.values() {
+        for connection in state.connections.iter() {
             let _ = connection.socket.shutdown(SocketShutdown::Both);
         }
         Drain {
@@ -222,7 +331,7 @@ impl Drop for SignalMonitor {
 
 struct Lease {
     shutdown: Shutdown,
-    id: u64,
+    id: ConnectionId,
 }
 
 impl Lease {
@@ -231,7 +340,7 @@ impl Lease {
         if state.deadline.is_some() {
             return false;
         }
-        let Some(connection) = state.connections.get_mut(&self.id) else {
+        let Some(connection) = state.connections.get_mut(self.id) else {
             return false;
         };
         connection.active = !matches!(phase, RequestPhase::Idle);
@@ -241,7 +350,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.shutdown.state().connections.remove(&self.id);
+        self.shutdown.state().connections.remove(self.id);
         self.shutdown.shared.changed.notify_all();
     }
 }
@@ -259,12 +368,32 @@ pub struct Server {
 
 impl Server {
     pub fn new(listener: TcpListener) -> io::Result<Self> {
+        Self::with_connections(listener, Connections::default())
+    }
+
+    pub fn with_connection_limit(listener: TcpListener, limit: NonZeroUsize) -> io::Result<Self> {
+        let limit = limit.get();
+        (size_of::<Option<Connection>>() + serve::HTTP_READ_BUFFER_BYTES)
+            .checked_mul(limit)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "HTTP retained bytes overflow")
+            })?;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(limit).map_err(io::Error::other)?;
+        slots.resize_with(limit, || None);
+        Self::with_connections(listener, Connections::Bounded(slots.into_boxed_slice()))
+    }
+
+    fn with_connections(listener: TcpListener, connections: Connections) -> io::Result<Self> {
         let address = listener.local_addr()?;
         listener.set_nonblocking(false)?;
         let shutdown = Shutdown {
             shared: Arc::new(Shared {
                 address,
-                state: Mutex::default(),
+                state: Mutex::new(State {
+                    connections,
+                    ..State::default()
+                }),
                 changed: Condvar::new(),
             }),
         };
@@ -301,8 +430,9 @@ impl Server {
                 }
             };
             let lease = match shutdown.admit(&stream) {
-                Ok(Some(lease)) => lease,
-                Ok(None) => break Ok(()),
+                Ok(Admission::Accepted(lease)) => lease,
+                Ok(Admission::Stopping) => break Ok(()),
+                Ok(Admission::Full) => continue,
                 Err(error) => {
                     eprintln!("LitePulse HTTP connection registration: {error}");
                     drop(stream);
@@ -356,6 +486,74 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
             result => panic!("expected closed socket, got {result:?}"),
         }
+    }
+
+    #[test]
+    fn bounded_listener_releases_capacity_after_refusal_and_recovers() {
+        let cap = NonZeroUsize::MIN;
+        let server = Server::with_connection_limit(listener(), cap).unwrap();
+        let shutdown = server.shutdown_handle();
+        let address = server.local_addr();
+        let mut first = connect(&server);
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_gate = Mutex::new(Some(release_rx));
+        let worker = thread::spawn(move || {
+            server.serve(move |_| {
+                let gate = release_gate.lock().expect("test gate").take();
+                if let Some(gate) = gate {
+                    entered.send(())?;
+                    gate.recv_timeout(SHUTDOWN_GRACE)?;
+                }
+                Ok(Response::json(b"ok".to_vec()))
+            })
+        });
+        let request = b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        first.write_all(request).unwrap();
+        entered_rx.recv_timeout(SHUTDOWN_GRACE).unwrap();
+        let full = shutdown.http_retention().unwrap();
+        assert_eq!(full.connections, cap.get());
+        assert_eq!(full.retained_bytes_upper, full.cap);
+
+        let mut excess = TcpStream::connect_timeout(&address, SHUTDOWN_GRACE).unwrap();
+        excess.set_read_timeout(Some(SHUTDOWN_GRACE)).unwrap();
+        assert_closed(&mut excess);
+        assert_eq!(shutdown.http_retention(), Some(full));
+
+        release.send(()).unwrap();
+        let mut response = String::new();
+        first.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("ok"));
+        let (state, _) = shutdown
+            .shared
+            .changed
+            .wait_timeout_while(shutdown.state(), SHUTDOWN_GRACE, |state| {
+                state.connections.len() != 0
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.connections.len(), 0);
+        drop(state);
+
+        let mut third = TcpStream::connect_timeout(&address, SHUTDOWN_GRACE).unwrap();
+        third.set_read_timeout(Some(SHUTDOWN_GRACE)).unwrap();
+        third.write_all(request).unwrap();
+        let mut response = String::new();
+        third.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("ok"));
+        shutdown.stop();
+        assert_eq!(worker.join().unwrap().unwrap().timed_out_workers, 0);
+        let drained = shutdown.http_retention().unwrap();
+        assert_eq!(drained.connections, 0);
+        assert_eq!(drained.retained_bytes_upper, drained.registry_bytes);
+    }
+
+    #[test]
+    fn connection_ceiling_overflow_refuses_before_allocating_slots() {
+        let invalid = NonZeroUsize::new(usize::MAX).unwrap();
+        let error = Server::with_connection_limit(listener(), invalid)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -437,7 +635,9 @@ mod tests {
         let mut client = connect(&server);
         let (socket, _) = server.listener.accept().unwrap();
         let shutdown = server.shutdown_handle();
-        let lease = shutdown.admit(&socket).unwrap().unwrap();
+        let Admission::Accepted(lease) = shutdown.admit(&socket).unwrap() else {
+            panic!("unbounded fixture should admit the socket");
+        };
         assert!(lease.transition(RequestPhase::Begin));
         shutdown.begin_stop(grace_deadline());
         assert_eq!(

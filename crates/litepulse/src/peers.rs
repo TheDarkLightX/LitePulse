@@ -457,6 +457,45 @@ impl PeerPool {
     }
 
     /// The beacon-named metadata seeds ETH Status on future dials.
+    /// An upper charge for occupied session backing and the peer indexes.
+    pub fn retention_usage(&self) -> Option<crate::retention::Usage> {
+        // snap 1.1.2 compress.rs allocates at most MAX_TABLE_SIZE = 2^14
+        // u16s in Encoder.big. The small table is inline in the Peer slot.
+        const SNAPPY_TABLE_BYTES: usize = (1 << 14) * size_of::<u16>();
+        // Session's optional socket counter has two AtomicU64 fields.
+        let per_session = SNAPPY_TABLE_BYTES
+            + crate::retention::shared_bytes::<[std::sync::atomic::AtomicU64; 2]>();
+        let fixed = self.peers.capacity() * size_of::<Peer>();
+        let (remembered, remembered_cap) = if let Some(book) = &self.remembered {
+            // Restoring grows up to MAX_REMEMBERED_PEERS. Recording clones that
+            // vector, appends at most one entry, then truncates to the limit.
+            let cap = 2 * MAX_REMEMBERED_PEERS * size_of::<Enode>();
+            let bytes = book
+                .state
+                .lock()
+                .map_or(cap, |state| state.nodes.capacity() * size_of::<Enode>());
+            (
+                bytes.checked_add(book.path.capacity())?,
+                cap.checked_add(book.path.capacity())?,
+            )
+        } else {
+            (0, 0)
+        };
+        let active = self
+            .peers
+            .iter()
+            .filter(|peer| peer.connected.load(Ordering::Relaxed))
+            .count();
+        Some(crate::retention::Usage {
+            bytes: fixed
+                .checked_add(remembered)?
+                .checked_add(active * per_session)?,
+            cap: fixed
+                .checked_add(remembered_cap)?
+                .checked_add(self.peers.len() * per_session)?,
+        })
+    }
+
     pub fn set_head(&self, head: Head) -> Result<(), PoolError<Infallible>> {
         let mut control = self.control.write().map_err(|_| PoolError::Poisoned)?;
         if control.shutdown.is_some() {

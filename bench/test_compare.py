@@ -26,6 +26,8 @@ spec.loader.exec_module(fixtures)
 # Allows a real binary to open its ephemeral listener and the relay to deliver
 # its first poll, while forcing a readiness timeout before the production grace.
 EMPTY_STARTUP_SECONDS = 8
+# Accepted by every store at start-up when nothing is admitted (see test_empty_peer_startup_and_reap).
+FIXTURE_CACHE_BYTES = str(1 << 30)
 # The fixtures write a few kilobytes: the free-space guard is exercised by its own test.
 NO_DISK_GUARD = ("--min-free-bytes", "0")
 # More than any filesystem holds: a 64-bit byte count's largest value.
@@ -206,17 +208,26 @@ class ComparisonTest(unittest.TestCase):
                                      "--p2p.bootnodes="], text=True, capture_output=True)
             self.assertNotEqual(raw_go.returncode, 0)
             self.assertIn("fixed peer list is empty", raw_go.stderr + raw_go.stdout)
-            raw_rust = subprocess.run([rust, "--listen", "127.0.0.1:0", "--datadir", root / "rust-empty",
+            # The service refuses to start without its limits. This fixture stops at the empty-peer refusal and
+            # stores nothing, so a byte limit only has to cover what a store reserves at start-up (the header
+            # index reserves one slot per height of the window); FIXTURE_CACHE_BYTES is far above that.
+            raw_rust = subprocess.run([rust, "--listen", "127.0.0.1:0", "--http.max-connections", "1",
+                                       "--datadir", root / "rust-empty",
                                        "--peers", peers, "--beacon", beacon, "--beacon.max-response-bytes", "4096",
-                                       "--state.cache-entries", "1", "--state.code-cache-bytes", "1",
-                                       "--exec.read-set-bytes", "1"], text=True, capture_output=True)
+                                       "--headers.cache-bytes", FIXTURE_CACHE_BYTES,
+                                       "--history.body-cache-bytes", FIXTURE_CACHE_BYTES,
+                                       "--history.receipt-cache-bytes", FIXTURE_CACHE_BYTES,
+                                       "--state.cache-entries", "1", "--state.cache-bytes", FIXTURE_CACHE_BYTES,
+                                       "--state.code-cache-bytes", "1", "--exec.read-set-bytes", "1"],
+                                      text=True, capture_output=True)
             self.assertNotEqual(raw_rust.returncode, 0)
             self.assertRegex(raw_rust.stderr, "NoPeers|no configured peers")
             out = root / "results"
             result = run_driver(os.environ["LITEPULSE_BENCH_BINARY"], "spawn", "--out", out, "--go", go,
                                 "--rust", rust, "--go-cpus", cpu, "--rust-cpus", cpu, "--beacon", beacon,
                                 "--peers", peers, "--sampler", beacon, "--cohorts", "1", "--replicates", "2",
-                                "--startup-seconds", str(EMPTY_STARTUP_SECONDS))
+                                "--startup-seconds", str(EMPTY_STARTUP_SECONDS),
+                                "--rust-arg=--http.max-connections", "--rust-arg=1")
             self.assertEqual(result.returncode, 1, result.stderr)
             manifest = read(out / "manifest.json")
             self.assertEqual(manifest["status"], "stopped")

@@ -236,6 +236,10 @@ impl RewardCurve {
         Ok(curve)
     }
 
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.points.capacity() * size_of::<(U256, u64)>()
+    }
+
     pub fn rewards(&self, percentiles: &[f64]) -> Result<Vec<U256>, FeeError> {
         validate_percentiles(percentiles)?;
         Ok(self.rewards_at(percentiles))

@@ -1,5 +1,8 @@
 //! Receipt normalization and checking against an authenticated header.
 
+mod packed;
+pub(crate) use packed::PackedReceipts;
+
 use std::{fmt, time::Instant};
 
 use litepulse_verify::{
@@ -11,6 +14,7 @@ use litepulse_wire::{
     rlp::{self, Item},
     session::EthVersion,
 };
+use revm::primitives::U256;
 use serde_json::{Value, json};
 
 use crate::{
@@ -69,6 +73,7 @@ impl From<TxError> for Error {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Outcome {
     Status(bool),
     PostState(Digest),
@@ -82,7 +87,7 @@ struct Receipt {
     logs: Vec<Log>,
 }
 
-struct Log {
+pub(crate) struct Log {
     address: [u8; 20],
     topics: Vec<Digest>,
     data: Box<[u8]>,
@@ -91,6 +96,24 @@ struct Log {
 pub struct VerifiedReceipts {
     hash: Digest,
     receipts: Vec<Receipt>,
+}
+
+#[derive(Clone, Copy)]
+struct ReceiptLocation<'a> {
+    header: &'a Header,
+    hash: Digest,
+    index: usize,
+    sender: [u8; 20],
+    base_fee: Option<U256>,
+}
+
+struct ReceiptFields<'a> {
+    kind: u8,
+    outcome: Outcome,
+    cumulative_gas: u64,
+    gas_used: u64,
+    bloom: &'a [u8; BLOOM_BYTES],
+    logs: Vec<Value>,
 }
 
 impl VerifiedReceipts {
@@ -133,58 +156,130 @@ impl VerifiedReceipts {
     }
 
     pub fn records(&self, body: &VerifiedBody) -> Result<Vec<Value>, Error> {
+        let base_fee = self.base_fee(body)?;
+        let mut previous_gas = 0;
+        let mut next_log = 0_u64;
+        self.receipts
+            .iter()
+            .zip(body.transactions())
+            .enumerate()
+            .map(|(index, (receipt, raw_tx))| {
+                let transaction = receipt.transaction(raw_tx)?;
+                let sender = transaction.sender()?;
+                let location = ReceiptLocation {
+                    header: body.header(),
+                    hash: transaction.hash(),
+                    index,
+                    sender,
+                    base_fee,
+                };
+                let gas_used = receipt.gas_used(previous_gas)?;
+                previous_gas = receipt.cumulative_gas;
+                let first_log = next_log;
+                next_log = receipt.next_log(first_log)?;
+                Ok(receipt.record(&transaction, location, gas_used, first_log))
+            })
+            .collect()
+    }
+
+    fn base_fee(&self, body: &VerifiedBody) -> Result<Option<U256>, Error> {
         let header = body.header();
         if header.hash() != self.hash || body.transactions().len() != self.receipts.len() {
             return Err(Error::Shape);
         }
-        let base = HeaderFields::decode(header)
+        Ok(HeaderFields::decode(header)
             .map_err(Error::Header)?
-            .base_fee();
-        let mut previous_gas = 0;
-        let mut next_log = 0_u64;
-        self.receipts.iter().zip(body.transactions()).enumerate().map(|(index, (receipt, raw_tx))| {
-            let transaction = Transaction::decode(raw_tx)?;
-            if transaction.tx_type() != receipt.kind {
-                return Err(Error::Shape);
-            }
-            let from = transaction.sender()?;
-            let hash = transaction.hash();
-            let to = transaction.to();
-            let gas_used = receipt.cumulative_gas.checked_sub(previous_gas).ok_or(Error::Gas)?;
-            previous_gas = receipt.cumulative_gas;
-            let mut logs = Vec::new();
-            for log in &receipt.logs {
-                logs.push(log.json(header, hash, index, next_log));
-                next_log = next_log.checked_add(1).ok_or(Error::Shape)?;
-            }
-            let mut fields = json!({
-                "blockHash": data_hex(&header.hash()),
-                "blockNumber": format!("0x{:x}", header.number()),
-                "transactionHash": data_hex(&hash),
-                "transactionIndex": format!("0x{index:x}"),
-                "from": data_hex(&from),
-                "to": to.map(|address| data_hex(&address)),
-                "contractAddress": to.is_none().then(|| data_hex(&created_address(from, transaction.nonce()))),
-                "gasUsed": format!("0x{gas_used:x}"),
-                "cumulativeGasUsed": format!("0x{:x}", receipt.cumulative_gas),
-                "logs": logs,
-                "logsBloom": data_hex(&receipt.bloom),
-                "type": format!("0x{:x}", receipt.kind),
-                "effectiveGasPrice": format!("0x{:x}", transaction.effective_gas_price(base)),
-            });
-            if let Some(fields) = fields.as_object_mut() {
-                match receipt.outcome {
-                    Outcome::Status(status) => {
-                        fields.insert("status".into(), json!(if status { "0x1" } else { "0x0" }));
-                    }
-                    Outcome::PostState(root) => {
-                        fields.insert("root".into(), json!(data_hex(&root)));
-                    }
-                }
-            }
-            Ok(fields)
-        }).collect()
+            .base_fee())
     }
+}
+
+impl Receipt {
+    fn transaction<'a>(&self, raw: &'a [u8]) -> Result<Transaction<'a>, Error> {
+        let transaction = Transaction::decode(raw)?;
+        if transaction.tx_type() != self.kind {
+            return Err(Error::Shape);
+        }
+        Ok(transaction)
+    }
+
+    fn gas_used(&self, previous_gas: u64) -> Result<u64, Error> {
+        self.cumulative_gas
+            .checked_sub(previous_gas)
+            .ok_or(Error::Gas)
+    }
+
+    fn next_log(&self, first_log: u64) -> Result<u64, Error> {
+        let count = u64::try_from(self.logs.len()).map_err(|_| Error::Shape)?;
+        first_log.checked_add(count).ok_or(Error::Shape)
+    }
+
+    fn record(
+        &self,
+        transaction: &Transaction<'_>,
+        location: ReceiptLocation<'_>,
+        gas_used: u64,
+        first_log: u64,
+    ) -> Value {
+        let logs = self
+            .logs
+            .iter()
+            .zip(first_log..)
+            .map(|(log, ordinal)| log.json(location.header, location.hash, location.index, ordinal))
+            .collect();
+        receipt_json(
+            ReceiptFields {
+                kind: self.kind,
+                outcome: self.outcome,
+                cumulative_gas: self.cumulative_gas,
+                gas_used,
+                bloom: &self.bloom,
+                logs,
+            },
+            transaction,
+            location,
+        )
+    }
+}
+
+fn receipt_json(
+    receipt: ReceiptFields<'_>,
+    transaction: &Transaction<'_>,
+    location: ReceiptLocation<'_>,
+) -> Value {
+    let ReceiptLocation {
+        header,
+        hash,
+        index,
+        sender,
+        base_fee,
+    } = location;
+    let to = transaction.to();
+    let mut fields = json!({
+        "blockHash": data_hex(&header.hash()),
+        "blockNumber": format!("0x{:x}", header.number()),
+        "transactionHash": data_hex(&hash),
+        "transactionIndex": format!("0x{index:x}"),
+        "from": data_hex(&sender),
+        "to": to.map(|address| data_hex(&address)),
+        "contractAddress": to.is_none().then(|| data_hex(&created_address(sender, transaction.nonce()))),
+        "gasUsed": format!("0x{:x}", receipt.gas_used),
+        "cumulativeGasUsed": format!("0x{:x}", receipt.cumulative_gas),
+        "logs": receipt.logs,
+        "logsBloom": data_hex(receipt.bloom),
+        "type": format!("0x{:x}", receipt.kind),
+        "effectiveGasPrice": format!("0x{:x}", transaction.effective_gas_price(base_fee)),
+    });
+    if let Some(fields) = fields.as_object_mut() {
+        match receipt.outcome {
+            Outcome::Status(status) => {
+                fields.insert("status".into(), json!(if status { "0x1" } else { "0x0" }));
+            }
+            Outcome::PostState(root) => {
+                fields.insert("root".into(), json!(data_hex(&root)));
+            }
+        }
+    }
+    fields
 }
 
 pub fn fetch(
@@ -322,20 +417,46 @@ fn normalize(version: EthVersion, item: Item<'_>) -> Result<(Receipt, Vec<u8>), 
 }
 
 impl Log {
-    fn json(&self, header: &Header, hash: Digest, index: usize, log_index: u64) -> Value {
-        json!({
-            "address": data_hex(&self.address),
-            "topics": self.topics.iter().map(|topic| data_hex(topic)).collect::<Vec<_>>(),
-            "data": data_hex(&self.data),
-            "blockHash": data_hex(&header.hash()),
-            "blockNumber": format!("0x{:x}", header.number()),
-            "blockTimestamp": format!("0x{:x}", header.timestamp()),
-            "transactionHash": data_hex(&hash),
-            "transactionIndex": format!("0x{index:x}"),
-            "logIndex": format!("0x{log_index:x}"),
-            "removed": false,
-        })
+    pub(crate) fn json(
+        &self,
+        header: &Header,
+        hash: Digest,
+        index: usize,
+        log_index: u64,
+    ) -> Value {
+        log_json(
+            header,
+            hash,
+            index,
+            log_index,
+            &self.address,
+            self.topics.iter().copied(),
+            &self.data,
+        )
     }
+}
+
+fn log_json(
+    header: &Header,
+    hash: Digest,
+    index: usize,
+    log_index: u64,
+    address: &[u8; 20],
+    topics: impl Iterator<Item = Digest>,
+    data: &[u8],
+) -> Value {
+    json!({
+        "address": data_hex(address),
+        "topics": topics.map(|topic| data_hex(&topic)).collect::<Vec<_>>(),
+        "data": data_hex(data),
+        "blockHash": data_hex(&header.hash()),
+        "blockNumber": format!("0x{:x}", header.number()),
+        "blockTimestamp": format!("0x{:x}", header.timestamp()),
+        "transactionHash": data_hex(&hash),
+        "transactionIndex": format!("0x{index:x}"),
+        "logIndex": format!("0x{log_index:x}"),
+        "removed": false,
+    })
 }
 
 fn data_hex(bytes: &[u8]) -> String {
