@@ -4,6 +4,7 @@ members = [
     "crates/litepulse-cache-probe",
     "crates/litepulse-exec-probe",
     "crates/litepulse-netprobe",
+    "crates/litepulse-peers",
     "crates/litepulse-serve-probe",
     "crates/litepulse-verify",
     "crates/litepulse-wire",
