@@ -698,6 +698,7 @@ mod tests {
                         target: path,
                         body: bytes,
                         authorization: None,
+                        accepts_html: false,
                     },
                     &Rpc::default(),
                     None,

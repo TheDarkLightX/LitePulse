@@ -27,6 +27,8 @@ pub struct Request<'a> {
     pub target: &'a str,
     pub body: &'a [u8],
     pub authorization: Option<&'a str>,
+    /// Whether an `Accept` header lists `text/html`, as a browser's navigation does.
+    pub accepts_html: bool,
 }
 
 pub struct Response {
@@ -56,6 +58,7 @@ struct RequestHead<'a> {
     target: &'a str,
     content_type: Option<&'a str>,
     authorization: Option<&'a str>,
+    accepts_html: bool,
     framing: Framing,
     expect_continue: bool,
     close: bool,
@@ -251,6 +254,7 @@ fn serve<T: Read + Write>(
             target: head.target,
             body: &body,
             authorization: head.authorization,
+            accepts_html: head.accepts_html,
         })?;
         let close = head.close || !lifecycle(RequestPhase::Response);
         write_response(
@@ -393,6 +397,7 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
     let mut expect_continue = false;
     let mut authorization = None;
     let mut content_type = None;
+    let mut accepts_html = false;
     for line in lines.take_while(|line| !line.is_empty()) {
         let (name, value) = header_field(line)?;
         if name.eq_ignore_ascii_case("content-length") {
@@ -429,6 +434,8 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
             }
         } else if name.eq_ignore_ascii_case("content-type") && content_type.is_none() {
             content_type = Some(value);
+        } else if name.eq_ignore_ascii_case("accept") {
+            accepts_html |= lists_html(value);
         }
     }
     if (!has_host && version == "HTTP/1.1") || (chunked && content_length.is_some()) {
@@ -453,6 +460,7 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
         target,
         content_type,
         authorization,
+        accepts_html,
         framing,
         expect_continue,
         close: close || (version == "HTTP/1.0" && !keepalive),
@@ -464,7 +472,7 @@ fn check_rpc_headers(head: &RequestHead<'_>) -> Result<(), Refusal> {
         "HEAD"
             if matches!(
                 head.target.split('?').next(),
-                Some("/ready" | "/api/status" | "/metrics")
+                Some("/ready" | "/api/status" | "/metrics" | "/dashboard")
             ) =>
         {
             Ok(())
@@ -603,6 +611,14 @@ fn is_token(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte))
+}
+
+/// Whether an `Accept` value lists the media type `text/html`, whatever its parameters.
+fn lists_html(value: &str) -> bool {
+    value.split(',').any(|range| {
+        let media_type = range.split(';').next().unwrap_or(range);
+        trim_ows(media_type).eq_ignore_ascii_case("text/html")
+    })
 }
 
 fn supported_type(value: &str) -> bool {
@@ -776,8 +792,60 @@ mod tests {
     }
 
     #[test]
+    fn recognises_html_in_an_accept_header() {
+        for value in [
+            "text/html",
+            "TEXT/HTML",
+            "text/html;q=0.9",
+            "application/json, text/html",
+            "text/html , */*;q=0.8",
+        ] {
+            assert!(lists_html(value), "{value}");
+        }
+        for value in [
+            "",
+            "*/*",
+            "text/*",
+            "application/json",
+            "text/htmlx",
+            "application/xhtml+xml",
+        ] {
+            assert!(!lists_html(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn tells_the_handler_whether_the_client_accepts_html() {
+        for (accept, expected) in [
+            ("Accept: text/html,application/xhtml+xml;q=0.9\r\n", true),
+            ("Accept: application/json\r\nAccept: text/html\r\n", true),
+            ("Accept: application/json\r\n", false),
+            ("", false),
+        ] {
+            let request =
+                format!("GET / HTTP/1.1\r\nHost: localhost\r\n{accept}Connection: close\r\n\r\n");
+            let mut reader = memory_stream(request.as_bytes());
+            serve(
+                &mut reader,
+                |_, _| (),
+                |_| true,
+                |request| {
+                    assert_eq!(request.accepts_html, expected, "{accept:?}");
+                    Ok(Response::json(Vec::new()))
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn head_is_limited_to_operations_routes_and_sends_only_headers() {
-        for target in ["/ready", "/api/status", "/metrics?format=text"] {
+        for target in [
+            "/ready",
+            "/api/status",
+            "/metrics?format=text",
+            "/dashboard",
+        ] {
             let request =
                 format!("HEAD {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let mut reader = memory_stream(request.as_bytes());

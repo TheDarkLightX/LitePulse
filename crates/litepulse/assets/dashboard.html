@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="referrer" content="no-referrer">
+<title>LitePulse</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzBkMTExNyIvPjxwb2x5bGluZSBwb2ludHM9IjMsMTcgMTAsMTcgMTMsOCAxNywyNSAyMCwxMyAyMywxNyAyOSwxNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjM2VjZjhlIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+">
+<style>
+:root {
+  --bg: #0d1117; --panel: #151b23; --line: #262e3a; --text: #e6eaf0; --dim: #93a0b0;
+  --good: #3ecf8e; --wait: #f2b84b; --bad: #f2666a; --accent: #7aa7ff; --bar: #2b3545;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) {
+  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #5b6676;
+  --good: #12804f; --wait: #9a6400; --bad: #c0343a; --accent: #2456c9; --bar: #e6e9ee;
+} }
+:root[data-theme=light] {
+  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #5b6676;
+  --good: #12804f; --wait: #9a6400; --bad: #c0343a; --accent: #2456c9; --bar: #e6e9ee;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 40px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px;
+  padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 20px; margin: 0; letter-spacing: .01em; display: flex; align-items: center; gap: 8px; }
+h1 svg { width: 34px; height: 18px; stroke: var(--good); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 10px; }
+.meta { color: var(--dim); font-size: 13px; margin-left: auto; text-align: right; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid currentColor; font-size: 13px; font-weight: 600; }
+.pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill { background: color-mix(in srgb, currentColor 12%, transparent); }
+.pill.good::before { animation: beat 2.4s ease-out infinite; }
+@keyframes beat { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 60%, transparent); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
+.good { color: var(--good); } .wait { color: var(--wait); } .bad { color: var(--bad); }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; grid-column: span 12; min-width: 0; }
+@media (min-width: 760px) { .half { grid-column: span 6; } .third { grid-column: span 4; } }
+.state { border-left-width: 3px; transition: border-color .4s ease; }
+.state[data-state=good] { border-left-color: var(--good); } .state[data-state=wait] { border-left-color: var(--wait); }
+.state[data-state=bad] { border-left-color: var(--bad); }
+.summary { font-size: 17px; margin: 0 0 12px; }
+ul.checks { list-style: none; margin: 0; padding: 0; }
+ul.checks li { display: grid; grid-template-columns: 22px 1fr; gap: 2px 6px; padding: 7px 0; border-top: 1px solid var(--line); }
+ul.checks .mark { font-weight: 700; }
+ul.checks .detail { grid-column: 2; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; }
+dt { color: var(--dim); } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.big { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.sub { color: var(--dim); font-size: 13px; }
+.meter { height: 6px; border-radius: 3px; background: var(--bar); overflow: hidden; margin: 6px 0 2px; }
+.meter i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width .4s ease; }
+.spark { display: flex; align-items: flex-end; gap: 3px; height: 36px; margin-top: 6px; }
+.spark i { flex: 1; max-width: 28px; min-height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; opacity: .8; }
+.spark i:last-child { opacity: 1; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--dim); font-weight: 500; font-size: 12px; border-top: 0; }
+th:first-child, td:first-child { text-align: left; padding-left: 0; }
+td.hash { font-family: var(--mono); font-size: 12px; color: var(--dim); text-align: left; }
+td .meter { width: 72px; display: inline-block; vertical-align: middle; margin: 0 0 0 8px; }
+.scroll { overflow-x: auto; }
+.short { display: none; }
+@media (max-width: 560px) { .hash, td .meter, .long { display: none; } .short { display: inline; } table { font-size: 14px; } th, td { padding: 6px 4px; } }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+code, .url { font-family: var(--mono); font-size: 13px; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 9px; overflow-wrap: anywhere; }
+.codebox { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; }
+pre { flex: 1; min-width: 0; margin: 0; }
+pre code { display: block; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); } button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.note { color: var(--dim); font-size: 13px; margin: 10px 0 0; }
+footer { color: var(--dim); font-size: 13px; margin-top: 18px; }
+a { color: var(--accent); }
+tbody tr:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+tr.new td { animation: arrive 1.8s ease-out; }
+@keyframes arrive { from { background: color-mix(in srgb, var(--good) 24%, transparent); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1><svg viewBox="0 0 34 18" aria-hidden="true"><polyline points="1,10 9,10 12,3 16,16 19,7 22,10 33,10"/></svg>LitePulse</h1>
+  <span id="pill" class="pill wait" role="status" aria-live="polite">Connecting</span>
+  <div class="meta"><span id="version"></span><br><span id="uptime"></span></div>
+</header>
+
+<div class="grid">
+  <section id="readyCard" class="card half state" data-state="wait" aria-labelledby="h-ready">
+    <h2 id="h-ready">Readiness</h2>
+    <p id="summary" class="summary">Waiting for the first status report.</p>
+    <ul id="checks" class="checks"></ul>
+  </section>
+
+  <section class="card half" aria-labelledby="h-wallet">
+    <h2 id="h-wallet">Connect a wallet</h2>
+    <div class="row"><span id="rpcUrl" class="url"></span><button id="copy" type="button">Copy</button></div>
+    <dl style="margin-top:12px">
+      <dt>Network name</dt><dd>PulseChain</dd>
+      <dt>Chain ID</dt><dd id="chainId">369</dd>
+      <dt>Currency symbol</dt><dd>PLS</dd>
+    </dl>
+    <div class="row" style="margin-top:12px"><button id="addChain" type="button">Add to browser wallet</button><span id="walletMsg" class="sub" role="status"></span></div>
+    <p id="hostNote" class="note" hidden>This address works from this computer only. From another device, use this computer's network address and make sure the service listens on it.</p>
+    <div class="codebox"><pre><code id="curl"></code></pre><button id="copyCurl" type="button" aria-label="Copy the command">Copy</button></div>
+  </section>
+
+  <section class="card third" aria-labelledby="h-head">
+    <h2 id="h-head">Chain head</h2>
+    <div id="head" class="big">&ndash;</div>
+    <div id="headAge" class="sub">&nbsp;</div>
+    <dl style="margin-top:10px">
+      <dt>Network head</dt><dd id="netHead">&ndash;</dd>
+      <dt>Finalized</dt><dd id="finalized">&ndash;</dd>
+      <dt>Base fee</dt><dd id="baseFee">&ndash;</dd>
+      <dt>Gas price</dt><dd id="gasPrice">&ndash;</dd>
+    </dl>
+    <div class="sub" style="margin-top:12px">Gas used, recent blocks</div>
+    <div id="spark" class="spark" role="img" aria-label="No block yet"></div>
+  </section>
+
+  <section class="card third" aria-labelledby="h-peers">
+    <h2 id="h-peers">Peers and consensus</h2>
+    <div id="peers" class="big">&ndash;</div>
+    <div id="peersSub" class="sub">&nbsp;</div>
+    <div class="meter" role="img" aria-label="Share of connected peers offering state"><i id="peerBar"></i></div>
+    <dl style="margin-top:10px">
+      <dt>Consensus client</dt><dd id="cl">&ndash;</dd>
+      <dt>Head slot</dt><dd id="slot">&ndash;</dd>
+      <dt>Consensus peers</dt><dd id="clPeers">&ndash;</dd>
+      <dt>State check</dt><dd id="probe">&ndash;</dd>
+    </dl>
+  </section>
+
+  <section class="card third" aria-labelledby="h-work">
+    <h2 id="h-work">Work and storage</h2>
+    <dl>
+      <dt>Requests served</dt><dd id="requests">&ndash;</dd>
+      <dt>Average time</dt><dd id="latency">&ndash;</dd>
+      <dt>Proofs checked</dt><dd id="proofs">&ndash;</dd>
+      <dt>Proofs refused</dt><dd id="proofsFailed">&ndash;</dd>
+    </dl>
+    <div style="margin-top:10px"><span class="sub">Verified cache</span><div class="meter" role="img" aria-label="Verified cache in use"><i id="cacheBar"></i></div><div id="cache" class="sub">&ndash;</div></div>
+    <div style="margin-top:8px"><span class="sub">Disk</span><div class="meter" role="img" aria-label="Disk in use"><i id="diskBar"></i></div><div id="disk" class="sub">&ndash;</div></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-blocks">
+    <h2 id="h-blocks">Recent blocks</h2>
+    <div class="scroll"><table>
+      <thead><tr><th scope="col">Block</th><th scope="col" class="hash" style="text-align:left">Hash</th><th scope="col">Age</th><th scope="col"><span class="long">Transactions</span><abbr class="short" title="Transactions">Txs</abbr></th><th scope="col">Gas<span class="long"> used</span></th><th scope="col"><span class="long">Base fee</span><span class="short">Fee</span> (gwei)</th></tr></thead>
+      <tbody id="blocks"><tr><td colspan="6" class="sub" style="text-align:left">No block yet.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-serves">
+    <h2 id="h-serves">What this endpoint serves</h2>
+    <p style="margin:0">Balances, contract calls, gas estimates and sending transactions at recent blocks, and blocks, receipts and logs for <span id="logsWin">a recent window of blocks</span>. It keeps no full copy of the chain's state: each value comes from PulseChain peers and is served only after it has been checked against a state root named by your consensus client.</p>
+    <p class="note">No archive history, no traces. Requests outside the window are refused with an error instead of being answered from an unchecked source.</p>
+  </section>
+</div>
+
+<footer><span id="stale" class="bad" hidden>Status is not updating. </span>LitePulse is open source under the Apache-2.0 licence. This page is served by your own node and loads nothing from elsewhere.</footer>
+</main>
+
+<script>
+"use strict";
+// Poll period: upstream's dashboard asks every 3 s (pulselite/internal/status/dashboard.html); blocks arrive about every 10 s.
+const POLL_MS = 3000;
+// The status is called stale after three missed polls in a row: one lost answer is routine, three are not.
+const STALE_AFTER_MISSES = 3;
+const $ = id => document.getElementById(id);
+const theme = new URLSearchParams(location.search).get("theme");
+if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+
+const num = v => typeof v === "number" && isFinite(v);
+const int = v => num(v) ? Math.round(v).toLocaleString("en-US") : "–";
+// Assign only on change, so that a live region is announced when its text changes and not on every poll.
+const set = (id, text) => { const node = $(id); if (node.textContent !== text) node.textContent = text; };
+function age(sec) {
+  if (!num(sec) || sec < 0) return "–";
+  if (sec < 90) return Math.round(sec) + " s";
+  if (sec < 5400) return Math.round(sec / 60) + " min";
+  if (sec < 172800) return (sec / 3600).toFixed(1) + " h";
+  return Math.round(sec / 86400) + " d";
+}
+function bytes(v) {
+  if (!num(v)) return "–";
+  const units = ["B", "kB", "MB", "GB", "TB"]; let i = 0;
+  while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+  return (i === 0 ? v : v.toFixed(v < 10 ? 2 : 1)) + " " + units[i];
+}
+// Fees arrive in gwei and are shown in gwei throughout, so that a column never changes unit between rows.
+function fee(gwei, bare) {
+  if (!num(gwei)) return "–";
+  return (gwei >= 100 ? Math.round(gwei).toLocaleString("en-US") : gwei.toPrecision(3)) + (bare ? "" : " gwei");
+}
+function meter(id, used, cap) {
+  const share = num(used) && num(cap) && cap > 0 ? Math.min(1, used / cap) : 0;
+  $(id).style.width = (share * 100).toFixed(1) + "%";
+  return num(used) && num(cap) && cap > 0 ? bytes(used) + " of " + bytes(cap) + " (" + (share * 100).toFixed(share < 0.1 ? 1 : 0) + "%)" : bytes(used);
+}
+function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
+
+// The head's age is counted on between polls once a second, because it is shown in whole seconds.
+const AGE_TICK_MS = 1000;
+// How long a button says "Copied" before its own label returns: time to read one word.
+const COPY_NOTE_MS = 2000;
+let headSeen = null, seenBlocks = null;
+function showHeadAge() {
+  set("headAge", headSeen ? age(headSeen.age + (performance.now() - headSeen.at) / 1000) + " old" : " ");
+}
+
+function render(s) {
+  const state = s.ready ? "good" : s.state === "starting" ? "wait" : "bad";
+  $("pill").className = "pill " + state;
+  $("readyCard").dataset.state = state;
+  set("pill", s.ready ? "Ready" : s.state === "starting" ? "Starting" : "Not ready");
+  set("summary", s.summary || "");
+  set("version", [s.version ? "version " + s.version : "", s.mode ? s.mode + " mode" : ""].filter(Boolean).join(" · "));
+  set("uptime", num(s.uptimeSec) ? "up " + age(s.uptimeSec) : "");
+  if (num(s.chainId)) set("chainId", String(s.chainId));
+
+  const checks = $("checks"); checks.replaceChildren();
+  for (const c of Array.isArray(s.checks) ? s.checks : []) {
+    const kind = c.ok ? "good" : c.state === "fail" ? "bad" : "wait";
+    const li = document.createElement("li");
+    const mark = document.createElement("span"); mark.className = "mark " + kind;
+    mark.textContent = kind === "good" ? "✓" : kind === "bad" ? "✕" : "…";
+    mark.setAttribute("aria-label", kind === "good" ? "passing" : kind === "bad" ? "failing" : "pending");
+    const label = document.createElement("span"); label.textContent = c.label || c.id || "";
+    const detail = document.createElement("span"); detail.className = "detail"; detail.textContent = c.detail || "";
+    li.append(mark, label, detail); checks.append(li);
+  }
+
+  const h = s.head || {};
+  set("head", num(h.number) ? "#" + int(h.number) : "–");
+  headSeen = num(h.ageSec) ? { age: h.ageSec, at: performance.now() } : null;
+  showHeadAge();
+  const lag = num(s.networkHead) && num(h.number) ? s.networkHead - h.number : null;
+  set("netHead", num(s.networkHead) ? "#" + int(s.networkHead) + (lag > 0 ? " (" + int(lag) + " ahead)" : "") : "–");
+  set("finalized", num(s.finalized) ? "#" + int(s.finalized) : "–");
+  const gas = s.gas || {};
+  set("baseFee", fee(num(gas.baseFeeGwei) ? gas.baseFeeGwei : h.baseFeeGwei));
+  set("gasPrice", fee(gas.gasPriceGwei));
+
+  const p = s.p2p || {};
+  set("peers", num(p.snap) ? int(p.snap) : "–");
+  set("peersSub", num(p.snap) ? "peers offering state" + (num(p.eth) ? ", " + int(p.eth) + " connected" : "") : " ");
+  $("peerBar").style.width = num(p.snap) && num(p.eth) && p.eth > 0 ? (Math.min(1, p.snap / p.eth) * 100).toFixed(0) + "%" : "0";
+  const c = s.consensus || {};
+  set("cl", c.reachable === false ? "unreachable" : c.isSyncing ? "syncing" : c.reachable ? (c.isOptimistic ? "following (optimistic)" : "following") : "–");
+  $("cl").className = c.reachable === false ? "bad" : c.isSyncing ? "wait" : "";
+  set("slot", int(c.headSlot)); set("clPeers", int(c.peers));
+  const probe = s.stateProbe || {};
+  set("probe", probe.ok === true ? (num(probe.latencyMs) ? Math.round(probe.latencyMs) + " ms" : "passing") : probe.ok === false ? "failing" : "–");
+  $("probe").className = probe.ok === false ? "bad" : "";
+
+  const rpc = s.rpc || {}, v = s.verified || {};
+  set("requests", int(rpc.requests));
+  set("latency", num(rpc.avgLatencyMs) ? rpc.avgLatencyMs.toFixed(rpc.avgLatencyMs < 10 ? 2 : 1) + " ms" : "–");
+  set("proofs", int(v.proofs)); set("proofsFailed", int(v.proofsFailed));
+  $("proofsFailed").className = num(v.proofsFailed) && v.proofsFailed > 0 ? "wait" : "";
+  const cache = s.cache || {}, disk = s.disk || {};
+  set("cache", meter("cacheBar", cache.bytes, cache.cap));
+  set("disk", meter("diskBar", disk.total, disk.limit));
+
+  const rows = Array.isArray(s.recentBlocks) ? s.recentBlocks : [];
+  if (rows.length) {
+    const body = $("blocks"); body.replaceChildren();
+    const spark = $("spark"), shares = []; spark.replaceChildren();
+    for (const b of rows) {
+      const tr = document.createElement("tr");
+      if (seenBlocks && typeof b.hash === "string" && !seenBlocks.has(b.hash)) tr.className = "new";
+      const used = num(b.gasUsed) && num(b.gasLimit) && b.gasLimit > 0 ? b.gasUsed / b.gasLimit : null;
+      const gasCell = cell(used === null ? "–" : Math.round(used * 100) + "%");
+      if (used !== null) { const m = document.createElement("span"); m.className = "meter"; const i = document.createElement("i"); i.style.width = (used * 100).toFixed(0) + "%"; m.append(i); gasCell.append(m); }
+      const hash = typeof b.hash === "string" ? b.hash.slice(0, 10) + "…" + b.hash.slice(-6) : "";
+      const hashCell = cell(hash, "hash"); if (typeof b.hash === "string") hashCell.title = b.hash;
+      tr.append(cell(num(b.number) ? "#" + int(b.number) : "–"), hashCell, cell(age(b.ageSec)),
+        cell(num(b.txs) && b.txs >= 0 ? int(b.txs) : "–"), gasCell, cell(fee(b.baseFeeGwei, true)));
+      body.append(tr);
+      if (used !== null) {
+        // Rows arrive newest first; the strip reads oldest to newest, left to right.
+        const bar = document.createElement("i"), share = Math.round(used * 100) + "%";
+        bar.style.height = share; bar.title = (num(b.number) ? "#" + int(b.number) + ": " : "") + share;
+        spark.prepend(bar); shares.unshift(share);
+      }
+    }
+    seenBlocks = new Set(rows.map(b => b.hash).filter(hash => typeof hash === "string"));
+    spark.setAttribute("aria-label", shares.length ? "Gas used in the last " + shares.length + " blocks, oldest first: " + shares.join(", ") : "No block yet");
+  }
+  const w = s.window || {};
+  if (num(h.number) && num(w.logsFrom) && h.number >= w.logsFrom) set("logsWin", "the latest " + int(h.number - w.logsFrom + 1) + " blocks");
+}
+
+let misses = 0;
+async function tick() {
+  try {
+    const answer = await fetch("api/status", { cache: "no-store" });
+    if (!answer.ok && answer.status !== 503) throw new Error("status " + answer.status);
+    render(await answer.json());
+    misses = 0; $("stale").hidden = true;
+  } catch (error) {
+    if (++misses >= STALE_AFTER_MISSES) {
+      $("stale").hidden = false;
+      $("pill").className = "pill bad"; set("pill", "No answer");
+    }
+  }
+}
+
+const rpcUrl = location.origin + location.pathname.replace(/[^/]*$/, "");
+set("rpcUrl", rpcUrl);
+set("curl", "curl -s " + rpcUrl + " -H 'content-type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}'");
+$("hostNote").hidden = !/^(localhost|127\.|\[::1\])/.test(location.host);
+function copier(id, text) {
+  const label = $(id).textContent;
+  $(id).addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); set(id, "Copied"); } catch (error) { set(id, "Select and copy"); }
+    setTimeout(() => set(id, label), COPY_NOTE_MS);
+  });
+}
+copier("copy", rpcUrl);
+copier("copyCurl", $("curl").textContent);
+$("addChain").addEventListener("click", async () => {
+  if (!window.ethereum || !window.ethereum.request) { set("walletMsg", "No browser wallet found. Enter the values above in your wallet by hand."); return; }
+  try {
+    await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
+      chainId: "0x" + Number($("chainId").textContent).toString(16), chainName: "PulseChain (LitePulse)",
+      nativeCurrency: { name: "Pulse", symbol: "PLS", decimals: 18 }, rpcUrls: [rpcUrl] }] });
+    set("walletMsg", "Sent to your wallet.");
+  } catch (error) { set("walletMsg", "The wallet declined: " + (error && error.message ? error.message : "no reason given")); }
+});
+tick(); setInterval(tick, POLL_MS); setInterval(showHeadAge, AGE_TICK_MS);
+</script>
+</body>
+</html>

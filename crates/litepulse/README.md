@@ -62,6 +62,14 @@ counts cover JSON decoding and encoding, method dispatch, and ordinary
 response telemetry on the handler thread. HTTP framing and the
 allocation report's own headers are outside this scope.
 
+Open the listen address in a browser for the status page: readiness with
+each check, wallet connection details, the chain head, peers, work and
+storage, and recent blocks. It is one static document compiled into the
+binary, served at `/dashboard` and at `/` to a client that accepts
+`text/html`. It reads `/api/status` from the same address every three
+seconds, loads nothing from elsewhere, and is sent with a content security
+policy that admits only its own script.
+
 To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
 and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret
 on the consensus client. Engine traffic uses this separate listener and

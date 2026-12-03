@@ -15,7 +15,7 @@ use std::{
 use litepulse_verify::consensus::HeadAuthority;
 
 use litepulse::{
-    Rpc,
+    Rpc, dashboard,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
     engine::Engine,
     follow::Follower,
@@ -222,6 +222,9 @@ impl Operations {
     ) -> serde_json::Result<Response> {
         let follower = source.map(|source| source.follower.as_ref());
         let path = request.target.split('?').next().unwrap_or(request.target);
+        if dashboard::wants(request.method, path, request.accepts_html) {
+            return Ok(dashboard::response());
+        }
         if matches!(request.method, "GET" | "HEAD")
             && matches!(path, "/ready" | "/api/status" | "/metrics")
         {
