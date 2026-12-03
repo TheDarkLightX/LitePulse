@@ -5,8 +5,8 @@ full node and without a third-party RPC provider. It keeps no full copy of the c
 accounts, storage slots and contract code a request touches from ordinary PulseChain peers, and serves a value
 only after checking it against a state root named by an unmodified consensus client.
 
-LitePulse is an independent open-source project under the Apache-2.0 licence. It is not affiliated with or
-endorsed by the PulseChain project or by the author of the software it started from.
+LitePulse is an independent open-source project affiliated with the PulseChain community, licensed under
+Apache-2.0.
 
 ## Credit
 
