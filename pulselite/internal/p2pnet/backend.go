@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/pulsechainlite/pulselite/internal/proof"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 	"github.com/pulsechainlite/pulselite/internal/verified"
 )
 
@@ -153,7 +154,10 @@ func (b *Backend) slotProof(ctx context.Context, root, accHash, storageRoot, slo
 		// The peer returned the account's complete storage without a proof.
 		// Rebuild that trie locally; it is accepted only if it hashes to the
 		// verified storage root, then a regular proof is derived from it.
+		trace := rpctrace.From(ctx)
+		start := trace.Start()
 		nodes, err := proveFromCompleteStorage(slots, storageRoot, slotHash)
+		trace.End(start, "verify", 0)
 		if err != nil {
 			return out, fmt.Errorf("slot %x: %w", slot, err)
 		}
@@ -203,9 +207,12 @@ func (b *Backend) Codes(ctx context.Context, _ verified.BlockRef, reqs []verifie
 				missing = append(missing, chunk...)
 				continue
 			}
+			trace := rpctrace.From(ctx)
+			start := trace.Start()
 			for _, c := range codes {
 				found[crypto.Keccak256Hash(c)] = c
 			}
+			trace.End(start, "verify", 0)
 			for _, h := range chunk {
 				if _, ok := found[h]; !ok {
 					missing = append(missing, h)
@@ -328,11 +335,14 @@ func (b *Backend) TrieNodesBatch(ctx context.Context, at verified.BlockRef, reqs
 				return
 			}
 			mu.Lock()
+			trace := rpctrace.From(ctx)
+			start := trace.Start()
 			for _, blob := range nodes {
 				if len(blob) > 0 {
 					out[crypto.Keccak256Hash(blob)] = blob
 				}
 			}
+			trace.End(start, "verify", 0)
 			mu.Unlock()
 		}(ch)
 	}

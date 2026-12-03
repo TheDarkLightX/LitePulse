@@ -28,7 +28,7 @@ type fixture struct {
 	} `json:"entries"`
 }
 
-func loadFixture(t *testing.T) *fixture {
+func loadFixture(t testing.TB) *fixture {
 	t.Helper()
 	data, err := os.ReadFile("../../testdata/mainnet_proofs.json")
 	if err != nil {

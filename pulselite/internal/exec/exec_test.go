@@ -21,7 +21,7 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/verified"
 )
 
-func newExecutor(t *testing.T, cfg *params.ChainConfig, be verified.Backend) (*Executor, *chain.Chain) {
+func newExecutor(t testing.TB, cfg *params.ChainConfig, be verified.Backend) (*Executor, *chain.Chain) {
 	t.Helper()
 	ch, err := chain.Open("", cfg, chain.Windows{Headers: 8192, Logs: 1024, Reorg: 128})
 	if err != nil {
@@ -213,10 +213,8 @@ type blockFixture struct {
 	Witness *verified.Fixture `json:"witness"`
 }
 
-// TestMainnetBlockReplay re-validates a captured PulseChain mainnet block
-// offline: every proof, code blob and header comes from the recorded
-// (untrusted) upstream responses and is verified again here.
-func TestMainnetBlockReplay(t *testing.T) {
+func loadBlockFixture(t testing.TB) (blockFixture, *types.Block) {
+	t.Helper()
 	data, err := os.ReadFile("../../testdata/mainnet_block.json")
 	if err != nil {
 		t.Skip("no mainnet block fixture:", err)
@@ -229,6 +227,14 @@ func TestMainnetBlockReplay(t *testing.T) {
 	if err := rlp.DecodeBytes(f.Block, block); err != nil {
 		t.Fatal(err)
 	}
+	return f, block
+}
+
+// TestMainnetBlockReplay re-validates a captured PulseChain mainnet block
+// offline: every proof, code blob and header comes from the recorded
+// (untrusted) upstream responses and is verified again here.
+func TestMainnetBlockReplay(t *testing.T) {
+	f, block := loadBlockFixture(t)
 	replay := &verified.Replay{F: f.Witness}
 	ex, ch := newExecutor(t, params.PulseChainConfig, replay)
 	ch.AddHeader(f.Parent)

@@ -42,6 +42,7 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/metrics"
 	"github.com/pulsechainlite/pulselite/internal/p2pnet"
 	"github.com/pulsechainlite/pulselite/internal/rpcapi"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 	"github.com/pulsechainlite/pulselite/internal/status"
 	"github.com/pulsechainlite/pulselite/internal/store"
 	"github.com/pulsechainlite/pulselite/internal/upstream"
@@ -150,6 +151,15 @@ func run() error {
 		return err
 	}
 	setupLogging(cfg.LogLevel)
+	var traceSink *rpctrace.Sink
+	if path := os.Getenv("PULSELITE_TRACE"); path != "" {
+		traceFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return fmt.Errorf("open RPC trace: %w", err)
+		}
+		defer traceFile.Close()
+		traceSink = rpctrace.NewSink(traceFile)
+	}
 	if !cfg.Mode.Executes() {
 		log.Info("RPC mode: block validation is off; the consensus client follows the chain optimistically")
 	} else {
@@ -212,16 +222,17 @@ func run() error {
 		}
 		genesis := core.DefaultPulseChainGenesisBlock().ToBlock()
 		p2pNode, err = p2pnet.New(p2pnet.Config{
-			DataDir:    filepath.Join(cfg.DataDir, "p2p"),
-			ListenPort: cfg.P2PPort,
-			MaxPeers:   cfg.P2PMaxPeers,
-			Bootnodes:  bootnodes,
-			NAT:        cfg.P2PNAT,
-			NetworkID:  chainCfg.ChainID.Uint64(),
-			Chain:      chainCfg,
-			Genesis:    genesis,
-			Name:       "pulselite/v" + engineapi.Version,
-			Head:       ch.Latest,
+			TraceTraffic: traceSink != nil,
+			DataDir:      filepath.Join(cfg.DataDir, "p2p"),
+			ListenPort:   cfg.P2PPort,
+			MaxPeers:     cfg.P2PMaxPeers,
+			Bootnodes:    bootnodes,
+			NAT:          cfg.P2PNAT,
+			NetworkID:    chainCfg.ChainID.Uint64(),
+			Chain:        chainCfg,
+			Genesis:      genesis,
+			Name:         "pulselite/v" + engineapi.Version,
+			Head:         ch.Latest,
 			ServeHeaders: func(req *eth.GetBlockHeadersRequest) []*types.Header {
 				return serveHeaders(ch, req)
 			},
@@ -322,7 +333,7 @@ func run() error {
 	esrv.RegisterName("net", rpcapi.NewNetAPI(chainCfg.ChainID.Uint64()))
 	esrv.RegisterName("web3", rpcapi.Web3API{})
 	engineHTTP := serve("engine", fmt.Sprintf("%s:%d", cfg.AuthAddr, cfg.AuthPort),
-		node.NewHTTPHandlerStack(esrv, nil, []string{"*"}, jwt))
+		node.NewHTTPHandlerStack(traceSink.Wrap("engine", esrv), nil, []string{"*"}, jwt))
 
 	// Public endpoint.
 	psrv := rpc.NewServer()
@@ -349,7 +360,7 @@ func run() error {
 		st.Peers = p2pNode.PeerCount
 	}
 	publicHTTP := serve("rpc", fmt.Sprintf("%s:%d", cfg.RPCAddr, cfg.RPCPort),
-		st.Wrap(timeoutWrap(node.NewHTTPHandlerStack(psrv, cfg.RPCCors, cfg.RPCVHosts, nil))))
+		st.Wrap(traceSink.Wrap("public", timeoutWrap(node.NewHTTPHandlerStack(psrv, cfg.RPCCors, cfg.RPCVHosts, nil)))))
 
 	// Metrics + health.
 	var metricsHTTP *http.Server
@@ -379,6 +390,10 @@ func run() error {
 			if p2pNode != nil {
 				e, s := p2pNode.PeerCount()
 				out["p2p"] = map[string]int{"eth": e, "snap": s}
+				if traceSink != nil {
+					sent, received := p2pNode.BackgroundPayload()
+					out["background_payload"] = map[string]uint64{"sent_bytes": sent, "received_bytes": received}
+				}
 			} else {
 				out["source"] = "rpc-upstreams"
 			}

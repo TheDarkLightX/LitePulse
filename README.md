@@ -1,37 +1,89 @@
-# Disclaimer
+# LitePulse
 
-> **Beta software.** PulseChain Lite RPC has been tested extensively, with
+LitePulse is a light JSON-RPC client for PulseChain: your own endpoint for wallets, dapps and scripts, without a
+full node and without a third-party RPC provider. It keeps no full copy of the chain's state. It fetches the
+accounts, storage slots and contract code a request touches from ordinary PulseChain peers, and serves a value
+only after checking it against a state root named by an unmodified consensus client.
+
+LitePulse is an independent open-source project under the Apache-2.0 licence. It is not affiliated with or
+endorsed by the PulseChain project or by the author of the software it started from.
+
+## Credit
+
+LitePulse started as a fork of [PulseChain Lite RPC](https://gitlab.com/DevJuyoung/pulsechain-lite-rpc) by
+DevJuyoung, taken at commit `ea16eb2`. The Go service in `pulselite/`, its deployment scripts in `deploy/` and
+the second half of this document are their work. So is the idea everything here builds on: a private RPC that
+trusts only a consensus client and verifies whatever peers send. Thank you, DevJuyoung.
+
+From that commit on, the two projects are developed separately. Questions, issues and requests about LitePulse
+belong in this repository, not upstream.
+
+## Status (December 2026)
+
+**Experimental. Not independently security-audited. Provided "as is", without warranty of any kind (see
+[LICENSE.txt](LICENSE.txt)). You are responsible for how you use it and for any transaction you send through
+it.**
+
+Two things live in this repository:
+
+1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with request tracing
+   added for measurements (off unless enabled) and additional tests. To run it, see
+   [The Go service](#the-go-service-pulsechain-lite-rpc) below.
+2. **A Rust implementation in `crates/` is under construction.** The aim is the same service, with the same
+   answers and the same verification, in a much smaller program that is at least twice as fast, measured
+   against the Go service on one machine with the same peers. **No speed claim is made yet, and there is no
+   Rust service to run yet.** What is here so far:
+
+| Crate | What it is |
+|---|---|
+| [`litepulse-verify`](crates/litepulse-verify) | The verification kernel: RLP, hex-prefix paths, Merkle-Patricia proofs, accounts, storage, code, headers and body commitments. Safe Rust, `no_std`, no runtime dependencies. A value checked against a trusted root is carried in a type that code outside the crate cannot construct. |
+| [`litepulse-wire`](crates/litepulse-wire) | A minimal outbound devp2p client: RLPx, `eth/68` and `eth/69`, `snap/1`, discovery v4 and node records. |
+| [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
+| [`litepulse-netprobe`](crates/litepulse-netprobe), [`litepulse-exec-probe`](crates/litepulse-exec-probe), [`litepulse-cache-probe`](crates/litepulse-cache-probe), [`litepulse-serve-probe`](crates/litepulse-serve-probe) | Measurement probes behind the design choices: request shapes against live peers, EVM execution compared with the Go implementation, cache layouts, and HTTP serving. |
+
+Comparisons with the Go service will be published here, with the method and the raw data, once the Rust
+service can be measured end to end.
+
+## Building and testing the Rust crates
+
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.97.1).
+
+```bash
+cargo test --locked --workspace
+```
+
+Three tests are skipped by default: two compare against fixtures produced by the Go implementation, and one is
+a timing harness that needs captured input.
+
+## Repository layout
+
+```
+crates/                 the Rust crates listed above
+bench/                  workload sampling and freezing, analysis of benchmark rows
+pulselite/              the Go service (from upstream); every Go dependency is vendored in vendor/
+deploy/                 Docker Compose files, scripts and proxy for the Go service (from upstream)
+pulsechain-mainnet/     PulseChain mainnet node configuration and notes, as shipped upstream
+```
+
+## Licence
+
+Apache-2.0, see [LICENSE.txt](LICENSE.txt). The Go dependencies vendored under `pulselite/vendor/` keep their
+own licences.
+
+---
+
+# The Go service: PulseChain Lite RPC
+
+The rest of this document describes the Go service. It is upstream's text, kept so that the service can be run
+as before; statements in it about testing and measurements are upstream's, from their runs on their machines.
+Upstream reports its setup scripts as untested on macOS and Linux.
+
+> **Beta software (upstream's note).** PulseChain Lite RPC has been tested extensively, with
 > automated tests, side-by-side comparisons against a full node, and
 > multi-hour runs, but it hasn't been independently security-audited. It is
 > provided "as is", without warranty of any kind. By running it, you accept
 > full responsibility for its use and for any transactions you send through
 > it; the authors aren't liable for any loss or damage.
-
-# Support Open Source Software
-Please consider supporting development of open-source software and consider donating to this railway privacy address.
-Follow me on [Twitter/X](https://x.com/DevJuyoung)
-
-PulseChain/Ethereum Address:
-0xa6da547D2E3673F87CE77165e0163AE45684E244
-
-Railway:
-0zk1qy2c4ts36sx37g2rtmwlveh2zl7tc7f4j8fcqatd24uevzgsazjqhrv7j6fe3z53llemn5cztc6rh0kn52qztmajfvnpaj22jmhmlpl0ph22ysm07xtwyky9gsq
-
-Skip ahead to the "Quick Start" section for instructions.
-
-Only requirement is that Docker Desktop is installed (Windows/MacOS)
-Untested on MacOS & Linux. Feedback welcome.
-
-## Troubleshooting 
--> If you use setup.cmd or the deploy script and it gets stuck, just close and retry.
-
--> If Docker closes, just restart it.
-
--> If Docker issues persist, delete the container and rerun setup for fresh, working install.
-
-Note: Can take up to a minute or so to come online depending on your connection.
-
-# PulseChain Lite RPC
 
 Your own PulseChain JSON-RPC endpoint in a few GB of disk, **without a full
 node and without any third-party RPC provider**. Point MetaMask (or any
@@ -147,6 +199,9 @@ with fewer peers.
 
 ### Troubleshooting the first start
 
+* If `setup.cmd` or the deploy script gets stuck, close it and run it again. If Docker closes, restart it. If
+  Docker problems persist, delete the container and rerun setup for a fresh install. The service can take a
+  minute or so to come online, depending on your connection.
 * **"Docker is not running" / "Unable to start Docker"**: open Docker
   Desktop, wait for **Engine running** (the first start after a reboot can
   take a minute or two), then run setup again. "Docker is not installed"
@@ -503,7 +558,8 @@ Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PW
 
 ## Measured results
 
-See [deploy/MEASUREMENTS.md](deploy/MEASUREMENTS.md).
+Upstream's measurements of the Go service, on upstream's machine: see
+[deploy/MEASUREMENTS.md](deploy/MEASUREMENTS.md).
 
 ## Limitations versus a full node
 
@@ -539,7 +595,7 @@ See [deploy/MEASUREMENTS.md](deploy/MEASUREMENTS.md).
 * PulseChain mainnet is at Shanghai/Capella; Engine API V3+ is not
   implemented.
 
-## Layout
+## Layout of the Go module
 
 ```
 pulselite/              Go module (imports ../go-pulse via replace; all deps vendored in vendor/)
