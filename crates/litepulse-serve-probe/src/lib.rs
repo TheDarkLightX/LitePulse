@@ -12,8 +12,7 @@ use std::{
     net::SocketAddr,
 };
 
-// Public batch cap in pulselite/cmd/pulselite/main.go, SetBatchLimits.
-pub const BATCH_LIMIT: usize = 100;
+pub use litepulse::BATCH_LIMIT;
 pub const SERVER_TIME: &str = "x-litepulse-serve-ns";
 pub const CONNECTION_ID: &str = "x-litepulse-connection";
 pub const ALLOC_COUNT: &str = "x-litepulse-alloc-count";

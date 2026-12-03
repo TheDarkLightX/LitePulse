@@ -1,7 +1,9 @@
+mod envelope;
+
 use std::{fmt, sync::RwLock};
 
 use litepulse_verify::state::{Address, Word, parse_storage_key};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     call::{self, DEFAULT_GAS_CAP},
@@ -10,6 +12,9 @@ use crate::{
     per_head::{Context, History},
     serve::{Request, Response},
 };
+pub use envelope::BATCH_LIMIT;
+pub(crate) use envelope::PARSE_ERROR_RESPONSE;
+use envelope::RpcError;
 
 #[derive(Default)]
 pub struct Rpc {
@@ -59,7 +64,11 @@ impl Rpc {
         request: Request<'_>,
         context: Option<Context<'_>>,
     ) -> serde_json::Result<Response> {
-        if request.method != "POST" || request.target != "/" {
+        let target = request.target.split('?').next().unwrap_or(request.target);
+        if target == "/" && request.method == "OPTIONS" {
+            return Ok(Response::json(Vec::new()));
+        }
+        if !matches!(request.method, "POST" | "GET") || target != "/" {
             return Ok(Response {
                 status: "404 Not Found",
                 body: Vec::new(),
@@ -67,42 +76,25 @@ impl Rpc {
             });
         }
         let mut state_request = false;
-        let message = match serde_json::from_slice::<Value>(request.body) {
-            Err(_) => error(&Value::Null, -32700, "parse error".to_owned()),
-            Ok(value) => match value.get("method").and_then(Value::as_str) {
-                Some(method) if value.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => {
-                    let id = value.get("id").unwrap_or(&Value::Null);
-                    match method {
-                        "eth_getBalance"
-                        | "eth_getTransactionCount"
-                        | "eth_getCode"
-                        | "eth_getStorageAt"
-                        | "eth_call"
-                        | "eth_estimateGas" => {
-                            state_request = true;
-                            match state(context.map(|ctx| ctx.window), method, value.get("params"))
-                            {
-                                Err(cause) => error(id, cause.code(), cause.to_string()),
-                                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                            }
-                        }
-                        _ => match self.history.answer(context, method, value.get("params")) {
-                            Some(Ok(result)) => {
-                                json!({"jsonrpc": "2.0", "id": id, "result": result})
-                            }
-                            Some(Err(cause)) => error(id, cause.code(), cause.to_string()),
-                            None => error(
-                                id,
-                                -32601,
-                                format!("the method {method} does not exist/is not available"),
-                            ),
-                        },
-                    }
-                }
-                _ => error(&Value::Null, -32600, "invalid request".to_owned()),
-            },
-        };
-        let mut response = Response::json(serde_json::to_vec(&message)?);
+        let body = envelope::encode(request.body, |method, params| match method {
+            "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_getCode"
+            | "eth_getStorageAt"
+            | "eth_call"
+            | "eth_estimateGas" => {
+                state_request = true;
+                state(context.map(|ctx| ctx.window), method, params)
+                    .map(Value::String)
+                    .map_err(|cause| RpcError::new(cause.code(), cause.to_string()))
+            }
+            _ => self
+                .history
+                .answer(context, method, params)
+                .ok_or_else(|| RpcError::method_not_found(method))?
+                .map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+        })?;
+        let mut response = Response::json(body);
         if state_request {
             // Requests currently refuse before the state transport. The reader's
             // WaveCounts supplies the same fields once the root issuer is wired.
@@ -113,10 +105,6 @@ impl Rpc {
         }
         Ok(response)
     }
-}
-
-fn error(id: &Value, code: i32, message: String) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 #[derive(Debug)]
@@ -218,20 +206,13 @@ pub(crate) fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 pub(crate) fn block_selector(value: &Value) -> Option<BlockSelector> {
     if let Some(token) = value.as_str() {
-        return Some(match token {
-            "latest" => BlockSelector::Latest,
-            "pending" => BlockSelector::Pending,
-            "safe" => BlockSelector::Safe,
-            "finalized" => BlockSelector::Finalized,
-            "earliest" => BlockSelector::Earliest,
-            _ => match fixed_hex(token) {
-                Some(hash) => BlockSelector::Hash {
-                    hash,
-                    require_canonical: false,
-                },
-                None => BlockSelector::Number(block_number(token)?),
-            },
-        });
+        return match fixed_hex(token) {
+            Some(hash) => Some(BlockSelector::Hash {
+                hash,
+                require_canonical: false,
+            }),
+            None => numbered_selector(token),
+        };
     }
     let selector = value.as_object()?;
     match (selector.get("blockHash"), selector.get("blockNumber")) {
@@ -242,9 +223,20 @@ pub(crate) fn block_selector(value: &Value) -> Option<BlockSelector> {
                 None => false,
             },
         }),
-        (None, Some(number)) => Some(BlockSelector::Number(block_number(number.as_str()?)?)),
+        (None, Some(number)) => numbered_selector(number.as_str()?),
         _ => None,
     }
+}
+
+fn numbered_selector(token: &str) -> Option<BlockSelector> {
+    Some(match token {
+        "latest" => BlockSelector::Latest,
+        "pending" => BlockSelector::Pending,
+        "safe" => BlockSelector::Safe,
+        "finalized" => BlockSelector::Finalized,
+        "earliest" => BlockSelector::Earliest,
+        _ => BlockSelector::Number(block_number(token)?),
+    })
 }
 
 pub(crate) fn block_number(token: &str) -> Option<u64> {
@@ -263,6 +255,7 @@ pub(crate) fn block_number(token: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn state_requests_refuse_without_a_head_or_root() {
@@ -286,6 +279,7 @@ mod tests {
                 method: "POST",
                 target: "/",
                 body: &body,
+                authorization: None,
             })
             .unwrap();
             let response_body: Value = serde_json::from_slice(&response.body).unwrap();

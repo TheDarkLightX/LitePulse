@@ -102,12 +102,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     eprintln!("LitePulse listening on {}", listener.local_addr()?);
     for stream in listener.incoming() {
-        if let Err(error) = stream.map_err(|error| error.into()).and_then(|stream| {
-            litepulse::serve::connection(stream, |request| {
-                Ok(rpc.reply(request, follower.as_deref())?)
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                eprintln!("LitePulse HTTP accept: {error}");
+                // Allow a header timeout to release sockets after a resource error.
+                thread::sleep(litepulse::serve::HEADER_DEADLINE);
+                continue;
+            }
+        };
+        let rpc = Arc::clone(&rpc);
+        let follower = follower.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("litepulse-http".to_owned())
+            .spawn(move || {
+                let _ = litepulse::serve::connection(stream, |request| {
+                    Ok(rpc.reply(request, follower.as_deref())?)
+                });
             })
-        }) {
-            eprintln!("LitePulse HTTP connection: {error}");
+        {
+            eprintln!("LitePulse HTTP worker: {error}");
         }
     }
     Ok(())

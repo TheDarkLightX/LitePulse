@@ -16,6 +16,6 @@ pub mod transaction;
 mod rpc;
 mod schedule;
 
-pub use rpc::{Rpc, reply, reply_with_head};
+pub use rpc::{BATCH_LIMIT, Rpc, reply, reply_with_head};
 
 mod per_head;
