@@ -200,9 +200,10 @@ class RPCError(ValueError):
 
 
 class Sampler:
-    def __init__(self, url, timeout_ms, pace_ms):
+    def __init__(self, url, timeout_ms, pace_ms, *, loopback_only=True):
         parsed = urlsplit(url)
-        if (parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost")
+        if loopback_only and (parsed.scheme != "http"
+                or parsed.hostname not in ("127.0.0.1", "::1", "localhost")
                 or parsed.username is not None or parsed.fragment):
             raise ValueError("sampler URL must be a loopback HTTP endpoint")
         self.url = url
@@ -247,7 +248,8 @@ def verify_header(block):
     return number, digest, parent
 
 
-def sample(sampler, seed, replicates):
+def sample(sampler, seed, replicates, reserved=None):
+    reserved = reserved or {}
     latest = sampler.call("eth_getBlockByNumber", ["latest", False])
     number, digest, _ = verify_header(latest)
     anchor = {"number": number, "hash": digest}
@@ -270,7 +272,7 @@ def sample(sampler, seed, replicates):
 
     transactions = (tx for row in samples for tx in row["block"]["transactions"])
     probes = []
-    used_pairs = set()
+    used_pairs = {tuple(pair) for pair in reserved.get("route_pairs", ())}
     passed = 0
     for router, path, amount in quote_candidates(seed, transactions):
         if passed == replicates or len(probes) == replicates * QUOTE_ATTEMPTS_PER_REPLICATE:
@@ -293,7 +295,7 @@ def sample(sampler, seed, replicates):
     if (check_number, recheck) != (number, anchor["hash"]):
         raise ValueError(f"sampling anchor reorged: {anchor}")
     return {"version": VERSION, "seed": seed, "replicates": replicates,
-            "head_anchor": anchor, "blocks": samples, "quote_probes": probes}
+            "head_anchor": anchor, "blocks": samples, "quote_probes": probes, "reserved": reserved}
 
 
 @dataclass(frozen=True)
@@ -348,6 +350,24 @@ def extract_inputs(samples):
     return inputs
 
 
+SCENARIO_METHODS = {
+    "balance": "eth_getBalance", "nonce": "eth_getTransactionCount", "code": "eth_getCode",
+    "storage": "eth_getStorageAt", "token_balance": "eth_call", "router_quote": "eth_call",
+    "estimate_transfer": "eth_estimateGas", "gas_price": "eth_gasPrice",
+    "priority_fee": "eth_maxPriorityFeePerGas", "fee_history": "eth_feeHistory",
+    "block": "eth_getBlockByHash", "receipt": "eth_getTransactionReceipt", "logs": "eth_getLogs",
+}
+
+
+def phases(scenario):
+    return ["cold", "warm", "head_change"] if scenario == "balance" else ["cold", "warm"]
+
+
+def planned_slots(count):
+    return [{"scenario": scenario, "method": method, "phases": phases(scenario), "count": count}
+            for scenario, method in SCENARIO_METHODS.items()]
+
+
 def freeze(snapshot, snapshot_sha256):
     if snapshot["version"] != VERSION:
         raise ValueError("unsupported snapshot version")
@@ -356,8 +376,10 @@ def freeze(snapshot, snapshot_sha256):
     at = anchor["number"]
     inputs = extract_inputs(snapshot["blocks"])
     token_addresses = {token for token, _ in inputs.token_holders} - {WPLS}
-    used_accounts = {WPLS}
-    used_blocks = set()
+    reserved = snapshot.get("reserved", {})
+    used_accounts = {WPLS, *reserved.get("accounts", ())}
+    used_blocks = set(reserved.get("blocks", ()))
+    used_pairs = {tuple(pair) for pair in reserved.get("route_pairs", ())}
     cold, hot, unavailable = [], [], []
 
     def take(candidates, reserved, key):
@@ -368,15 +390,13 @@ def freeze(snapshot, snapshot_sha256):
                 return candidate
         return None
 
-    def add(replicate, scenario, method, params, compare=True):
+    def add(replicate, scenario, params, compare=True):
+        method = SCENARIO_METHODS[scenario]
         if params is None:
-            phases = ["cold", "warm"]
-            if scenario == "balance":
-                phases.append("head_change")
             reason = ("validated two-pair route pool exhausted" if scenario == "router_quote"
                       else "eligible sample pool exhausted")
             unavailable.append({"replicate": replicate, "scenario": scenario, "method": method,
-                                "phases": phases, "reason": reason})
+                                "phases": phases(scenario), "reason": reason})
             return None
         case = {"case_id": f"cold/{replicate}/{scenario}", "phase": "cold",
                 "scenario": scenario, "method": method, "params": params, "compare": compare}
@@ -395,59 +415,68 @@ def freeze(snapshot, snapshot_sha256):
     get_balance = rank(seed, "balance", inputs.senders)
     get_nonce = rank(seed, "nonce", inputs.senders)
     estimate = rank(seed, "estimate_transfer", inputs.senders)
-    accepted_quotes = [probe for probe in snapshot["quote_probes"]
-                       if valid_quote(probe.get("result"), quote_input(probe["params"]))]
-    for probe in accepted_quotes:
-        used_accounts.add(probe["params"][0]["to"])
-        used_accounts.update(probe["path"])
+    accepted_quotes = []
+    for probe in snapshot["quote_probes"]:
+        router, path = probe["params"][0]["to"], probe["path"]
+        route_pairs = pairs(router, path)
+        if route_pairs & used_pairs or not valid_quote(probe.get("result"), quote_input(probe["params"])):
+            continue
+        accepted_quotes.append(probe)
+        used_pairs.update(route_pairs)
+        used_accounts.add(router)
+        used_accounts.update(path)
+        if len(accepted_quotes) == replicates:
+            break
     quotes = iter(probe["params"] for probe in accepted_quotes)
 
     for replicate in range(replicates):
         balance = take(get_balance, used_accounts, lambda addr: (addr,))
-        balance_case = add(replicate, "balance", "eth_getBalance",
+        balance_case = add(replicate, "balance",
                            None if balance is None else [balance, at])
         if balance_case:
             hot.append({**balance_case, "case_id": f"head_change/{replicate}/balance",
                         "phase": "head_change", "head_param": 1})
         nonce = take(get_nonce, used_accounts, lambda addr: (addr,))
-        add(replicate, "nonce", "eth_getTransactionCount", None if nonce is None else [nonce, at])
+        add(replicate, "nonce", None if nonce is None else [nonce, at])
         token = take(get_token, used_accounts, lambda pair: pair)
-        add(replicate, "token_balance", "eth_call",
+        add(replicate, "token_balance",
             None if token is None else [{"to": token[0], "data": BALANCE_OF + address_word(token[1]).hex()}, at])
         storage = take(get_storage, used_accounts, lambda pair: (pair[0],))
-        add(replicate, "storage", "eth_getStorageAt",
+        add(replicate, "storage",
             None if storage is None else [*storage, at])
         code = take(get_code, used_accounts, lambda addr: (addr,))
-        add(replicate, "code", "eth_getCode", None if code is None else [code, at])
+        add(replicate, "code", None if code is None else [code, at])
         unused_senders = (sender for sender in estimate if sender not in used_accounts)
         estimate_accounts = list(islice(unused_senders, TRANSFER_ACCOUNTS))
         if len(estimate_accounts) == TRANSFER_ACCOUNTS:
             from_address, to_address = estimate_accounts
             used_accounts.update(estimate_accounts)
-            add(replicate, "estimate_transfer", "eth_estimateGas",
+            add(replicate, "estimate_transfer",
                 [{"from": from_address, "to": to_address, "value": "0x0"}, at])
         else:
-            add(replicate, "estimate_transfer", "eth_estimateGas", None)
-        add(replicate, "router_quote", "eth_call", next(quotes, None))
-        add(replicate, "gas_price", "eth_gasPrice", [], compare=False)
-        add(replicate, "priority_fee", "eth_maxPriorityFeePerGas", [], compare=False)
+            add(replicate, "estimate_transfer", None)
+        add(replicate, "router_quote", next(quotes, None))
+        add(replicate, "gas_price", [], compare=False)
+        add(replicate, "priority_fee", [], compare=False)
         log = take(get_logs, used_blocks, lambda item: (item[0],))
-        add(replicate, "logs", "eth_getLogs",
+        add(replicate, "logs",
             None if log is None else [{"blockHash": log[0], "address": log[1], "topics": [TRANSFER]}])
         receipt = take(get_receipts, used_blocks, lambda item: (item[0],))
-        add(replicate, "receipt", "eth_getTransactionReceipt",
+        add(replicate, "receipt",
             None if receipt is None else [receipt[1]])
         block = take(get_blocks, used_blocks, lambda item: (item[1],))
-        add(replicate, "block", "eth_getBlockByHash", None if block is None else [block[1], True])
+        add(replicate, "block", None if block is None else [block[1], True])
         fee = take(get_fees, used_blocks, lambda item: (item[1],))
-        add(replicate, "fee_history", "eth_feeHistory",
+        add(replicate, "fee_history",
             None if fee is None else [FEE_HISTORY_BLOCKS, fee[0], [MEDIAN_PERCENTILE]])
 
     warm = [{**case, "case_id": case["case_id"].replace("cold/", "warm/", 1), "phase": "warm"}
             for case in cold]
     return {"version": VERSION, "seed": seed, "snapshot_sha256": snapshot_sha256,
             "replicates": replicates, "head_anchor": anchor, "unavailable": unavailable,
-            "requests": cold + warm + hot}
+            "requests": cold + warm + hot,
+            "reservations": {"accounts": sorted(used_accounts), "blocks": sorted(used_blocks),
+                             "route_pairs": sorted(used_pairs)}}
 
 
 def positive(value):
@@ -466,6 +495,8 @@ def main():
     sample_parser.add_argument("--replicates", type=positive, required=True)
     sample_parser.add_argument("--timeout-ms", type=positive, required=True)
     sample_parser.add_argument("--pace-ms", type=positive, required=True)
+    sample_parser.add_argument("--previous-workload", type=Path,
+                               help="carry cold-key reservations from the previous cohort")
     sample_parser.add_argument("--out", type=Path, required=True)
     freeze_parser = modes.add_parser("freeze")
     freeze_parser.add_argument("--snapshot", type=Path, required=True)
@@ -474,8 +505,10 @@ def main():
 
     try:
         if args.command == "sample":
+            reserved = (json.loads(args.previous_workload.read_text())["reservations"]
+                        if args.previous_workload else None)
             data = sample(Sampler(args.rpc, args.timeout_ms, args.pace_ms),
-                          args.seed, args.replicates)
+                          args.seed, args.replicates, reserved)
         else:
             raw = args.snapshot.read_bytes()
             data = freeze(json.loads(raw), hashlib.sha256(raw).hexdigest())

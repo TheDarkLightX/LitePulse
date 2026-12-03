@@ -36,8 +36,9 @@ SHA-256 of the canonical JSON tuple `[seed, role, candidate]`. Use the
 canonical JSON bytes to break digest ties. Greedy assignments reserve
 explicit account keys across state roles and block hashes across history
 roles. The generator records each missing replicate/scenario in
-`unavailable`. A later cohort requires its own capture and fresh measured
-service data to supply fresh cold observations.
+`unavailable`. A later cohort requires its own capture and fresh explicit keys. The
+paired runner carries forward account, block and router-pair reservations.
+A new measured service data directory resets its cache history.
 
 ## Scenarios
 

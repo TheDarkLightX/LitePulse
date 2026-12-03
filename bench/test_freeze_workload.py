@@ -152,6 +152,30 @@ class WorkloadTest(unittest.TestCase):
         self.assertTrue(all(row["compare"] == (row["scenario"] not in {"gas_price", "priority_fee"})
                             for row in cold))
 
+    def test_new_cohort_keeps_previous_cold_keys_reserved(self):
+        with server(Fixture()) as endpoint:
+            rpc = workload.Sampler(endpoint, TEST_TIMEOUT_MS, TEST_PACE_MS)
+            first = workload.freeze(workload.sample(rpc, SEED, PILOT_REPLICATES), "first")
+            reserved = json.loads(json.dumps(first["reservations"]))
+            second = workload.freeze(workload.sample(rpc, SEED + "/next", PILOT_REPLICATES, reserved), "second")
+
+        def state_inputs(plan):
+            return {row["params"][0] for row in plan["requests"] if row["phase"] == "cold"
+                    and row["scenario"] in {"balance", "nonce", "storage", "code"}}
+
+        self.assertTrue(state_inputs(first))
+        self.assertTrue(state_inputs(second))
+        self.assertFalse(state_inputs(first) & state_inputs(second))
+        self.assertTrue(set(reserved["blocks"]) <= set(second["reservations"]["blocks"]))
+        history_methods = {"block", "receipt", "logs", "fee_history"}
+        for scenario in history_methods:
+            old = {json.dumps(row["params"]) for row in first["requests"] if row["scenario"] == scenario}
+            new = {json.dumps(row["params"]) for row in second["requests"] if row["scenario"] == scenario}
+            self.assertFalse(old & new)
+        old_routes = {tuple(pair) for pair in reserved["route_pairs"]}
+        self.assertTrue(old_routes)
+        self.assertTrue(old_routes <= {tuple(pair) for pair in second["reservations"]["route_pairs"]})
+
     def test_reverts_become_unavailable(self):
         with server(Fixture(quote_error=True)) as endpoint:
             rpc = workload.Sampler(endpoint, TEST_TIMEOUT_MS, TEST_PACE_MS)

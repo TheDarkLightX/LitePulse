@@ -11,11 +11,12 @@ import statistics as stats
 SERVER_TIMEOUT_CODE = -32002
 SERVER_TIMEOUT = f"rpc_code:{SERVER_TIMEOUT_CODE}"
 
-QUANTILES = {"p50": .50, "p90": .90, "p99": .99}
+PERCENT = 100
+QUANTILES = {"p50": 50, "p90": 90, "p99": 99}
 ALPHA = .05  # One-sided tail-exposure probability and two-sided CI level.
 NORMAL_95 = 1.96
 RELATIVE_PRECISION = .10
-TAIL_FLOOR = max(math.ceil(math.log(ALPHA) / math.log(q)) for q in QUANTILES.values())
+TAIL_FLOOR = max(math.ceil(math.log(ALPHA) / math.log(q / PERCENT)) for q in QUANTILES.values())
 STAGE_PRIORITY = ("verify", "peer_wait", "evm")
 STATE_METHODS = {
     "eth_getBalance", "eth_getTransactionCount", "eth_getCode",
@@ -56,7 +57,7 @@ def quantiles(values):
     if not ordered:
         return {"n": 0}
     return {"n": len(ordered), **{
-        label: ordered[math.ceil(q * len(ordered)) - 1] for label, q in QUANTILES.items()
+        label: ordered[(q * len(ordered) - 1) // PERCENT] for label, q in QUANTILES.items()
     }, "max": ordered[-1]}
 
 
@@ -124,9 +125,9 @@ def partition(row):
     }
 
 
-def trace_index(path):
+def trace_index(path, torn=None):
     out = {}
-    for row in read_rows(path):
+    for row in read_rows(path, torn):
         rid = row["rpc_id"]
         if row["endpoint"] == "public" and isinstance(rid, str):
             # A measured driver run must generate distinct ids. IDs from

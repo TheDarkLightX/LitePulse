@@ -52,6 +52,9 @@ struct Args {
     /// Registered total barrier and priming deadline per head-change case.
     #[arg(long)]
     head_wait_ms: NonZeroU32,
+    /// Begin the alternating schedule with the candidate.
+    #[arg(long)]
+    candidate_first: bool,
     /// Disable pooling so each dispatch opens a fresh HTTP connection.
     #[arg(long)]
     new_connection: bool,
@@ -276,6 +279,7 @@ struct Driver {
     last_dispatch: Option<Instant>,
     sequence: u64,
     oracle_anchor_ok: bool,
+    candidate_first: bool,
 }
 
 impl Driver {
@@ -333,6 +337,7 @@ impl Driver {
             last_dispatch: None,
             sequence: 0,
             oracle_anchor_ok: true,
+            candidate_first: args.candidate_first,
         })
     }
 
@@ -607,7 +612,7 @@ impl Driver {
             true
         };
         for (position, case) in workload.requests.iter().enumerate() {
-            let reverse = position % PRIMARY_ORDER_COUNT != 0;
+            let reverse = self.candidate_first ^ (position % PRIMARY_ORDER_COUNT != 0);
             let arms = self.arms(reverse, true);
             let pinned;
             let mut group = if !anchor_ok {
