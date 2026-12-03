@@ -26,6 +26,10 @@ impl Rpc {
         self.history.prepare(follower);
     }
 
+    pub fn operational_usage(&self, follower: Option<&Follower>) -> crate::status::Usage {
+        self.history.operational_usage(follower)
+    }
+
     pub fn reply(
         &self,
         request: Request<'_>,

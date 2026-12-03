@@ -22,7 +22,9 @@ It checks the exact RLP header hash before admitting the header and checks
 backfill headers against their child's parent hash. The header window
 supports upstream's `--headers.window`, `--logs.window`, `--blocks.window`,
 and `--state.window` flags. The Beacon-only follower has no safe pointer.
-The data directory holds this client's devp2p key.
+The data directory holds this client's devp2p key and any remembered
+serving peer endpoints. An empty fixed-peer file is accepted when the
+directory already has remembered peers.
 
 The binary prints the bound address and the block hash of each accepted
 head. It checks block bodies and receipts against those headers and serves
@@ -31,3 +33,15 @@ State reads and calls refuse until the verification kernel can issue roots
 from the checked headers. The proof reader accepts kernel-issued roots and
 keeps verified accounts and slots scoped by root. Live EVM execution and
 Engine API support are pending.
+
+`GET /ready` returns the status of each readiness check and responds
+with 503 while a check is pending or failing. `GET /api/status` gives the
+operational snapshot. `GET /metrics` exposes Prometheus text metrics on
+the same listener. The verified state check stays failed until the root
+issuer is connected.
+
+The default execution-directory ceiling is 3 GiB. The execution directory
+plus directories listed in `--disk.watch` have an 8 GB ceiling. Use
+`--disk.limit` and `--disk.total-limit` to set explicit ceilings. A disk
+limit violation exits with a failure status. SIGINT and SIGTERM stop new
+work and allow active HTTP handlers up to ten seconds to finish.

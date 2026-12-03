@@ -17,6 +17,8 @@ pub const BEACON_DEADLINE: Duration = Duration::from_secs(15);
 const BLINDED_BLOCKS: &str = "/eth/v1/beacon/blinded_blocks/";
 const HEAD_EVENTS: &str = "/eth/v1/events?topics=head";
 const EVENT_STREAM: &str = "text/event-stream";
+const SYNCING: &str = "/eth/v1/node/syncing";
+const PEER_COUNT: &str = "/eth/v1/node/peer_count";
 
 #[derive(Debug)]
 pub enum BeaconError {
@@ -75,6 +77,14 @@ pub struct Beacon {
     host: String,
     port: u16,
     response_bytes: NonZeroUsize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyncStatus {
+    pub head_slot: u64,
+    pub sync_distance: u64,
+    pub is_syncing: bool,
+    pub is_optimistic: bool,
 }
 
 impl Beacon {
@@ -138,6 +148,18 @@ impl Beacon {
         self.execution_payload("finalized")
     }
 
+    pub fn head_until(&self, until: Instant) -> Result<HeadClaim, BeaconError> {
+        parse_claim(&self.json_body(&format!("{BLINDED_BLOCKS}head"), until)?)
+    }
+
+    pub fn syncing(&self, until: Instant) -> Result<SyncStatus, BeaconError> {
+        parse_sync_status(&self.json_body(SYNCING, until)?)
+    }
+
+    pub fn peer_count(&self, until: Instant) -> Result<u64, BeaconError> {
+        parse_peer_count(&self.json_body(PEER_COUNT, until)?)
+    }
+
     pub fn connect_events(&self) -> Result<HeadEvents, BeaconError> {
         let response = self.get(HEAD_EVENTS, EVENT_STREAM)?;
         if !response.event_stream {
@@ -155,12 +177,26 @@ impl Beacon {
         parse_claim(&response.body.read_bounded(self.response_bytes.get())?)
     }
 
+    fn json_body(&self, target: &str, until: Instant) -> Result<Vec<u8>, BeaconError> {
+        self.get_until(target, "application/json", until)?
+            .body
+            .read_bounded(self.response_bytes.get())
+    }
+
     fn get(
         &self,
         target: &str,
         accept: &str,
     ) -> Result<Response<BufReader<DeadlineStream>>, BeaconError> {
-        let until = Instant::now() + BEACON_DEADLINE;
+        self.get_until(target, accept, Instant::now() + BEACON_DEADLINE)
+    }
+
+    fn get_until(
+        &self,
+        target: &str,
+        accept: &str,
+        until: Instant,
+    ) -> Result<Response<BufReader<DeadlineStream>>, BeaconError> {
         let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no beacon addresses");
         for address in (self.host.as_str(), self.port).to_socket_addrs()? {
             let stream = match TcpStream::connect_timeout(&address, remaining(until)?) {
@@ -182,6 +218,79 @@ impl Beacon {
     }
 }
 
+fn parse_sync_status(contents: &[u8]) -> Result<SyncStatus, BeaconError> {
+    let value: Value = serde_json::from_slice(contents).map_err(BeaconError::Json)?;
+    let data = value
+        .get("data")
+        .ok_or(BeaconError::InvalidPayload("data"))?;
+    let boolean = |name| {
+        data.get(name)
+            .and_then(Value::as_bool)
+            .ok_or(BeaconError::InvalidPayload(name))
+    };
+    Ok(SyncStatus {
+        head_slot: decimal_field(data, "head_slot")?,
+        sync_distance: decimal_field(data, "sync_distance")?,
+        is_syncing: boolean("is_syncing")?,
+        is_optimistic: boolean("is_optimistic")?,
+    })
+}
+
+fn parse_peer_count(contents: &[u8]) -> Result<u64, BeaconError> {
+    let value: Value = serde_json::from_slice(contents).map_err(BeaconError::Json)?;
+    let data = value
+        .get("data")
+        .ok_or(BeaconError::InvalidPayload("data"))?;
+    decimal_field(data, "connected")
+}
+
+fn decimal_field(data: &Value, name: &'static str) -> Result<u64, BeaconError> {
+    let value = data
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or(BeaconError::InvalidPayload(name))?;
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(BeaconError::InvalidPayload(name));
+    }
+    value.parse().map_err(|_| BeaconError::InvalidPayload(name))
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_beacon_status_fields_and_rejects_missing_or_invalid_values() {
+        let body = br#"{"data":{"head_slot":"18","sync_distance":"2","is_syncing":false,"is_optimistic":true}}"#;
+        assert_eq!(
+            parse_sync_status(body).unwrap(),
+            SyncStatus {
+                head_slot: 18,
+                sync_distance: 2,
+                is_syncing: false,
+                is_optimistic: true,
+            }
+        );
+        assert_eq!(
+            parse_peer_count(br#"{"data":{"connected":"3"}}"#).unwrap(),
+            3
+        );
+        assert!(matches!(
+            parse_peer_count(br#"{"data":{"connected":-1}}"#),
+            Err(BeaconError::InvalidPayload("connected"))
+        ));
+        assert!(matches!(
+            parse_peer_count(br#"{"data":{"connected":"18446744073709551616"}}"#),
+            Err(BeaconError::InvalidPayload("connected"))
+        ));
+        let missing = br#"{"data":{"head_slot":"18","sync_distance":"2","is_syncing":false}}"#;
+        assert!(matches!(
+            parse_sync_status(missing),
+            Err(BeaconError::InvalidPayload("is_optimistic"))
+        ));
+    }
+}
+
 fn parse_claim(contents: &[u8]) -> Result<HeadClaim, BeaconError> {
     let envelope: Value = serde_json::from_slice(contents).map_err(BeaconError::Json)?;
     let body = envelope
@@ -198,20 +307,11 @@ fn parse_claim(contents: &[u8]) -> Result<HeadClaim, BeaconError> {
             .and_then(Value::as_str)
             .ok_or(BeaconError::InvalidPayload(name))
     };
-    let decimal = |name| {
-        let value = field(name)?;
-        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(BeaconError::InvalidPayload(name));
-        }
-        value
-            .parse::<u64>()
-            .map_err(|_| BeaconError::InvalidPayload(name))
-    };
     let hash = |name| digest(field(name)?).ok_or(BeaconError::InvalidPayload(name));
     Ok(HeadClaim {
         hash: hash("block_hash")?,
-        number: decimal("block_number")?,
-        timestamp: decimal("timestamp")?,
+        number: decimal_field(payload, "block_number")?,
+        timestamp: decimal_field(payload, "timestamp")?,
         state_root: hash("state_root")?,
     })
 }

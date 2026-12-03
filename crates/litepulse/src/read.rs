@@ -203,7 +203,7 @@ impl Reader {
         if let Some(account) = self.cached_account(root, address)? {
             return Ok(account);
         }
-        let account = peers.snap(
+        let account = peers.snap_verified(
             &[account_request(root, address)],
             deadline,
             counts,

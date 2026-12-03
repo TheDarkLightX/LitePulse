@@ -16,6 +16,7 @@ use litepulse_wire::{
 use crate::{
     head::{BEACON_DEADLINE, Beacon, BlockSelector, HeadClaim, Header, HeaderError, HeaderWindow},
     peers::PeerPool,
+    runtime::Shutdown,
 };
 
 // Incumbent follower interval and pass budget in cmd/pulselite/main.go and
@@ -52,25 +53,53 @@ impl Follower {
         &self.peers
     }
 
+    pub fn beacon(&self) -> &Beacon {
+        &self.beacon
+    }
+
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
         self.run_with(|_| {})
     }
 
     pub fn run_with(&self, prepare: impl Fn(&Self)) -> Result<(), Box<dyn Error>> {
+        self.follow(None, prepare)
+    }
+
+    pub fn run_until(
+        &self,
+        shutdown: &Shutdown,
+        prepare: impl Fn(&Self),
+    ) -> Result<(), Box<dyn Error>> {
+        self.follow(Some(shutdown), prepare)
+    }
+
+    fn follow(
+        &self,
+        shutdown: Option<&Shutdown>,
+        prepare: impl Fn(&Self),
+    ) -> Result<(), Box<dyn Error>> {
         let beacon = self.beacon.clone();
+        let event_shutdown = shutdown.cloned();
         let (wake, events) = mpsc::sync_channel(EVENT_QUEUE);
         thread::Builder::new()
             .name("litepulse-beacon-events".to_owned())
-            .spawn(move || watch_events(&beacon, &wake))?;
-        loop {
+            .spawn(move || watch_events(&beacon, &wake, event_shutdown.as_ref()))?;
+        while !stopping(shutdown) {
             if let Err(error) = self.tick() {
                 eprintln!("LitePulse head update: {error:?}");
             }
+            if stopping(shutdown) {
+                break;
+            }
             prepare(self);
-            if let Err(mpsc::RecvTimeoutError::Disconnected) = events.recv_timeout(POLL_INTERVAL) {
-                thread::sleep(POLL_INTERVAL);
+            if !stopping(shutdown)
+                && let Err(mpsc::RecvTimeoutError::Disconnected) =
+                    events.recv_timeout(POLL_INTERVAL)
+            {
+                pause(shutdown);
             }
         }
+        Ok(())
     }
 
     fn tick(&self) -> Result<(), Box<dyn Error>> {
@@ -192,10 +221,12 @@ impl Follower {
     }
 }
 
-fn watch_events(beacon: &Beacon, wake: &mpsc::SyncSender<()>) {
-    loop {
+fn watch_events(beacon: &Beacon, wake: &mpsc::SyncSender<()>, shutdown: Option<&Shutdown>) {
+    while !stopping(shutdown) {
         if let Ok(mut events) = beacon.connect_events() {
-            while let Ok(until) = deadline(BEACON_DEADLINE) {
+            while !stopping(shutdown)
+                && let Ok(until) = deadline(BEACON_DEADLINE)
+            {
                 if !matches!(events.next_head(until), Ok(true)) {
                     break;
                 }
@@ -204,6 +235,18 @@ fn watch_events(beacon: &Beacon, wake: &mpsc::SyncSender<()>) {
                 }
             }
         }
+        pause(shutdown);
+    }
+}
+
+fn stopping(shutdown: Option<&Shutdown>) -> bool {
+    shutdown.is_some_and(Shutdown::is_stopping)
+}
+
+fn pause(shutdown: Option<&Shutdown>) {
+    if let Some(shutdown) = shutdown {
+        shutdown.wait_timeout(POLL_INTERVAL);
+    } else {
         thread::sleep(POLL_INTERVAL);
     }
 }

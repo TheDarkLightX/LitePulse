@@ -181,6 +181,20 @@ pub fn connection(
     stream: TcpStream,
     handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    connection_with_lifecycle(stream, |_| true, handler)
+}
+
+pub(crate) enum RequestPhase {
+    Begin,
+    Response,
+    Idle,
+}
+
+pub(crate) fn connection_with_lifecycle(
+    stream: TcpStream,
+    lifecycle: impl FnMut(RequestPhase) -> bool,
+    handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     stream.set_nodelay(true)?;
     let socket = Socket {
         stream,
@@ -190,6 +204,7 @@ pub fn connection(
     serve(
         &mut BufReader::new(socket),
         Socket::set_header_deadline,
+        lifecycle,
         handler,
     )
 }
@@ -197,6 +212,7 @@ pub fn connection(
 fn serve<T: Read + Write>(
     reader: &mut BufReader<T>,
     mut set_deadline: impl FnMut(&mut T, Option<Instant>),
+    mut lifecycle: impl FnMut(RequestPhase) -> bool,
     mut handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut header = Vec::new();
@@ -213,18 +229,22 @@ fn serve<T: Read + Write>(
         let head = match result {
             Ok(Some(head)) => head,
             Ok(None) => return Ok(()),
-            Err(error) => return refuse(reader.get_mut(), &mut output, error),
+            Err(error) => return refuse(reader.get_mut(), &mut output, error, true),
         };
         if let Err(error) = check_rpc_headers(&head) {
-            return refuse(reader.get_mut(), &mut output, error.into());
+            return refuse(reader.get_mut(), &mut output, error.into(), true);
         }
+        let send_body = head.method != "HEAD";
         if head.expect_continue && head.framing != Framing::Fixed(0) {
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         if let Err(error) = read_body(reader, head.framing, &mut body, &mut chunk_line) {
-            return refuse(reader.get_mut(), &mut output, error);
+            return refuse(reader.get_mut(), &mut output, error, send_body);
+        }
+        if !lifecycle(RequestPhase::Begin) {
+            return Ok(());
         }
         let response = handler(Request {
             method: head.method,
@@ -232,14 +252,16 @@ fn serve<T: Read + Write>(
             body: &body,
             authorization: head.authorization,
         })?;
+        let close = head.close || !lifecycle(RequestPhase::Response);
         write_response(
             reader.get_mut(),
             &mut output,
             response,
             "application/json",
-            head.close,
+            close,
+            send_body,
         )?;
-        if head.close {
+        if close || !lifecycle(RequestPhase::Idle) {
             return Ok(());
         }
     }
@@ -249,6 +271,7 @@ fn refuse(
     writer: &mut impl Write,
     output: &mut Vec<u8>,
     error: InputError,
+    send_body: bool,
 ) -> Result<(), Box<dyn Error>> {
     match error {
         InputError::Refuse(refusal) => {
@@ -263,6 +286,7 @@ fn refuse(
                 refusal.response(),
                 content_type,
                 true,
+                send_body,
             )?)
         }
         InputError::Io(error) => Err(error.into()),
@@ -275,14 +299,18 @@ fn write_response(
     response: Response,
     content_type: &str,
     close: bool,
+    send_body: bool,
 ) -> io::Result<()> {
     output.clear();
-    write!(
-        output,
-        "HTTP/1.1 {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
-        response.status,
-        response.body.len()
-    )?;
+    write!(output, "HTTP/1.1 {}\r\n", response.status)?;
+    if !response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        write!(output, "Content-Type: {content_type}\r\n")?;
+    }
+    write!(output, "Content-Length: {}\r\n", response.body.len())?;
     for (name, value) in response.headers {
         write!(output, "{name}: {value}\r\n")?;
     }
@@ -290,7 +318,9 @@ fn write_response(
         output.extend_from_slice(b"Connection: close\r\n");
     }
     output.extend_from_slice(CRLF);
-    output.extend_from_slice(&response.body);
+    if send_body {
+        output.extend_from_slice(&response.body);
+    }
     writer.write_all(output)
 }
 
@@ -431,6 +461,14 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
 
 fn check_rpc_headers(head: &RequestHead<'_>) -> Result<(), Refusal> {
     match head.method {
+        "HEAD"
+            if matches!(
+                head.target.split('?').next(),
+                Some("/ready" | "/api/status" | "/metrics")
+            ) =>
+        {
+            Ok(())
+        }
         "OPTIONS" => Ok(()),
         "GET" if head.framing == Framing::Fixed(0) => Ok(()),
         "GET" | "POST" if head.content_type.is_some_and(supported_type) => Ok(()),
@@ -669,6 +707,7 @@ mod tests {
         serve(
             &mut reader,
             |_, _| (),
+            |_| true,
             |request| {
                 seen.push((
                     request.method.to_owned(),
@@ -722,6 +761,7 @@ mod tests {
             serve(
                 &mut reader,
                 |_, _| (),
+                |_| true,
                 |request| {
                     assert_eq!(request.method, method);
                     assert_eq!(request.authorization, Some("Bearer A"));
@@ -733,6 +773,45 @@ mod tests {
             .unwrap();
             assert!(was_called);
         }
+    }
+
+    #[test]
+    fn head_is_limited_to_operations_routes_and_sends_only_headers() {
+        for target in ["/ready", "/api/status", "/metrics?format=text"] {
+            let request =
+                format!("HEAD {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut reader = memory_stream(request.as_bytes());
+            serve(
+                &mut reader,
+                |_, _| (),
+                |_| true,
+                |request| {
+                    assert_eq!(request.method, "HEAD");
+                    assert_eq!(request.target, target);
+                    Ok(Response::json(b"body".to_vec()))
+                },
+            )
+            .unwrap();
+            let output = std::str::from_utf8(&reader.get_ref().output).unwrap();
+            assert!(output.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(output.contains("\r\nContent-Length: 4\r\n"));
+            assert!(output.ends_with("\r\n\r\n"));
+        }
+
+        let mut reader = memory_stream(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        serve(
+            &mut reader,
+            |_, _| (),
+            |_| true,
+            |_| panic!("unsupported method reached the handler"),
+        )
+        .unwrap();
+        assert!(
+            reader
+                .get_ref()
+                .output
+                .starts_with(b"HTTP/1.1 405 Method Not Allowed\r\n")
+        );
     }
 
     #[test]
@@ -787,6 +866,7 @@ mod tests {
         serve(
             &mut reader,
             |_, _| (),
+            |_| true,
             |_| panic!("unsupported media reached the handler"),
         )
         .unwrap();

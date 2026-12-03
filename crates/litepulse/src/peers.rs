@@ -4,17 +4,18 @@ use std::{
     collections::HashSet,
     convert::Infallible,
     fmt, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Mutex, RwLock, TryLockError,
+        Arc, Mutex, RwLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use k256::{PublicKey, SecretKey};
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use litepulse_verify::consensus::Verified;
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -26,17 +27,35 @@ use litepulse_wire::{
 };
 use rand_core::{OsRng, RngCore};
 
-use crate::schedule::{Delays, attempt_deadline};
+use crate::{
+    disk,
+    schedule::{Delays, attempt_deadline},
+};
 
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // go-pulse SNAP handler softResponseLimit and maxCodeLookups. The wire
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
+// Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
+const MAX_REMEMBERED_PEERS: usize = 16;
+// An enode has 64 uncompressed coordinate bytes in hex, an IP socket
+// address, and optionally the 16-bit discovery port. Bound even an IPv6
+// address with a numeric interface index, embedded IPv4 and a CRLF ending.
+const MAX_REMEMBERED_LINE: usize = "enode://".len()
+    + 2 * (2 * size_of::<Hash>())
+    + "@".len()
+    + "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%4294967295]:65535".len()
+    + "?discport=65535\r\n".len();
+const MAX_REMEMBERED_BYTES: usize = MAX_REMEMBERED_PEERS * MAX_REMEMBERED_LINE;
+
+// SEC1 scalar encoded as two hexadecimal digits per byte.
+const NODE_KEY_BYTES: u64 = 2 * size_of::<Hash>() as u64;
 
 #[derive(Debug)]
 pub enum ConfigError {
     Io(io::Error),
+    Disk(disk::Error),
     InvalidPeer(usize),
     NoPeers,
     TooManyPeers,
@@ -48,6 +67,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
+            Self::Disk(error) => error.fmt(f),
             Self::InvalidPeer(line) => write!(f, "invalid enode on peer list line {line}"),
             Self::NoPeers => f.write_str("no configured peers"),
             Self::TooManyPeers => write!(f, "peer list exceeds {MAX_OUTBOUND} node identities"),
@@ -65,6 +85,12 @@ impl From<io::Error> for ConfigError {
     }
 }
 
+impl From<disk::Error> for ConfigError {
+    fn from(error: disk::Error) -> Self {
+        Self::Disk(error)
+    }
+}
+
 #[derive(Debug)]
 pub enum PoolError<E> {
     NoHead,
@@ -73,6 +99,7 @@ pub enum PoolError<E> {
     Poisoned,
     InvalidRequest,
     InvalidSnap(SnapRefusal),
+    Persistence(PersistenceError),
     Deadline(Vec<Attempt<E>>),
     Exhausted(Vec<Attempt<E>>),
 }
@@ -86,6 +113,7 @@ impl<E> fmt::Display for PoolError<E> {
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
             Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
+            Self::Persistence(error) => error.fmt(f),
             Self::Deadline(attempts) => {
                 write!(f, "peer deadline elapsed after {} attempts", attempts.len())
             }
@@ -99,6 +127,37 @@ impl<E> fmt::Display for PoolError<E> {
 }
 
 impl<E: fmt::Debug> std::error::Error for PoolError<E> {}
+
+#[derive(Debug)]
+pub enum PersistenceError {
+    Io(io::Error),
+    Disk(disk::Error),
+    LockUnavailable,
+}
+
+impl fmt::Display for PersistenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "remembered peers: {error}"),
+            Self::Disk(error) => error.fmt(f),
+            Self::LockUnavailable => f.write_str("remembered peers unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for PersistenceError {}
+
+impl From<io::Error> for PersistenceError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<disk::Error> for PersistenceError {
+    fn from(error: disk::Error) -> Self {
+        Self::Disk(error)
+    }
+}
 
 #[derive(Debug)]
 pub struct Attempt<E> {
@@ -169,6 +228,7 @@ pub struct PeerStatus {
     pub closed: bool,
 }
 
+#[derive(Clone)]
 struct Enode {
     endpoint: SocketAddr,
     key: PublicKey,
@@ -232,6 +292,7 @@ pub struct PeerPool {
     peers: Vec<Peer>,
     control: RwLock<Control>,
     bootstrapped: AtomicBool,
+    remembered: Option<RememberedPeers>,
 }
 
 impl PeerPool {
@@ -249,26 +310,65 @@ impl PeerPool {
         key_path: impl AsRef<Path>,
         remembered: Option<&Path>,
     ) -> Result<Self, ConfigError> {
+        Self::open(peers_file.as_ref(), key_path.as_ref(), remembered, None)
+    }
+
+    /// Use the guard for both persistent artifacts and their staging files.
+    pub fn with_disk_guard(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        remembered: Option<&Path>,
+        guard: Arc<disk::DiskGuard>,
+    ) -> Result<Self, ConfigError> {
+        Self::open(
+            peers_file.as_ref(),
+            key_path.as_ref(),
+            remembered,
+            Some(guard),
+        )
+    }
+
+    fn open(
+        peers_file: &Path,
+        key_path: &Path,
+        remembered: Option<&Path>,
+        guard: Option<Arc<disk::DiskGuard>>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(guard) = guard.as_ref() {
+            guard.check()?;
+            guard.owns(key_path)?;
+            if let Some(path) = remembered {
+                guard.owns(path)?;
+            }
+        }
         let fixed = fs::read_to_string(peers_file)?;
-        let remembered = match remembered.map(fs::read_to_string).transpose() {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
+        let remembered = remembered
+            .map(|path| RememberedPeers::load(path, guard.clone()))
+            .transpose()?;
         let mut ids = HashSet::new();
         let mut peers = Vec::new();
         read_peers(&fixed, &mut ids, &mut peers)?;
-        if let Some(content) = remembered {
-            read_peers(&content, &mut ids, &mut peers)?;
+        if let Some(book) = remembered.as_ref() {
+            let state = book
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("remembered peers unavailable"))?;
+            for address in &state.nodes {
+                if peers.len() == MAX_OUTBOUND {
+                    break;
+                }
+                add_peer(address.clone(), &mut ids, &mut peers)?;
+            }
         }
         if peers.is_empty() {
             return Err(ConfigError::NoPeers);
         }
         Ok(Self {
-            secret: load_or_create_key(key_path.as_ref())?,
+            secret: load_key_with_guard(key_path, guard.as_deref())?,
             peers,
             control: RwLock::default(),
             bootstrapped: AtomicBool::new(false),
+            remembered,
         })
     }
 
@@ -324,6 +424,7 @@ impl PeerPool {
             let value = verify(version, &response.payload).map_err(AttemptError::Invalid)?;
             Ok((value, timing.elapsed))
         })
+        .map(|(value, _)| value)
     }
 
     /// Exchange one dependency-free wave on one session per attempt. The
@@ -334,8 +435,36 @@ impl PeerPool {
         requests: &[Snap<'_>],
         deadline: Instant,
         counts: &mut WaveCounts,
-        mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
+        self.snap_from(requests, deadline, counts, verify)
+            .map(|(value, _)| value)
+    }
+
+    /// Use a kernel proof result from this wave to remember its serving peer.
+    /// The verifier must check the packets from this attempt under the
+    /// requested root. ETH and generic SNAP exchanges have no such effect.
+    pub fn snap_verified<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<Verified<T>, E>,
+    ) -> Result<Verified<T>, PoolError<E>> {
+        let (value, peer) = self.snap_from(requests, deadline, counts, verify)?;
+        if let Some(book) = self.remembered.as_ref() {
+            book.record(&peer.address).map_err(PoolError::Persistence)?;
+        }
+        Ok(value)
+    }
+
+    fn snap_from<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    ) -> Result<(T, &Peer), PoolError<E>> {
         let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
         self.exchange(
             Protocol::Snap { bootstrap_timeout },
@@ -359,7 +488,7 @@ impl PeerPool {
         protocol: Protocol,
         deadline: Instant,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
-    ) -> Result<T, PoolError<E>> {
+    ) -> Result<(T, &Peer), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
         if Instant::now() >= deadline {
@@ -408,10 +537,10 @@ impl PeerPool {
             drop(slot);
             drop(control);
             match answer {
-                Ok(answer) if !bootstrap => return Ok(answer),
+                Ok(answer) if !bootstrap => return Ok((answer, peer)),
                 Ok(answer) => {
                     if verified.is_none() {
-                        verified = Some(answer);
+                        verified = Some((answer, peer));
                     }
                 }
                 Err(failure) => failures.push(Attempt {
@@ -581,6 +710,169 @@ fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
     }
 }
 
+#[derive(Default)]
+struct RememberedState {
+    nodes: Vec<Enode>,
+    needs_sync: bool,
+}
+
+struct RememberedPeers {
+    path: PathBuf,
+    state: Mutex<RememberedState>,
+    guard: Option<Arc<disk::DiskGuard>>,
+}
+
+impl RememberedPeers {
+    fn load(path: &Path, guard: Option<Arc<disk::DiskGuard>>) -> io::Result<Self> {
+        let nodes = match fs::symlink_metadata(path) {
+            Ok(info) if info.is_file() => {
+                let mut bytes = Vec::new();
+                fs::File::open(path)?
+                    .take((MAX_REMEMBERED_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_REMEMBERED_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "remembered-peer file exceeds the enode list bound",
+                    ));
+                }
+                let mut ids = HashSet::new();
+                // Ignore invalid records as the incumbent does. Treat each
+                // restored address as a dial hint until an exchange succeeds.
+                bytes
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| std::str::from_utf8(line).ok())
+                    .filter_map(|line| parse_enode(line.trim()))
+                    .filter(|peer| ids.insert(node_id(&peer.key)))
+                    .take(MAX_REMEMBERED_PEERS)
+                    .collect()
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "remembered-peer path is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            state: Mutex::new(RememberedState {
+                nodes,
+                needs_sync: false,
+            }),
+            guard,
+        })
+    }
+
+    fn record(&self, address: &Enode) -> Result<(), PersistenceError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PersistenceError::LockUnavailable)?;
+        let id = node_id(&address.key);
+        let index = state.nodes.iter().position(|peer| node_id(&peer.key) == id);
+        let unchanged = index
+            .and_then(|index| state.nodes.get(index))
+            .is_some_and(|peer| peer.endpoint == address.endpoint);
+        if !unchanged {
+            let mut next = state.nodes.clone();
+            if let Some(existing) = index.and_then(|index| next.get_mut(index)) {
+                *existing = address.clone();
+            } else {
+                next.insert(0, address.clone());
+                next.truncate(MAX_REMEMBERED_PEERS);
+            }
+            let bytes = encode_peers(&next)?;
+            let publish = || replace_peer_file(&self.path, &bytes);
+            if let Some(guard) = self.guard.as_ref() {
+                guard.write(&self.path, bytes.len() as u64, publish)?;
+            } else {
+                publish()?;
+            }
+            // Commit the in-memory list at rename. A failed directory sync
+            // reports uncertain durability and can be retried without another
+            // update or ignoring the already published file.
+            state.nodes = next;
+            state.needs_sync = true;
+        }
+        if state.needs_sync {
+            sync_parent(&self.path)?;
+            state.needs_sync = false;
+        }
+        Ok(())
+    }
+}
+
+fn encode_peers(peers: &[Enode]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for peer in peers {
+        let public = peer.key.to_encoded_point(false);
+        let coordinates = public
+            .as_bytes()
+            .get(1..)
+            .ok_or_else(|| io::Error::other("cannot obtain enode coordinates"))?;
+        writeln!(
+            &mut bytes,
+            "enode://{}@{}",
+            hex::encode(coordinates),
+            peer.endpoint
+        )?;
+    }
+    if bytes.len() > MAX_REMEMBERED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "remembered-peer file exceeds the enode list bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn replace_peer_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = containing_directory(path);
+    fs::create_dir_all(parent)?;
+    let mut staged = path.as_os_str().to_os_string();
+    staged.push(".tmp");
+    let staged = Path::new(&staged);
+    // Only this one pathname is used for staging. A crash may have left it
+    // behind; removal here leaves the previously published list intact.
+    match fs::remove_file(staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = private_new_file(staged)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    fs::File::open(containing_directory(path))?.sync_all()
+}
+
+fn private_new_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn read_peers(
     text: &str,
     ids: &mut HashSet<Hash>,
@@ -592,16 +884,25 @@ fn read_peers(
             continue;
         }
         let address = parse_enode(line).ok_or(ConfigError::InvalidPeer(index + 1))?;
-        if ids.insert(node_id(&address.key)) {
-            if peers.len() == MAX_OUTBOUND {
-                return Err(ConfigError::TooManyPeers);
-            }
-            peers.push(Peer {
-                address,
-                slot: Mutex::default(),
-                connected: AtomicBool::new(false),
-            });
+        add_peer(address, ids, peers)?;
+    }
+    Ok(())
+}
+
+fn add_peer(
+    address: Enode,
+    ids: &mut HashSet<Hash>,
+    peers: &mut Vec<Peer>,
+) -> Result<(), ConfigError> {
+    if ids.insert(node_id(&address.key)) {
+        if peers.len() == MAX_OUTBOUND {
+            return Err(ConfigError::TooManyPeers);
         }
+        peers.push(Peer {
+            address,
+            slot: Mutex::default(),
+            connected: AtomicBool::new(false),
+        });
     }
     Ok(())
 }
@@ -632,7 +933,10 @@ fn read_key(path: &Path) -> Result<SecretKey, ConfigError> {
     SecretKey::from_slice(&bytes).map_err(|_| ConfigError::InvalidKey)
 }
 
-fn load_or_create_key(path: &Path) -> Result<SecretKey, ConfigError> {
+fn load_key_with_guard(
+    path: &Path,
+    guard: Option<&disk::DiskGuard>,
+) -> Result<SecretKey, ConfigError> {
     match read_key(path) {
         Ok(key) => return Ok(key),
         Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
@@ -647,24 +951,23 @@ fn load_or_create_key(path: &Path) -> Result<SecretKey, ConfigError> {
             break key;
         }
     };
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let publish = || publish_key(path, &key);
+    let published = if let Some(guard) = guard {
+        // The key and staging pathname can coexist during hard-link publish.
+        guard.write(path, NODE_KEY_BYTES + NODE_KEY_BYTES, publish)?
+    } else {
+        publish()?
+    };
+    if published { Ok(key) } else { read_key(path) }
+}
+
+fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
+    fs::create_dir_all(containing_directory(path))?;
     let mut temp = path.as_os_str().to_os_string();
     temp.push(".tmp-");
     temp.push(hex::encode(node_id(&key.public_key())));
     let temp = Path::new(&temp);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(temp)?;
+    let mut file = private_new_file(temp)?;
     // Link the fully written key without replacing one published by another
     // process while this process was generating it.
     let saved = file
@@ -673,11 +976,13 @@ fn load_or_create_key(path: &Path) -> Result<SecretKey, ConfigError> {
         .and_then(|()| fs::hard_link(temp, path));
     drop(file);
     fs::remove_file(temp)?;
-    match saved {
-        Ok(()) => Ok(key),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_key(path),
-        Err(error) => Err(error.into()),
-    }
+    let published = match saved {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    sync_parent(path)?;
+    Ok(published)
 }
 
 #[cfg(test)]
@@ -783,13 +1088,72 @@ mod tests {
         let tmp = TempDir::new();
         let path = tmp.0.join("nodekey");
         let (first, second) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| load_or_create_key(&path).unwrap().public_key());
-            let second = scope.spawn(|| load_or_create_key(&path).unwrap().public_key());
+            let first = scope.spawn(|| load_key_with_guard(&path, None).unwrap().public_key());
+            let second = scope.spawn(|| load_key_with_guard(&path, None).unwrap().public_key());
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_eq!(first, second);
         assert_eq!(first, read_key(&path).unwrap().public_key());
         assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    fn remembered_enode(seed: u8, port: u16) -> Enode {
+        Enode {
+            key: SecretKey::from_slice(&[seed; 32]).unwrap().public_key(),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+        }
+    }
+
+    #[test]
+    fn remembered_peers_restart_with_a_bounded_unique_order() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("good-peers.txt");
+        let book = RememberedPeers::load(&path, None).unwrap();
+        let last = u8::try_from(MAX_REMEMBERED_PEERS + 1).unwrap();
+        for seed in 1..=last {
+            book.record(&remembered_enode(seed, 30303)).unwrap();
+        }
+        let recovered = RememberedPeers::load(&path, None).unwrap();
+        {
+            let state = recovered.state.lock().unwrap();
+            assert_eq!(state.nodes.len(), MAX_REMEMBERED_PEERS);
+            assert_eq!(state.nodes[0].key, remembered_enode(last, 30303).key);
+            assert_eq!(
+                state.nodes.last().unwrap().key,
+                remembered_enode(2, 30303).key
+            );
+        }
+        recovered.record(&remembered_enode(last, 30304)).unwrap();
+        let after_update = RememberedPeers::load(&path, None).unwrap();
+        assert_eq!(
+            after_update.state.lock().unwrap().nodes[0].endpoint.port(),
+            30304
+        );
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disk_guard_refuses_peer_publication_without_changing_the_book() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("good-peers.txt");
+        let guard = Arc::new(
+            disk::DiskGuard::new(
+                &tmp.0,
+                Vec::new(),
+                disk::DiskLimits {
+                    execution: 1,
+                    total: 1,
+                },
+            )
+            .unwrap(),
+        );
+        let book = RememberedPeers::load(&path, Some(guard)).unwrap();
+        assert!(matches!(
+            book.record(&remembered_enode(1, 30303)),
+            Err(PersistenceError::Disk(disk::Error::Exceeded { .. }))
+        ));
+        assert!(book.state.lock().unwrap().nodes.is_empty());
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
     }
 
     #[test]

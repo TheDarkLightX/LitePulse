@@ -2,6 +2,7 @@
 
 pub mod call;
 pub mod discover;
+pub mod disk;
 pub mod exec;
 pub mod fees;
 pub mod follow;
@@ -10,7 +11,9 @@ pub mod history;
 pub mod peers;
 pub mod read;
 pub mod receipts;
+pub mod runtime;
 pub mod serve;
+pub mod status;
 pub mod transaction;
 
 mod rpc;

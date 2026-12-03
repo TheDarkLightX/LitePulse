@@ -27,6 +27,7 @@ use crate::{
     read::Keccak,
     receipts,
     rpc::{block_number, block_selector, fixed_hex},
+    status::Usage,
     transaction::{Transaction, TxError},
 };
 
@@ -179,6 +180,39 @@ impl Context<'_> {
 }
 
 impl History {
+    pub(crate) fn operational_usage(&self, follower: Option<&Follower>) -> Usage {
+        // One gwei is one billion wei.
+        const WEI_PER_GWEI: f64 = 1_000_000_000.0;
+        let mut usage = Usage::default();
+        let head = follower.and_then(|follower| {
+            follower
+                .window()
+                .read()
+                .ok()?
+                .resolve(BlockSelector::Latest)
+                .ok()
+        });
+        if let Ok(cache) = self.cache.lock() {
+            usage.transactions = Some(cache.blocks.values().fold(0_usize, |total, block| {
+                total.saturating_add(block.hashes.len())
+            }));
+            if let Some(head) = head {
+                usage.head_transactions = cache
+                    .blocks
+                    .get(&head.hash())
+                    .map(|block| block.hashes.len());
+                usage.gas_price_gwei = cache.tip.and_then(|(hash, tip)| {
+                    if hash != head.hash() {
+                        return None;
+                    }
+                    let price = fees::gas_price(Some(fee_header(&head).ok()?), tip).ok()?;
+                    Some(u128::try_from(price).ok()? as f64 / WEI_PER_GWEI)
+                });
+            }
+        }
+        usage
+    }
+
     pub(crate) fn prepare(&self, follower: &Follower) {
         let ctx = Context {
             window: follower.window(),
