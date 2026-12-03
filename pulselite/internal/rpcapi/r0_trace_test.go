@@ -41,9 +41,10 @@ func (c traceCase) request(id string) []byte {
 	return data
 }
 
-func fixtureRPC(t *testing.T, cfg *params.ChainConfig, headerChain *chain.Chain, backend verified.Backend) *rpc.Server {
+func fixtureRPC(t *testing.T, cfg *params.ChainConfig, headerChain *chain.Chain, backend verified.Backend, coFetchCode bool) *rpc.Server {
 	t.Helper()
 	s := verified.NewSource(memorydb.New(), backend, headerChain)
+	s.CoFetchCode = coFetchCode
 	// Use upstream rpcapi suite limits so the existing fixture calls are admissible.
 	e := exec.New(cfg, s, headerChain, 40)
 	srv := rpc.NewServer()
@@ -109,8 +110,10 @@ func TestR0TraceRecordedMainnet(t *testing.T) {
 		cases = append(cases, traceCase{fmt.Sprintf("mainnet-balance-%d", i), "eth_getBalance", []any{item.Address, "latest"}})
 		cases = append(cases, traceCase{fmt.Sprintf("mainnet-nonce-%d", i), "eth_getTransactionCount", []any{item.Address, "latest"}})
 	}
-	off := fixtureRPC(t, params.PulseChainConfig, ch, &verified.Replay{F: f})
-	on := fixtureRPC(t, params.PulseChainConfig, ch, &verified.Replay{F: f})
+	// The committed proof-only capture has no code blobs. Both arms use the
+	// same supported read path without speculative code prefetch.
+	off := fixtureRPC(t, params.PulseChainConfig, ch, &verified.Replay{F: f}, false)
+	on := fixtureRPC(t, params.PulseChainConfig, ch, &verified.Replay{F: f}, false)
 	var trace bytes.Buffer
 	handler := rpctrace.NewSink(&trace).Wrap("public", on)
 	for _, c := range cases {
@@ -161,7 +164,7 @@ func TestR0TraceFixtureAccounting(t *testing.T) {
 		{"logs", "eth_getLogs", []any{map[string]any{"blockHash": head.Hash()}}},
 	}
 	record := verified.NewRecorder(&testutil.Backend{C: tc})
-	capture := fixtureRPC(t, tc.Config, ch, record)
+	capture := fixtureRPC(t, tc.Config, ch, record, true)
 	for _, c := range cases {
 		_, reply, _ := invokeRPC(capture, c.request("capture/"+c.name))
 		var response struct{ Result json.RawMessage }
@@ -185,8 +188,8 @@ func TestR0TraceFixtureAccounting(t *testing.T) {
 	}
 	defer raw.Close()
 
-	off := fixtureRPC(t, tc.Config, ch, &verified.Replay{F: record.F})
-	on := fixtureRPC(t, tc.Config, ch, &verified.Replay{F: record.F})
+	off := fixtureRPC(t, tc.Config, ch, &verified.Replay{F: record.F}, true)
+	on := fixtureRPC(t, tc.Config, ch, &verified.Replay{F: record.F}, true)
 	var innerOn int64
 	clocked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()

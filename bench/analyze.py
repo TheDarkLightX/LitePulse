@@ -7,6 +7,9 @@ import math
 from pathlib import Path
 import statistics as stats
 
+# The stock RPC server uses this class for the server-side time limit.
+SERVER_TIMEOUT = "rpc_code:-32002"
+
 QUANTILES = {"p50": .50, "p90": .90, "p99": .99}
 ALPHA = .05  # One-sided tail-exposure probability and two-sided CI level.
 NORMAL_95 = 1.96
@@ -212,6 +215,47 @@ def cohort(d):
     return roles, plan, rows, idx, traces
 
 
+def resources(directory):
+    """Summarize the recorded readiness bound and payload counter deltas."""
+    output = []
+    readiness = defaultdict(list)
+    path = directory / "readiness.tsv"
+    if path.exists():
+        for line in path.read_text().splitlines():
+            role, elapsed, code = line.split("\t")
+            readiness[role].append((int(elapsed), code))
+    by_role = defaultdict(dict)
+    for row in read_rows(directory / "resources.jsonl"):
+        by_role[row["role"]][row["phase"]] = row
+    for role in sorted(by_role.keys() | readiness.keys()):
+        polls = readiness[role]
+        last_not_ready = 0
+        upper = None
+        for elapsed, code in polls:
+            if code == "200":
+                upper = elapsed
+                break
+            last_not_ready = elapsed
+        metrics = by_role[role]
+        rates = {}
+        for phase in ("idle", "workload"):
+            start, end = metrics.get(f"{phase}_start"), metrics.get(f"{phase}_end")
+            if not start or not end:
+                continue
+            a = (start["health"] or {}).get("background_payload")
+            b = (end["health"] or {}).get("background_payload")
+            elapsed = end["sample_ns"] - start["sample_ns"]
+            if a and b and elapsed > 0 and all(b[k] >= a[k] for k in a):
+                rates[phase] = {f"{k}_per_s": (b[k] - a[k]) * 1e9 / elapsed for k in a}
+        output.append({
+            "endpoint": role, "ready_polls": len(polls),
+            "start_to_ready_lower_ns": last_not_ready if polls else None,
+            "start_to_ready_upper_ns": upper,
+            "snapshots": list(metrics.values()), "background_payload_rate": rates,
+        })
+    return output
+
+
 def live(args):
     groups = defaultdict(new_group)
     comparison = defaultdict(Counter)
@@ -317,7 +361,8 @@ def live(args):
             "started": sum(map(len, g["latency"].values())),
             "outcomes": outcomes, "rpc_error_classes": g["rpc_error_classes"],
             "stopped_or_unstarted": outcomes["unstarted"] + outcomes["stopped"],
-            "right_censored": outcomes["timeout"] + outcomes["stopped"] + outcomes["unstarted"],
+            "right_censored": (outcomes["timeout"] + outcomes["stopped"] + outcomes["unstarted"]
+                               + g["rpc_error_classes"][SERVER_TIMEOUT]),
             "ok_null_results": g["null_results"], "comparison": g["comparisons"],
             "latency_ns_by_outcome": {k: quantiles(v) for k, v in sorted(g["latency"].items())},
             "trace_coverage": g["trace_status"],
@@ -340,6 +385,7 @@ def live(args):
 
     return {
         "groups": group_rows, "paired": paired_rows,
+        "resources": [{"cohort": str(d), "observations": resources(d)} for d in args.cohort],
         "sample_targets": [
             {"phase": phase, "scenario": scenario, "method": method, "target": max(v)}
             for (phase, scenario, method), v in sorted(targets.items())
