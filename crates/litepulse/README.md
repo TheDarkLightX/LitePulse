@@ -16,7 +16,8 @@ cargo run --locked -p litepulse -- \
   --peers /path/to/serving-peers.txt \
   --datadir /path/to/litepulse-data \
   --state.cache-entries "$STATE_CACHE_ENTRIES" \
-  --state.code-cache-bytes "$STATE_CODE_CACHE_BYTES"
+  --state.code-cache-bytes "$STATE_CODE_CACHE_BYTES" \
+  --exec.read-set-bytes "$EXEC_READ_SET_BYTES"
 ```
 
 LitePulse follows the execution hash announced by the configured Beacon URL.
@@ -38,12 +39,17 @@ consensus ingress owns the kernel's authority to name execution headers.
 Ancestor roots are derived through the kernel's checked parent links.
 Supply a positive `--state.cache-entries` limit for retained account and
 storage entries and `--state.code-cache-bytes` for retained code and its
-index entries. The service has no local transaction pool.
+index entries. `eth_call` and `eth_estimateGas` run Shanghai execution
+against verified state. The service groups missing reads and remembers
+completed read sets within the caller's `--exec.read-set-bytes` budget.
+The service has no local transaction pool.
 
 State responses report SNAP waves, completed exchanges and bytes in
 `x-litepulse-*` headers. A wave can send several requests. Payload bytes
 count uncompressed RLP data, while frame bytes include RLPx framing.
-Responses pinned to one state block include its hash and number.
+Responses pinned to one state block include its hash and number. Call
+responses also report execution passes and logical discovery waves,
+including cache-only waves.
 
 To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
 and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret

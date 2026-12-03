@@ -1,6 +1,9 @@
 //! Root-scoped proof reads. Callers supply a root issued by the kernel.
 
+mod group;
 mod proof;
+
+pub(crate) use group::Witness;
 mod store;
 
 use std::{

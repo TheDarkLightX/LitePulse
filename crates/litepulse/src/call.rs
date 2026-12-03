@@ -38,6 +38,7 @@ pub enum Error {
     ConflictingFees,
     FeeWidth,
     Header,
+    UnsupportedFork,
 }
 
 impl Error {
@@ -59,6 +60,7 @@ impl fmt::Display for Error {
             }
             Self::FeeWidth => "call fee exceeds the execution engine's fee width",
             Self::Header => "execution header fields are unavailable",
+            Self::UnsupportedFork => "state execution requires a Shanghai block",
         })
     }
 }
@@ -141,6 +143,7 @@ pub fn block_env(header: &Header) -> Result<BlockEnv, Error> {
     const GAS_LIMIT: usize = 9;
     const PREVRANDAO: usize = 13;
     const BASE_FEE: usize = 15;
+    const WITHDRAWALS_ROOT: usize = 16;
     let list = rlp::decode(header.wire())
         .map_err(|_| Error::Header)?
         .items()
@@ -151,6 +154,9 @@ pub fn block_env(header: &Header) -> Result<BlockEnv, Error> {
             .map(|item| item.bytes().ok_or(Error::Header))
             .transpose()
     };
+    if field(WITHDRAWALS_ROOT)?.is_none() {
+        return Err(Error::UnsupportedFork);
+    }
     let beneficiary: [u8; 20] = field(BENEFICIARY)?
         .ok_or(Error::Header)?
         .try_into()

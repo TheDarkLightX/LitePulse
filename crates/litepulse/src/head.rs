@@ -645,6 +645,26 @@ impl HeaderWindow {
         Ok(Arc::clone(header))
     }
 
+    /// Resolve BLOCKHASH relative to the pinned execution block, including
+    /// during a concurrent reorg of the current number index.
+    pub(crate) fn ancestor_hash(&self, from: &Header, number: u64) -> Result<Digest, ResolveError> {
+        let outside = ResolveError::OutsideWindow(BlockSelector::Number(number));
+        let mut expected_number = from.number.checked_sub(1).ok_or(outside)?;
+        let mut hash = from.parent_hash;
+        while expected_number >= number {
+            let parent = self.headers.get(&hash).ok_or(outside)?;
+            if parent.number != expected_number {
+                return Err(outside);
+            }
+            if expected_number == number {
+                return Ok(hash);
+            }
+            hash = parent.parent_hash;
+            expected_number -= 1;
+        }
+        Err(outside)
+    }
+
     /// Pin a root at the latest named head or at an in-window, linked ancestor.
     pub(crate) fn resolve_state(
         &self,

@@ -291,7 +291,10 @@ impl Slot {
 #[derive(Clone, Copy)]
 enum Protocol {
     Eth,
-    Snap { bootstrap_timeout: Duration },
+    Snap {
+        bootstrap_timeout: Duration,
+        grouped: bool,
+    },
 }
 
 impl Protocol {
@@ -307,7 +310,9 @@ impl Protocol {
     fn delays(self, slot: &mut Slot) -> (&mut Delays, Duration) {
         match self {
             Self::Eth => (&mut slot.eth_delays, RANGE_TIMEOUT),
-            Self::Snap { bootstrap_timeout } => (&mut slot.snap_delays, bootstrap_timeout),
+            Self::Snap {
+                bootstrap_timeout, ..
+            } => (&mut slot.snap_delays, bootstrap_timeout),
         }
     }
 }
@@ -681,7 +686,10 @@ impl PeerPool {
     ) -> Result<(T, &Peer), PoolError<E>> {
         let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
         self.exchange(
-            Protocol::Snap { bootstrap_timeout },
+            Protocol::Snap {
+                bootstrap_timeout,
+                grouped: requests.len() > 1,
+            },
             deadline,
             |session, until| {
                 let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
@@ -833,7 +841,14 @@ impl PeerPool {
         }
 
         let (delays, bootstrap_timeout) = protocol.delays(slot);
-        let until = delays.response_deadline(Instant::now(), deadline, bootstrap_timeout);
+        let now = Instant::now();
+        let until = if matches!(protocol, Protocol::Snap { grouped: true, .. }) {
+            // Multiple responses can span several transport round trips.
+            // Use the serving operation's timeout within the attempt budget.
+            (now + bootstrap_timeout).min(deadline)
+        } else {
+            delays.response_deadline(now, deadline, bootstrap_timeout)
+        };
         let session = slot
             .session
             .as_mut()

@@ -10,6 +10,7 @@ pub mod follow;
 pub mod head;
 pub mod history;
 pub mod jwt;
+mod live_call;
 pub mod peers;
 pub mod read;
 pub mod receipts;

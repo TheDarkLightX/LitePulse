@@ -4,17 +4,19 @@ use std::{fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
 use litepulse_verify::{
     state::{Address, Word, parse_storage_key},
-    trie::Digest,
+    trie::{Digest, Hasher},
 };
 use serde_json::Value;
 
 use crate::{
     call::{self, DEFAULT_GAS_CAP},
+    discover::{self, Stats},
     follow::Follower,
     head::{BlockSelector, HeaderWindow, ResolveError},
+    live_call::{Calls, Source},
     peers::WaveCounts,
     per_head::{Context, History, RPC_DEADLINE},
-    read::{self, Reader, StateValue},
+    read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
     submit,
 };
@@ -25,15 +27,27 @@ use envelope::RpcError;
 #[derive(Default)]
 pub struct Rpc {
     history: History,
-    state: Option<Reader>,
+    state: Option<StateRpc>,
+}
+
+struct StateRpc {
+    reader: Reader,
+    calls: Calls,
 }
 
 impl Rpc {
-    pub fn with_state(max_entries: NonZeroUsize, code_bytes: NonZeroUsize) -> Self {
-        Self {
-            state: Some(Reader::with_code_cache(max_entries, code_bytes)),
+    pub fn with_state(
+        max_entries: NonZeroUsize,
+        code_bytes: NonZeroUsize,
+        read_set_bytes: NonZeroUsize,
+    ) -> Result<Self, discover::ConfigError> {
+        Ok(Self {
+            state: Some(StateRpc {
+                reader: Reader::with_code_cache(max_entries, code_bytes),
+                calls: Calls::new(read_set_bytes)?,
+            }),
             ..Self::default()
-        }
+        })
     }
 
     pub fn prepare(&self, follower: &Follower) {
@@ -127,7 +141,7 @@ impl Rpc {
             }
             "eth_call" | "eth_estimateGas" => {
                 trace.used = true;
-                call_unavailable(context, method, params).map_err(error)
+                self.call(context, method, params, trace)
             }
             "eth_sendRawTransaction" => {
                 trace.used = true;
@@ -157,7 +171,11 @@ impl Rpc {
             .resolve_state(selector)
             .map_err(StateError::Resolve)?;
         trace.pin(header.number(), header.hash());
-        let reader = self.state.as_ref().ok_or(StateError::ReaderUnavailable)?;
+        let reader = &self
+            .state
+            .as_ref()
+            .ok_or(StateError::ReaderUnavailable)?
+            .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
         let deadline = Instant::now() + RPC_DEADLINE;
         let counts = &mut trace.counts;
@@ -183,6 +201,60 @@ impl Rpc {
         }
         .map_err(StateError::Read)
     }
+
+    fn call(
+        &self,
+        ctx: Option<Context<'_>>,
+        method: &str,
+        params: Option<&Value>,
+        trace: &mut StateTrace,
+    ) -> Result<Value, RpcError> {
+        let error = |cause: StateError| RpcError::new(cause.code(), cause.to_string());
+        let kind = if method == "eth_call" {
+            call::Method::Call
+        } else {
+            call::Method::Estimate
+        };
+        let call = call::parse(kind, params, DEFAULT_GAS_CAP)
+            .map_err(|cause| error(StateError::Call(cause)))?;
+        let ctx = ctx.ok_or_else(|| error(StateError::Resolve(ResolveError::NoHead)))?;
+        let (header, root) = ctx
+            .window
+            .read()
+            .map_err(|_| error(StateError::WindowUnavailable))?
+            .resolve_state(call.selector)
+            .map_err(|cause| error(StateError::Resolve(cause)))?;
+        trace.pin(header.number(), header.hash());
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| error(StateError::ReaderUnavailable))?;
+        let peers = ctx
+            .peers
+            .ok_or_else(|| error(StateError::ReaderUnavailable))?;
+        // The previous read set is a hint across roots. The block selector
+        // is excluded from its identity, while the method and arguments remain.
+        let identity = serde_json::to_vec(&(method, params.and_then(|p| p.get(0))))
+            .map_err(|_| error(StateError::InvalidParams))?;
+        let source = Source {
+            reader: &state.reader,
+            peers,
+            window: ctx.window,
+            header: &header,
+            root: &root,
+        };
+        let mut stats = Stats::default();
+        let answer = state.calls.answer(
+            source,
+            kind,
+            &call,
+            Keccak.hash(&identity),
+            &mut trace.counts,
+            &mut stats,
+        );
+        trace.add_discovery(stats);
+        answer
+    }
 }
 
 #[derive(Default)]
@@ -190,6 +262,7 @@ struct StateTrace {
     used: bool,
     counts: WaveCounts,
     block: TraceBlock,
+    discovery: Option<Stats>,
 }
 
 #[derive(Default)]
@@ -207,6 +280,13 @@ impl StateTrace {
             TraceBlock::One(prior, digest) if prior == number && digest == hash => {}
             _ => self.block = TraceBlock::Multiple,
         }
+    }
+
+    fn add_discovery(&mut self, stats: Stats) {
+        let total = self.discovery.get_or_insert_with(Stats::default);
+        total.passes = total.passes.saturating_add(stats.passes);
+        total.waves = total.waves.saturating_add(stats.waves);
+        total.prefetch_attempted |= stats.prefetch_attempted;
     }
 
     fn add_headers(self, response: &mut Response) {
@@ -238,6 +318,16 @@ impl StateTrace {
                 counts.bytes_received.to_string(),
             ),
         ]);
+        if let Some(discovery) = self.discovery {
+            response.headers.extend([
+                ("x-litepulse-discovery-passes", discovery.passes.to_string()),
+                ("x-litepulse-discovery-waves", discovery.waves.to_string()),
+                (
+                    "x-litepulse-discovery-prefetch",
+                    discovery.prefetch_attempted.to_string(),
+                ),
+            ]);
+        }
         if let TraceBlock::One(number, hash) = self.block {
             response.headers.extend([
                 ("x-litepulse-state-block-number", format!("0x{number:x}")),
@@ -256,7 +346,6 @@ enum StateError {
     Call(call::Error),
     Resolve(ResolveError),
     WindowUnavailable,
-    RootUnavailable,
     ReaderUnavailable,
     Read(read::Error),
 }
@@ -267,10 +356,7 @@ impl StateError {
             Self::InvalidParams => -32602,
             Self::Call(error) => error.code(),
             Self::Resolve(error) => error.code(),
-            Self::WindowUnavailable
-            | Self::RootUnavailable
-            | Self::ReaderUnavailable
-            | Self::Read(_) => -32000,
+            Self::WindowUnavailable | Self::ReaderUnavailable | Self::Read(_) => -32000,
         }
     }
 }
@@ -282,31 +368,10 @@ impl fmt::Display for StateError {
             Self::Call(error) => error.fmt(formatter),
             Self::Resolve(error) => error.fmt(formatter),
             Self::WindowUnavailable => formatter.write_str("header window unavailable"),
-            Self::RootUnavailable => formatter.write_str("verified state root unavailable"),
             Self::ReaderUnavailable => formatter.write_str("verified state reader unavailable"),
             Self::Read(error) => error.fmt(formatter),
         }
     }
-}
-
-fn call_unavailable(
-    ctx: Option<Context<'_>>,
-    method: &str,
-    params: Option<&Value>,
-) -> Result<Value, StateError> {
-    let method = if method == "eth_call" {
-        call::Method::Call
-    } else {
-        call::Method::Estimate
-    };
-    let request = call::parse(method, params, DEFAULT_GAS_CAP).map_err(StateError::Call)?;
-    let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
-    ctx.window
-        .read()
-        .map_err(|_| StateError::WindowUnavailable)?
-        .resolve(request.selector)
-        .map_err(StateError::Resolve)?;
-    Err(StateError::RootUnavailable)
 }
 
 fn submit_raw(
