@@ -42,6 +42,7 @@ enum Reference<'a> {
 
 enum Step<'a, 'k> {
     Done(Option<&'a [u8]>),
+    Leaf(Option<&'a [u8]>),
     Next(Reference<'a>, Nibbles<'k>),
 }
 
@@ -66,16 +67,22 @@ pub fn verify<'a>(
     proof: &[&'a [u8]],
 ) -> Result<Option<&'a [u8]>, Error> {
     let mut nodes = proof.iter().copied();
-    match traverse(hash, root, key, |expected| {
-        let Some(bytes) = nodes.next() else {
-            return Ok(None);
-        };
-        if hash.hash(bytes) == expected {
-            Ok(Some(bytes))
-        } else {
-            Err(Error::HashMismatch { expected })
-        }
-    })? {
+    match traverse(
+        hash,
+        root,
+        key,
+        |expected| {
+            let Some(bytes) = nodes.next() else {
+                return Ok(None);
+            };
+            if hash.hash(bytes) == expected {
+                Ok(Some(bytes))
+            } else {
+                Err(Error::HashMismatch { expected })
+            }
+        },
+        |_, _, _| {},
+    )? {
         Walk::Found(value) => Ok(Some(value)),
         Walk::Absent => Ok(None),
         Walk::Missing { hash, .. } => Err(Error::MissingProofNode { hash }),
@@ -104,6 +111,18 @@ impl<'a, 'h, H: Hasher> NodeStore<'a, 'h, H> {
         if self.hash.hash(bytes) != digest {
             return Err(Error::HashMismatch { expected: digest });
         }
+        self.insert(digest, bytes)
+    }
+
+    /// Index an unaddressed wire blob by its computed digest. A later walk
+    /// still requires that digest to be reachable from the supplied root.
+    pub fn admit_unaddressed(&mut self, bytes: &'a [u8]) -> Result<Digest, Error> {
+        let digest = self.hash.hash(bytes);
+        self.insert(digest, bytes)?;
+        Ok(digest)
+    }
+
+    fn insert(&mut self, digest: Digest, bytes: &'a [u8]) -> Result<(), Error> {
         match self.entries.binary_search_by_key(&digest, |entry| entry.0) {
             Ok(index) => match self.entries.get(index) {
                 Some((_, previous)) if *previous == bytes => Ok(()),
@@ -120,15 +139,33 @@ impl<'a, 'h, H: Hasher> NodeStore<'a, 'h, H> {
 
     /// Walk from `root`. A miss gives the exact next prefix and digest to fetch.
     pub fn walk<'k>(&self, root: Digest, key: Nibbles<'k>) -> Result<Walk<'a, 'k>, Error> {
-        traverse(self.hash, root, key, |digest| {
-            let found = self
-                .entries
-                .binary_search_by_key(&digest, |entry| entry.0)
-                .ok()
-                .and_then(|index| self.entries.get(index))
-                .map(|entry| entry.1);
-            Ok(found)
-        })
+        self.walk_observed(root, key, |_, _, _| {})
+    }
+
+    /// Walk and observe reached nodes, including inline children. Each observation
+    /// gives the starting nibble depth, the digest for a hashed node, and the
+    /// leaf flag. The empty trie contains no visits.
+    pub fn walk_observed<'k>(
+        &self,
+        root: Digest,
+        key: Nibbles<'k>,
+        observe: impl FnMut(usize, Option<Digest>, bool),
+    ) -> Result<Walk<'a, 'k>, Error> {
+        traverse(
+            self.hash,
+            root,
+            key,
+            |digest| {
+                let found = self
+                    .entries
+                    .binary_search_by_key(&digest, |entry| entry.0)
+                    .ok()
+                    .and_then(|index| self.entries.get(index))
+                    .map(|entry| entry.1);
+                Ok(found)
+            },
+            observe,
+        )
     }
 }
 
@@ -137,13 +174,14 @@ fn traverse<'a, 'k>(
     root: Digest,
     key: Nibbles<'k>,
     mut read: impl FnMut(Digest) -> Result<Option<&'a [u8]>, Error>,
+    mut observe: impl FnMut(usize, Option<Digest>, bool),
 ) -> Result<Walk<'a, 'k>, Error> {
     let mut reference = Reference::Hash(root);
     let mut remaining = key;
     let mut at_root = true;
     loop {
-        let item = match reference {
-            Reference::Inline(item) => item,
+        let (item, digest) = match reference {
+            Reference::Inline(item) => (item, None),
             Reference::Hash(digest) => {
                 let Some(bytes) = read(digest)? else {
                     if at_root && root == hash.hash(EMPTY_TRIE) {
@@ -162,12 +200,18 @@ fn traverse<'a, 'k>(
                 if !at_root && bytes.len() < HASH_BYTES {
                     return Err(Error::InvalidReference);
                 }
-                rlp::decode(bytes).map_err(Error::Rlp)?
+                (rlp::decode(bytes).map_err(Error::Rlp)?, Some(digest))
             }
         };
-        match step(item, remaining)? {
-            Step::Done(Some(value)) => return Ok(Walk::Found(value)),
-            Step::Done(None) => return Ok(Walk::Absent),
+        let next = step(item, remaining)?;
+        observe(
+            key.len().saturating_sub(remaining.len()),
+            digest,
+            matches!(next, Step::Leaf(_)),
+        );
+        match next {
+            Step::Done(Some(value)) | Step::Leaf(Some(value)) => return Ok(Walk::Found(value)),
+            Step::Done(None) | Step::Leaf(None) => return Ok(Walk::Absent),
             Step::Next(child, tail) => {
                 // Branches consume one nibble and extensions have a nonempty prefix.
                 reference = child;
@@ -190,7 +234,7 @@ fn step<'a, 'k>(item: Item<'a>, key: Nibbles<'k>) -> Result<Step<'a, 'k>, Error>
         hex_prefix::decode(first.bytes().ok_or(Error::ExpectedBytes)?).map_err(Error::HexPrefix)?;
     if compact.leaf {
         let value = second.bytes().ok_or(Error::ExpectedBytes)?;
-        return Ok(Step::Done((compact.path == key).then_some(value)));
+        return Ok(Step::Leaf((compact.path == key).then_some(value)));
     }
     if compact.path.is_empty() {
         return Err(Error::EmptyExtension);

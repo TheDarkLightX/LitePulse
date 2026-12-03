@@ -186,7 +186,8 @@ pub fn verify_code<'a>(
     check_code(hash, account.code_hash, code)
 }
 
-pub(crate) fn check_code<'a>(
+/// Check bytecode against a digest already authenticated by the caller.
+pub fn check_code<'a>(
     hash: &impl Hasher,
     expected: Digest,
     code: &'a [u8],

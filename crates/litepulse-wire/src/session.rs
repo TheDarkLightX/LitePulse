@@ -71,6 +71,7 @@ pub enum Error {
     WrongStatus,
     NotRequest,
     WrongResponse(u64, u64),
+    DuplicateRequest(u64),
 }
 
 impl std::fmt::Display for Error {
@@ -187,6 +188,28 @@ pub struct RequestTiming {
 pub struct Response {
     pub payload: Vec<u8>,
     pub empty: bool,
+}
+
+/// One request and its capture in a batch. Completed responses remain available
+/// when a subsequent read fails or the peer disconnects.
+pub struct SnapExchange<'a> {
+    pub request: Snap<'a>,
+    pub timing: RequestTiming,
+    pub send_started: Option<Instant>,
+    pub receive_finished: Option<Instant>,
+    pub response: Option<Response>,
+}
+
+impl<'a> SnapExchange<'a> {
+    pub fn new(request: Snap<'a>) -> Self {
+        Self {
+            request,
+            timing: RequestTiming::default(),
+            send_started: None,
+            receive_finished: None,
+            response: None,
+        }
+    }
 }
 
 /// Construction requires authenticated Hello and a compatible, authenticated Status.
@@ -327,15 +350,80 @@ impl Session {
         until: Instant,
         timing: &mut RequestTiming,
     ) -> Result<Response, Error> {
-        let id = match request {
-            Snap::GetAccountRange { id, .. }
-            | Snap::GetStorageRanges { id, .. }
-            | Snap::GetByteCodes { id, .. }
-            | Snap::GetTrieNodes { id, .. } => *id,
-            _ => return Err(Error::NotRequest),
-        };
-        let offset = self.snap_offset.ok_or(Error::NoSnap)?;
-        self.request(offset + request.code(), id, request.encode(), until, timing)
+        let code = self.snap_request_code(request)?;
+        self.request(code, request.request_id(), request.encode(), until, timing)
+    }
+
+    fn snap_request_code(&self, request: &Snap<'_>) -> Result<u64, Error> {
+        match request {
+            Snap::GetAccountRange { .. }
+            | Snap::GetStorageRanges { .. }
+            | Snap::GetByteCodes { .. }
+            | Snap::GetTrieNodes { .. } => {
+                Ok(self.snap_offset.ok_or(Error::NoSnap)? + request.code())
+            }
+            _ => Err(Error::NotRequest),
+        }
+    }
+
+    /// Write all SNAP requests before reading replies. The caller owns the pace
+    /// and batch size. Reply IDs are matched independently of arrival order.
+    /// A transport error ends the batch and the caller must close the session.
+    pub fn exchange_snap_batch(
+        &mut self,
+        entries: &mut [SnapExchange<'_>],
+        until: Instant,
+    ) -> Result<(), Error> {
+        use std::collections::BTreeMap;
+
+        let mut pending = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let code = self.snap_request_code(&entry.request)?;
+            let id = entry.request.request_id();
+            if pending.insert(id, (index, code)).is_some() {
+                return Err(Error::DuplicateRequest(id));
+            }
+        }
+        for entry in &mut *entries {
+            entry.timing = RequestTiming::default();
+            entry.send_started = None;
+            entry.receive_finished = None;
+            entry.response = None;
+        }
+        self.link.io_mut().until = until;
+        for entry in &mut *entries {
+            let code = self.snap_request_code(&entry.request)?;
+            let payload = entry.timing.request_payload.insert(entry.request.encode());
+            entry.send_started = Some(Instant::now());
+            entry.timing.sent = Some(self.link.write_message(code, payload)?);
+        }
+        while !pending.is_empty() {
+            let incoming = self
+                .link
+                .read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?;
+            let Some((id, empty)) = self.handle_incoming(&incoming)? else {
+                continue;
+            };
+            let Some((index, code)) = pending.remove(&id) else {
+                continue;
+            };
+            let entry = &mut entries[index];
+            entry.timing.received = Some(incoming.size);
+            // All supported request codes are immediately followed by their reply code.
+            if incoming.code != code + 1 {
+                return Err(Error::WrongResponse(id, incoming.code));
+            }
+            let received = Instant::now();
+            entry.receive_finished = Some(received);
+            if let Some(start) = entry.send_started {
+                entry.timing.elapsed = received.saturating_duration_since(start);
+            }
+            entry.response = Some(Response {
+                payload: incoming.payload,
+                empty,
+            });
+        }
+        Ok(())
     }
 
     fn request(

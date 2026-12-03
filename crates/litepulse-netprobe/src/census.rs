@@ -3,21 +3,19 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use k256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use litepulse_wire::{
-    discovery::{Endpoint, MAX_DATAGRAM, Neighbor, Packet, Payload},
+    discovery::{Endpoint, MAX_DATAGRAM, Neighbor, Packet, Payload, Record},
     messages::Hash,
-    session::MAX_OUTBOUND,
 };
 use rand_core::OsRng;
 use serde_json::{Value, json};
 
-use crate::probe::{Mode, Result, Run, deadline, ns};
+use crate::probe::{Mode, PeerOutcome, Result, Run, deadline, ns};
 
 // go-pulse p2p/discover/v4_udp.go: response timeout and wire expiration.
 const RESPONSE_WINDOW: Duration = Duration::from_millis(500);
@@ -31,29 +29,7 @@ const VERSION: u64 = 4;
 pub fn run(run: &Run<'_>, seeds: Vec<Neighbor>, excluded: HashSet<Hash>) -> Result<()> {
     fs::create_dir_all(run.out)?;
     let log = File::create(run.out.join("discovery.jsonl"))?;
-    let (send, recv) = mpsc::sync_channel(0);
-    let recv = Mutex::new(recv);
-    thread::scope(|scope| -> Result<()> {
-        let mut workers = Vec::new();
-        for _ in 0..MAX_OUTBOUND {
-            workers.push(scope.spawn(|| -> Result<()> {
-                loop {
-                    let next = recv.lock().map_err(|_| "dial queue lock failed")?.recv();
-                    let Ok((ordinal, peer)) = next else {
-                        return Ok(());
-                    };
-                    if Instant::now() < run.stop {
-                        run.peer(&peer, Mode::Account, ordinal)?;
-                    }
-                }
-            }));
-        }
-        let result = crawl(run, seeds, excluded, log, send);
-        for worker in workers {
-            worker.join().map_err(|_| "dial worker failed")??;
-        }
-        result
-    })
+    crawl(run, seeds, excluded, log)
 }
 
 struct Discovery<'a> {
@@ -69,7 +45,6 @@ fn crawl(
     seeds: Vec<Neighbor>,
     excluded: HashSet<Hash>,
     mut log: File,
-    send: mpsc::SyncSender<(usize, Neighbor)>,
 ) -> Result<()> {
     let ipv4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     let ipv6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok();
@@ -90,7 +65,8 @@ fn crawl(
     let mut round = 0_u64;
     let mut submitted = 0_usize;
     let mut candidate_count = 0_usize;
-    while !frontier.is_empty() && Instant::now() < run.stop {
+    let mut disconnected = false;
+    'discovery: while !frontier.is_empty() && Instant::now() < run.stop {
         let mut next = Vec::new();
         round += 1;
         for (peer, source) in frontier {
@@ -123,24 +99,25 @@ fn crawl(
                     next.push((neighbor, hex::encode(id)));
                 }
             }
-            let record = enr
-                .as_deref()
-                .map(litepulse_wire::discovery::Record::decode)
-                .transpose()?;
+            let record = enr.as_deref().map(Record::decode).transpose()?;
             let fork = record.as_ref().and_then(|record| record.fork_id());
             let correct_fork = fork.is_some_and(|fork| run.target.head.accepts_fork(fork));
             let snap = record
                 .as_ref()
                 .is_some_and(|record| record.advertises_snap());
-            let selected =
-                advertised.tcp != 0 && is_advertised_public(&peer) && !excluded.contains(&id);
+            let dial_peer = record
+                .as_ref()
+                .filter(|_| correct_fork && snap && !excluded.contains(&id))
+                .and_then(|record| dial_peer(record, &peer));
+            let selected = dial_peer.is_some() && Instant::now() < run.stop;
             row(
                 &mut log,
                 &json!({
                     "kind": "candidate", "peer": hex::encode(id), "ordinal": candidate_count,
                     "advertised_by": source, "round": round, "observed_ns": ns(run.start.elapsed()),
                     "ip": advertised.ip, "udp": advertised.udp, "tcp": advertised.tcp, "udp_bonded": bonded,
-                "enode": enode_url(&peer)?,
+                    "enode": enode_url(&peer)?,
+                    "dial_enode": dial_peer.as_ref().map(enode_url).transpose()?,
                     "selected": selected, "excluded_control": excluded.contains(&id),
                     "enr": enr.as_ref().map(hex::encode),
                     "enr_seq": record.as_ref().map(|record| record.sequence()),
@@ -150,12 +127,26 @@ fn crawl(
                     "enr_snap": snap, "enr_fork_compatible": correct_fork, "enr_predicted": correct_fork && snap,
                 }),
             )?;
-            if selected && Instant::now() < run.stop {
-                send.send((candidate_count, peer))
-                    .map_err(|_| "all dial workers stopped")?;
-                submitted += 1;
-            }
+            let ordinal = candidate_count;
             candidate_count += 1;
+            if let Some(peer) = dial_peer.filter(|_| selected && Instant::now() < run.stop) {
+                submitted += 1;
+                // A single in-flight session makes Disconnect a global stop
+                // boundary, including while another candidate might be ready.
+                if let PeerOutcome::Disconnected(reason) =
+                    run.peer(&peer, Mode::VerifiedAccount, ordinal)?
+                {
+                    disconnected = true;
+                    row(
+                        &mut log,
+                        &json!({
+                            "kind": "disconnect_stop", "peer": hex::encode(id), "ordinal": ordinal,
+                            "reason": reason, "observed_ns": ns(run.start.elapsed()),
+                        }),
+                    )?;
+                    break 'discovery;
+                }
+            }
         }
         frontier = next;
     }
@@ -165,9 +156,29 @@ fn crawl(
             "kind": "discovery_end", "rounds_started": round, "found": seen.len(),
             "candidates": candidate_count, "dispatched": submitted,
             "elapsed_ns": ns(run.start.elapsed()),
-            "stop": if Instant::now() >= run.stop { "time_allocation" } else { "fixed_point" },
+            "stop": if disconnected { "disconnect" } else if Instant::now() >= run.stop { "time_allocation" } else { "fixed_point" },
         }),
     )
+}
+
+fn dial_peer(record: &Record<'_>, bonded: &Neighbor) -> Option<Neighbor> {
+    // Use the TCP port signed by the same identity that proved control of the
+    // discovery IP. NEIGHBORS advertises UDP endpoints for walking the DHT.
+    let signed = [record.ipv4_endpoint(), record.ipv6_endpoint()]
+        .into_iter()
+        .flatten()
+        .find(|endpoint| {
+            endpoint.ip.to_canonical() == bonded.endpoint.ip.to_canonical() && endpoint.tcp != 0
+        })?;
+    let peer = Neighbor {
+        key: bonded.key,
+        endpoint: Endpoint {
+            ip: bonded.endpoint.ip,
+            tcp: signed.tcp,
+            udp: bonded.endpoint.udp,
+        },
+    };
+    is_advertised_public(&peer).then_some(peer)
 }
 
 fn row(log: &mut File, row: &Value) -> Result<()> {

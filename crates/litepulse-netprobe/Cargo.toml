@@ -8,6 +8,8 @@ description = "Measure PulseChain peer interoperability and capture state respon
 [dependencies]
 hex = "0.4"
 k256 = "0.13"
+litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde_json = "1"
+sha3 = "0.10"

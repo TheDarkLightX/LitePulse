@@ -9,6 +9,7 @@ use std::{
 };
 
 use k256::SecretKey;
+use litepulse_verify::{hex_prefix::Nibbles, state, trie};
 use litepulse_wire::{
     MessageSize,
     chain::Head,
@@ -20,6 +21,7 @@ use litepulse_wire::{
     },
 };
 use serde_json::{Value, json};
+use sha3::{Digest, Keccak256};
 
 pub type Result<T> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
 
@@ -37,8 +39,14 @@ const ROOT_PATH: &[u8] = &[0];
 #[derive(Clone, Copy)]
 pub enum Mode {
     Account,
+    VerifiedAccount,
     All,
     Interactive,
+}
+
+pub enum PeerOutcome {
+    Finished,
+    Disconnected(Option<u8>),
 }
 
 pub struct Target {
@@ -190,7 +198,7 @@ pub struct Run<'a> {
 }
 
 impl Run<'_> {
-    pub fn peer(&self, peer: &Neighbor, mode: Mode, ordinal: usize) -> Result<()> {
+    pub fn peer(&self, peer: &Neighbor, mode: Mode, ordinal: usize) -> Result<PeerOutcome> {
         let peer_id = hex::encode(peer.node_id());
         let output = self.out.join(format!("{ordinal:03}-{peer_id}"));
         fs::create_dir(&output)?;
@@ -233,13 +241,23 @@ impl Run<'_> {
             "error": error,
         });
         emit(&mut log, &connection)?;
-        let Ok(mut session) = session else {
-            return Ok(());
+        let mut session = match session {
+            Ok(session) => session,
+            Err(Error::Disconnected(reason)) => return Ok(PeerOutcome::Disconnected(reason)),
+            Err(_) => return Ok(PeerOutcome::Finished),
         };
         let result = match mode {
             Mode::Account => self
                 .request(&mut session, self.account(1), &output, &mut log)
                 .map(|_| ()),
+            Mode::VerifiedAccount => {
+                let (_, outcome) =
+                    self.capture_request(&mut session, self.account(1), &output, &mut log, true)?;
+                if let PeerOutcome::Disconnected(_) = outcome {
+                    return Ok(outcome);
+                }
+                Ok(())
+            }
             Mode::All => self.all(&mut session, &output, &mut log),
             Mode::Interactive => {
                 emit(&mut io::stdout().lock(), &connection)?;
@@ -256,7 +274,7 @@ impl Run<'_> {
                 "error": result_close.err().map(|error| error.to_string()),
             }),
         )?;
-        result
+        result.map(|()| PeerOutcome::Finished)
     }
 
     fn account(&self, id: u64) -> Request<'static> {
@@ -417,6 +435,18 @@ impl Run<'_> {
         out: &Path,
         log: &mut File,
     ) -> Result<Value> {
+        self.capture_request(session, request, out, log, false)
+            .map(|(row, _)| row)
+    }
+
+    fn capture_request(
+        &self,
+        session: &mut Session,
+        request: Request<'_>,
+        out: &Path,
+        log: &mut File,
+        verify_account: bool,
+    ) -> Result<(Value, PeerOutcome)> {
         let mut timing = RequestTiming::default();
         let start = Instant::now();
         let until = deadline(start, request.timeout, self.stop);
@@ -430,29 +460,203 @@ impl Run<'_> {
             &format!("{}.request.rlp", request.name),
             timing.request_payload.as_deref(),
         )?;
-        let (class, error) = outcome(&result, end >= self.stop);
-        if let Ok(response) = result {
+        let (mut class, mut error) = outcome(&result, end >= self.stop);
+        let mut verification = None;
+        if let Ok(response) = &result {
             save(
                 out,
                 &format!("{}.response.rlp", request.name),
-                Some(&response.payload),
+                Some(response.payload.as_slice()),
             )?;
+            if verify_account && !response.empty {
+                let verify_start = Instant::now();
+                let verdict = verify_single_account(self.target, &response.payload);
+                let verify_ns = ns(verify_start.elapsed());
+                match verdict {
+                    Ok(proof) => {
+                        class = "served_verified";
+                        verification = Some(json!({
+                            "elapsed_ns": verify_ns, "proof_nodes": proof.nodes,
+                            "path_order": proof.path_order,
+                        }));
+                    }
+                    Err(detail) => {
+                        class = "verification_refused";
+                        error = Some(detail);
+                        verification = Some(json!({"elapsed_ns": verify_ns}));
+                    }
+                }
+            }
         }
-        let row = json!({
+        let latency = (!verify_account || class == "served_verified").then(|| ns(timing.elapsed));
+        let mut row = json!({
             "kind": request.name,
             "start_ns": ns(start.saturating_duration_since(self.start)),
             "end_ns": ns(end.saturating_duration_since(self.start)),
-            "rtt_ns": ns(timing.elapsed),
+            "rtt_ns": latency,
             "sent": sizes(timing.sent),
             "received": sizes(timing.received),
             "outcome": class,
             "error": error,
         });
+        let peer_outcome = match result {
+            Err(Error::Disconnected(reason)) => PeerOutcome::Disconnected(reason),
+            _ => PeerOutcome::Finished,
+        };
+        if verify_account {
+            row["verification"] = json!(verification);
+        }
         emit(log, &row)?;
-        Ok(row)
+        Ok((row, peer_outcome))
     }
+}
+
+struct Keccak;
+
+impl trie::Hasher for Keccak {
+    fn hash(&self, bytes: &[u8]) -> Hash {
+        Keccak256::digest(bytes).into()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AccountProof {
+    nodes: usize,
+    path_order: bool,
+}
+
+fn verify_single_account(
+    target: &Target,
+    payload: &[u8],
+) -> std::result::Result<AccountProof, String> {
+    use trie::Hasher;
+
+    let Snap::AccountRange {
+        accounts, proof, ..
+    } = Snap::decode(Snap::ACCOUNT_RANGE, payload).map_err(|error| error.to_string())?
+    else {
+        return Err("not an account range answer".into());
+    };
+    let [account] = accounts.as_slice() else {
+        return Err(format!("expected one account, received {}", accounts.len()));
+    };
+    if account.hash != target.account {
+        return Err("answer did not name the requested key".into());
+    }
+    let key = Nibbles::from_bytes(&target.account).map_err(|error| format!("key: {error:?}"))?;
+    let proof: Vec<_> = proof.into_iter().map(|node| node.raw()).collect();
+    let (value, path_order) = match trie::verify(&Keccak, target.root, key, &proof) {
+        Ok(value) => (value, true),
+        Err(_) => {
+            let mut nodes = trie::NodeStore::new(&Keccak);
+            for &node in &proof {
+                nodes
+                    .admit(Keccak.hash(node), node)
+                    .map_err(|error| format!("node: {error:?}"))?;
+            }
+            let trie::Walk::Found(value) = nodes
+                .walk(target.root, key)
+                .map_err(|error| format!("proof: {error:?}"))?
+            else {
+                return Err("proof did not authenticate the requested key".into());
+            };
+            (Some(value), false)
+        }
+    };
+    let value = value.ok_or("proof did not authenticate the requested key")?;
+    let full = state::decode_account(value).map_err(|error| format!("trie account: {error:?}"))?;
+    let slim = state::decode_slim_account(&Keccak, account.body.raw())
+        .map_err(|error| format!("wire account: {error:?}"))?;
+    if full != slim {
+        return Err("wire account disagrees with the authenticated account".into());
+    }
+    Ok(AccountProof {
+        nodes: proof.len(),
+        path_order,
+    })
 }
 
 pub fn deadline(start: Instant, duration: Duration, stop: Instant) -> Instant {
     start.checked_add(duration).unwrap_or(stop).min(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use litepulse_wire::{
+        messages::Account,
+        rlp::{ListItem, encode_bytes, encode_list},
+    };
+    use trie::Hasher;
+
+    fn list(payload: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encode_list(&mut encoded, payload);
+        encoded
+    }
+
+    #[test]
+    fn census_verifies_the_account_and_detects_reordered_proof_nodes() {
+        let account = [0; 32];
+        let mut full = vec![0x80, 0x80];
+        encode_bytes(&mut full, &Keccak.hash(trie::EMPTY_TRIE));
+        encode_bytes(&mut full, &Keccak.hash(&[]));
+
+        let mut leaf_path = account;
+        // The extension consumes the first zero nibble. The leaf's compact
+        // prefix marks a leaf with the 63 remaining nibbles.
+        leaf_path[0] = 0x30;
+        let mut leaf = Vec::new();
+        encode_bytes(&mut leaf, &leaf_path);
+        encode_bytes(&mut leaf, &list(&full));
+        let leaf = list(&leaf);
+        let mut root = vec![0x10]; // Extension with one zero nibble.
+        encode_bytes(&mut root, &Keccak.hash(&leaf));
+        let root = list(&root);
+        let target = Target {
+            head: Head {
+                number: 0,
+                timestamp: 0,
+                hash: [0; 32],
+            },
+            root: Keccak.hash(&root),
+            account,
+            slot: [0; 32],
+            code_hash: None,
+        };
+        let root_node = ListItem::decode(&root).unwrap();
+        let leaf_node = ListItem::decode(&leaf).unwrap();
+        let response = |nonce, proof| {
+            let slim = list(&[nonce, 0x80, 0x80, 0x80]);
+            Snap::AccountRange {
+                id: 1,
+                accounts: vec![Account {
+                    hash: account,
+                    body: ListItem::decode(&slim).unwrap(),
+                }],
+                proof,
+            }
+            .encode()
+        };
+        let ordered = response(0x80, vec![root_node, leaf_node]);
+        assert_eq!(
+            verify_single_account(&target, &ordered),
+            Ok(AccountProof {
+                nodes: 2,
+                path_order: true
+            })
+        );
+        let reversed = response(0x80, vec![leaf_node, root_node]);
+        assert_eq!(
+            verify_single_account(&target, &reversed),
+            Ok(AccountProof {
+                nodes: 2,
+                path_order: false
+            })
+        );
+        let forged = response(1, vec![root_node, leaf_node]);
+        assert!(verify_single_account(&target, &forged).is_err());
+        let missing = response(0x80, vec![leaf_node]);
+        assert!(verify_single_account(&target, &missing).is_err());
+    }
 }
