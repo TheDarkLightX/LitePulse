@@ -150,22 +150,24 @@ impl DeadlineStream {
 impl Read for DeadlineStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.socket.set_read_timeout(Some(self.time_left()?))?;
-        let count = self.socket.read(bytes)?;
         if let Some(counter) = &self.counter {
+            let count = self.socket.read(bytes)?;
             SocketCounter::add(&counter.read, count);
+            return Ok(count);
         }
-        Ok(count)
+        self.socket.read(bytes)
     }
 }
 
 impl Write for DeadlineStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.socket.set_write_timeout(Some(self.time_left()?))?;
-        let count = self.socket.write(bytes)?;
         if let Some(counter) = &self.counter {
+            let count = self.socket.write(bytes)?;
             SocketCounter::add(&counter.written, count);
+            return Ok(count);
         }
-        Ok(count)
+        self.socket.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {

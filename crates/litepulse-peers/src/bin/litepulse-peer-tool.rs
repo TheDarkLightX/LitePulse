@@ -151,6 +151,7 @@ struct Config {
     queries: NonZeroUsize,
     warm_age: Duration,
     exclude: BTreeSet<PeerId>,
+    exclude_discovery: BTreeSet<PeerId>,
     exclude_ips: BTreeSet<IpAddr>,
     bootnodes_only: bool,
 }
@@ -179,6 +180,14 @@ impl Config {
         }
         let mut exclude = BTreeSet::new();
         let mut exclude_ips = BTreeSet::new();
+        let mut exclude_discovery = BTreeSet::new();
+        if let Some(ids) = data.get("exclude_discovery") {
+            for id in ids.as_array().ok_or("exclude_discovery must be an array")? {
+                exclude_discovery.insert(decode_hash(
+                    id.as_str().ok_or("expected discovery exclusion ID")?,
+                )?);
+            }
+        }
         if let Some(addresses) = data.get("exclude_ips") {
             for address in addresses.as_array().ok_or("exclude_ips must be an array")? {
                 let address: IpAddr = address
@@ -196,7 +205,9 @@ impl Config {
                 let id = if value.starts_with("enode://") {
                     let peer = parse_enode(value)?;
                     exclude_ips.insert(peer.endpoint.ip.to_canonical());
-                    peer.node_id()
+                    let id = peer.node_id();
+                    exclude_discovery.insert(id);
+                    id
                 } else {
                     decode_hash(value)?
                 };
@@ -228,6 +239,7 @@ impl Config {
             queries: nonzero(&data, "max_queries")?,
             warm_age: Duration::from_secs(uint(&data, "remember_age_secs")?),
             exclude,
+            exclude_discovery,
             exclude_ips,
             bootnodes_only: data
                 .get("bootnodes_only")
@@ -300,7 +312,7 @@ fn run(
     thread::scope(|scope| -> Result<()> {
         let discovery_key = key.clone();
         let cancel_discovery = &cancel;
-        let discovery_exclude = &config.exclude;
+        let discovery_exclude = &config.exclude_discovery;
         let excluded_addresses = &config.exclude_ips;
         let discovery = scope.spawn(move || {
             discover(
