@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use k256::SecretKey;
+use k256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use litepulse_wire::{
     discovery::{Endpoint, MAX_DATAGRAM, Neighbor, Packet, Payload},
     messages::Hash,
@@ -138,6 +138,7 @@ fn crawl(
                     "kind": "candidate", "peer": hex::encode(id), "ordinal": candidate_count,
                     "advertised_by": source, "round": round, "observed_ns": ns(run.start.elapsed()),
                     "ip": advertised.ip, "udp": advertised.udp, "tcp": advertised.tcp, "udp_bonded": bonded,
+                "enode": enode_url(&peer)?,
                     "selected": selected, "excluded_control": excluded.contains(&id),
                     "enr": enr.as_ref().map(hex::encode),
                     "enr_seq": record.as_ref().map(|record| record.sequence),
@@ -172,6 +173,21 @@ fn row(log: &mut File, row: &Value) -> Result<()> {
     writeln!(log)?;
     log.flush()?;
     Ok(())
+}
+
+fn enode_url(peer: &Neighbor) -> Result<String> {
+    let endpoint = peer.endpoint;
+    let point = peer.key.to_encoded_point(false);
+    let coordinates = point.as_bytes().get(1..).ok_or("invalid SEC1 node key")?;
+    let mut url = format!(
+        "enode://{}@{}",
+        hex::encode(coordinates),
+        endpoint.tcp_addr()
+    );
+    if endpoint.udp != endpoint.tcp {
+        url.push_str(&format!("?discport={}", endpoint.udp));
+    }
+    Ok(url)
 }
 
 fn endpoint_json(endpoint: Endpoint) -> Value {
