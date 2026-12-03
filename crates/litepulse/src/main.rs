@@ -25,7 +25,7 @@ use litepulse::{
     read::Keccak,
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
-    status::{STATUS_POLL_INTERVAL, Status},
+    status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
 };
 
 const USAGE: &str = "usage: litepulse --listen <IP:PORT> \
@@ -187,6 +187,17 @@ impl Operations {
                     .write()
                     .map_err(|_| io::Error::other("disk observations unavailable"))? = Some(usage);
                 last_disk = Instant::now();
+            }
+            // The status cadence also services idle devp2p control frames.
+            // go-pulse p2p/peer.go:48 pings after 15 seconds and
+            // p2p/server.go:57 requires a frame within 30 seconds.
+            if let Err(error) = source
+                .follower
+                .peers()
+                .poll_idle(Instant::now() + STATUS_POLL_BUDGET)
+                && !shutdown.is_stopping()
+            {
+                eprintln!("LitePulse peer maintenance: {error}");
             }
             self.status.poll_beacon(source.follower.beacon());
             self.status.poll_state(&source.follower);

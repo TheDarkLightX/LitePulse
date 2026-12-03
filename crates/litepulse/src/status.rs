@@ -21,7 +21,7 @@ use crate::{
 
 // Incumbent readiness cadence and thresholds, pulselite/internal/status/status.go:34–46,187–212.
 pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
+pub const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
 const RECENT_BLOCKS: usize = 12;
 const MAX_HEAD_AGE: i64 = 90;
 const MAX_HEAD_LAG: u64 = 3;

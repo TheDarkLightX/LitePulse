@@ -465,6 +465,62 @@ impl PeerPool {
         })
     }
 
+    /// Drain queued frames on idle sessions and answer base protocol messages.
+    /// Each slot gets a share of the pass deadline so a partial frame on one
+    /// connection leaves time for the other sessions.
+    pub fn poll_idle(&self, deadline: Instant) -> Result<(), PoolError<Infallible>> {
+        let count = u32::try_from(self.peers.len()).map_err(|_| PoolError::InvalidRequest)?;
+        for (peer, remaining) in self.peers.iter().zip((1..=count).rev()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            if control.shutdown.is_some() {
+                return Err(PoolError::Closed);
+            }
+            let mut slot = match peer.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !slot.can_exchange(now) {
+                continue;
+            }
+            let Some(session) = slot.session.as_mut() else {
+                continue;
+            };
+            drop(control);
+            let until = attempt_deadline(now, deadline, remaining);
+            let drained = loop {
+                match session.poll_peer_if_ready(until) {
+                    Ok(true) => {}
+                    result => break result,
+                }
+            };
+            if let Err(error) = drained {
+                drop(peer.take_session(&mut slot));
+                peer.defer_redial(
+                    &mut slot,
+                    "end",
+                    format_args!("reason=idle_poll error={error:?}"),
+                );
+            }
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            if let Some(shutdown) = control.shutdown {
+                drop(control);
+                close(peer, &mut slot, shutdown);
+                return Err(PoolError::Closed);
+            }
+            // Release the slot before handing shutdown the control lock.
+            drop(slot);
+        }
+        Ok(())
+    }
+
     /// Publish an admitted transaction to connected, idle ETH sessions.
     /// The returned count is the number of complete frame writes.
     pub(crate) fn broadcast(
