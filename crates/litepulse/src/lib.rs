@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod call;
+pub mod discover;
+pub mod exec;
 pub mod follow;
 pub mod head;
 pub mod peers;
@@ -11,12 +14,6 @@ mod schedule;
 
 pub use rpc::{reply, reply_with_head};
 
-mod discover {
-    //! Verified read sets for repeated calls.
-}
-mod exec {
-    //! PulseChain EVM execution and gas estimation.
-}
 mod per_head {
     //! Prepared responses for methods that need no state proof.
 }

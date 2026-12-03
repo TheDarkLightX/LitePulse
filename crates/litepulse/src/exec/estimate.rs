@@ -1,3 +1,13 @@
+//! Gas estimation from call trials and the caller's state-backed balance.
+
+use revm::context::TxEnv;
+use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
+use revm::database_interface::DBErrorMarker;
+use revm::primitives::{Address, KECCAK_EMPTY, TxKind, U256};
+use revm::{Database, DatabaseRef};
+
+use super::{Engine, EngineError, run_at};
+
 const TRANSFER_GAS: u64 = 21_000; // Shanghai intrinsic gas for an empty-calldata transfer.
 const CALL_STIPEND: u64 = 2_300; // Gas stipend used in the optimistic trial.
 const FORWARDING_DENOMINATOR: u128 = 64; // EIP-150 retains 1/64 in the caller.
@@ -6,21 +16,21 @@ const RELATIVE_TOLERANCE_DENOMINATOR: u128 = 200;
 const PADDING_DENOMINATOR: u64 = 5; // The RPC returns a 20% gas cushion.
 
 #[derive(Clone, Copy)]
-pub(crate) enum Affordability {
+enum Affordability {
     Unlimited,
     Limited(u64),
     InsufficientFunds,
 }
 
-pub(crate) struct EstimateLimits {
-    pub(crate) block_gas: u64,
-    pub(crate) rpc_cap: u64,
-    pub(crate) caller_gas: Option<u64>,
-    pub(crate) affordability: Affordability,
-    pub(crate) plain_transfer: bool,
+struct EstimateLimits {
+    block_gas: u64,
+    rpc_cap: u64,
+    caller_gas: Option<u64>,
+    affordability: Affordability,
+    plain_transfer: bool,
 }
 
-pub(crate) enum Trial {
+enum Trial {
     Success { charged: u64, pre_refund: u64 },
     Revert(Vec<u8>),
     GasTooLow,
@@ -30,7 +40,7 @@ pub(crate) enum Trial {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EstimateError<E> {
+pub enum EstimateError<E> {
     GasAllowance(u64),
     Revert(Vec<u8>),
     InsufficientFunds,
@@ -74,7 +84,7 @@ fn padded(gas: u64, balance_cap: u64) -> u64 {
         .min(balance_cap)
 }
 
-pub(crate) fn search<E>(
+fn search<E>(
     limits: EstimateLimits,
     mut simulate: impl FnMut(u64) -> Result<Trial, E>,
 ) -> Result<u64, EstimateError<E>> {
@@ -132,6 +142,141 @@ pub(crate) fn search<E>(
     }
 
     Ok(padded(bounds.upper, balance_cap))
+}
+
+/// One simulated trial of a gas estimate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Attempt {
+    pub gas: u64,
+    pub vm_entered: Option<bool>,
+    pub outcome: &'static str,
+    pub charged: Option<u64>,
+    pub pre_refund: Option<u64>,
+}
+
+fn balance_limit<D: DatabaseRef>(
+    database: &D,
+    caller: Address,
+    value: U256,
+    fee: u128,
+) -> Result<Affordability, D::Error> {
+    if fee == 0 {
+        return Ok(Affordability::Unlimited);
+    }
+    let balance = database
+        .basic_ref(caller)?
+        .map_or(U256::ZERO, |account| account.balance);
+    if balance <= value {
+        return Ok(Affordability::InsufficientFunds);
+    }
+    let allowed = (balance - value) / U256::from(fee);
+    Ok(Affordability::Limited(
+        allowed.try_into().unwrap_or(u64::MAX),
+    ))
+}
+
+fn trial<E: DBErrorMarker>(
+    result: Result<ExecutionResult, EVMError<E>>,
+    gas: u64,
+    last_success: &mut Option<ExecutionResult>,
+    observe: &mut impl FnMut(Attempt),
+) -> Result<Trial, EVMError<E>> {
+    let mut attempt = Attempt {
+        gas,
+        vm_entered: Some(result.is_ok()),
+        outcome: "refused",
+        charged: None,
+        pre_refund: None,
+    };
+    let trial = match result {
+        Ok(result) => {
+            let charged = result.tx_gas_used();
+            let pre_refund = result.gas().total_gas_spent();
+            attempt.charged = Some(charged);
+            attempt.pre_refund = Some(pre_refund);
+            let (label, trial) = match result {
+                ExecutionResult::Success { .. } => {
+                    *last_success = Some(result);
+                    (
+                        "success",
+                        Trial::Success {
+                            charged,
+                            pre_refund,
+                        },
+                    )
+                }
+                ExecutionResult::Revert { output, .. } => {
+                    ("revert", Trial::Revert(output.to_vec()))
+                }
+                ExecutionResult::Halt {
+                    reason: HaltReason::OutOfGas(_),
+                    ..
+                } => ("out_of_gas", Trial::GasTooLow),
+                ExecutionResult::Halt {
+                    reason: HaltReason::OutOfFunds,
+                    ..
+                } => ("insufficient_funds", Trial::InsufficientFunds),
+                ExecutionResult::Halt { reason, .. } => ("halt", Trial::Halt(reason.to_string())),
+            };
+            attempt.outcome = label;
+            Ok(trial)
+        }
+        Err(EVMError::Transaction(InvalidTransaction::CallGasCostMoreThanGasLimit { .. })) => {
+            attempt.outcome = "intrinsic_gas";
+            Ok(Trial::GasTooLow)
+        }
+        Err(EVMError::Transaction(InvalidTransaction::LackOfFundForMaxFee { .. })) => {
+            attempt.outcome = "insufficient_funds";
+            Ok(Trial::InsufficientFunds)
+        }
+        Err(error @ EVMError::Transaction(_)) => {
+            attempt.outcome = "invalid_transaction";
+            Ok(Trial::Invalid(error.to_string()))
+        }
+        Err(error) => {
+            attempt.vm_entered = None; // The database may have stopped execution before or after VM entry.
+            Err(error)
+        }
+    };
+    observe(attempt);
+    trial
+}
+
+pub fn run_estimate<D>(
+    evm: &mut Engine<D>,
+    tx: &TxEnv,
+    requested_gas: Option<u64>,
+    rpc_cap: u64,
+    mut observe: impl FnMut(Attempt),
+) -> Result<(u64, ExecutionResult), EstimateError<EngineError<D>>>
+where
+    D: Database + DatabaseRef<Error = <D as Database>::Error>,
+{
+    let database = &evm.ctx.journaled_state.database;
+    let missing_state = |key| EstimateError::Backend(EVMError::Database(key));
+    let affordability =
+        balance_limit(database, tx.caller, tx.value, tx.gas_price).map_err(missing_state)?;
+    let plain_transfer = match tx.kind {
+        TxKind::Call(address) if tx.data.is_empty() => database
+            .basic_ref(address)
+            .map_err(missing_state)?
+            .is_none_or(|account| account.code_hash == KECCAK_EMPTY),
+        _ => false,
+    };
+    let limits = EstimateLimits {
+        block_gas: evm.ctx.block.gas_limit,
+        rpc_cap,
+        caller_gas: requested_gas,
+        affordability,
+        plain_transfer,
+    };
+    let mut last_success = None;
+    let gas = search(limits, |gas| {
+        trial(run_at(evm, tx, gas), gas, &mut last_success, &mut observe)
+    })?;
+    let result = last_success
+        .ok_or_else(|| EstimateError::Execution("estimate has no successful trial".into()))?;
+    Ok((gas, result))
 }
 
 #[cfg(test)]

@@ -1252,6 +1252,7 @@ dependencies = [
  "litepulse-verify",
  "litepulse-wire",
  "rand_core 0.6.4",
+ "revm",
  "serde_json",
  "sha3 0.10.9",
 ]
@@ -1284,6 +1285,7 @@ name = "litepulse-exec-probe"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "litepulse",
  "litepulse-verify",
  "revm",
  "rustix",

@@ -13,6 +13,7 @@ discovery-cpu = ["dep:rustix"]
 
 [dependencies]
 allocation-counter = { version = "=0.8.1", optional = true }
+litepulse = { path = "../litepulse" }
 litepulse-verify = { path = "../litepulse-verify" }
 revm = { version = "=43.0.3", default-features = false, features = ["optional_no_base_fee", "optional_eip3607", "optional_block_gas_limit"] }
 rustix = { version = "=0.38.44", features = ["time"], optional = true }

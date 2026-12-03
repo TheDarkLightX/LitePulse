@@ -4,6 +4,7 @@ use litepulse_verify::state::{Address, Word, parse_storage_key};
 use serde_json::{Value, json};
 
 use crate::{
+    call::{self, DEFAULT_GAS_CAP},
     head::{BlockSelector, HeaderWindow, ResolveError},
     serve::{Request, Response},
 };
@@ -33,7 +34,9 @@ pub fn reply_with_head(
                     "eth_getBalance"
                     | "eth_getTransactionCount"
                     | "eth_getCode"
-                    | "eth_getStorageAt" => {
+                    | "eth_getStorageAt"
+                    | "eth_call"
+                    | "eth_estimateGas" => {
                         state_request = true;
                         match state(head, method, value.get("params")) {
                             Err(cause) => error(id, cause.code(), cause.to_string()),
@@ -69,6 +72,7 @@ fn error(id: &Value, code: i32, message: String) -> Value {
 #[derive(Debug)]
 enum StateError {
     InvalidParams,
+    Call(call::Error),
     Resolve(ResolveError),
     WindowUnavailable,
     RootUnavailable,
@@ -78,6 +82,7 @@ impl StateError {
     fn code(&self) -> i32 {
         match self {
             Self::InvalidParams => -32602,
+            Self::Call(error) => error.code(),
             Self::Resolve(error) => error.code(),
             Self::WindowUnavailable | Self::RootUnavailable => -32000,
         }
@@ -88,6 +93,7 @@ impl fmt::Display for StateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidParams => formatter.write_str("invalid state request parameters"),
+            Self::Call(error) => error.fmt(formatter),
             Self::Resolve(error) => error.fmt(formatter),
             Self::WindowUnavailable => formatter.write_str("header window unavailable"),
             Self::RootUnavailable => formatter.write_str("verified state root unavailable"),
@@ -100,8 +106,23 @@ fn state(
     method: &str,
     params: Option<&Value>,
 ) -> Result<String, StateError> {
-    let (_address, _slot, selector) =
-        state_params(method, params).ok_or(StateError::InvalidParams)?;
+    let selector = match method {
+        "eth_call" | "eth_estimateGas" => {
+            let method = if method == "eth_call" {
+                call::Method::Call
+            } else {
+                call::Method::Estimate
+            };
+            call::parse(method, params, DEFAULT_GAS_CAP)
+                .map_err(StateError::Call)?
+                .selector
+        }
+        _ => {
+            state_params(method, params)
+                .ok_or(StateError::InvalidParams)?
+                .2
+        }
+    };
     let head = head.ok_or(StateError::Resolve(ResolveError::NoHead))?;
     let _pinned = head
         .read()
@@ -136,7 +157,7 @@ fn state_params(
     ))
 }
 
-fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+pub(crate) fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     let value = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))?;
@@ -145,7 +166,7 @@ fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     Some(output)
 }
 
-fn block_selector(value: &Value) -> Option<BlockSelector> {
+pub(crate) fn block_selector(value: &Value) -> Option<BlockSelector> {
     if let Some(token) = value.as_str() {
         return Some(match token {
             "latest" => BlockSelector::Latest,
