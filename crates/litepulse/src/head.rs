@@ -1,6 +1,8 @@
 //! Headers authenticated by the consensus node or by links from those headers.
 
 mod beacon;
+#[cfg(test)]
+mod captured_history;
 
 pub use beacon::{BEACON_DEADLINE, Beacon, BeaconError, HeadEvents};
 
@@ -145,6 +147,19 @@ impl Header {
     pub fn state_root(&self) -> Digest {
         self.state_root
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
+    let fields = rlp::decode(wire)
+        .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
+        .items()
+        .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
+    Ok(Arc::new(Header::check(
+        wire,
+        hash,
+        uint_field(fields, NUMBER_FIELD)?,
+    )?))
 }
 
 fn uint_field(mut fields: rlp::Items<'_>, position: usize) -> Result<u64, HeaderError> {

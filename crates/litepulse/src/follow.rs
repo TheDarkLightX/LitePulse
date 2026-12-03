@@ -53,6 +53,10 @@ impl Follower {
     }
 
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
+        self.run_with(|_| {})
+    }
+
+    pub fn run_with(&self, prepare: impl Fn(&Self)) -> Result<(), Box<dyn Error>> {
         let beacon = self.beacon.clone();
         let (wake, events) = mpsc::sync_channel(EVENT_QUEUE);
         thread::Builder::new()
@@ -62,6 +66,7 @@ impl Follower {
             if let Err(error) = self.tick() {
                 eprintln!("LitePulse head update: {error:?}");
             }
+            prepare(self);
             if let Err(mpsc::RecvTimeoutError::Disconnected) = events.recv_timeout(POLL_INTERVAL) {
                 thread::sleep(POLL_INTERVAL);
             }

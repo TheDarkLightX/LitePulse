@@ -11,6 +11,7 @@ use std::{
 };
 
 use litepulse::{
+    Rpc,
     follow::Follower,
     head::{Beacon, HeaderWindow, WindowConfig},
     peers::PeerPool,
@@ -83,13 +84,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let listener = TcpListener::bind(settings.address)?;
+    let rpc = Arc::new(Rpc::default());
     let follower = if let Some(follower) = settings.follower {
         let follower = Arc::new(follower);
         let task = Arc::clone(&follower);
+        let prepare = Arc::clone(&rpc);
         thread::Builder::new()
             .name("litepulse-head".to_owned())
             .spawn(move || {
-                if let Err(error) = task.run() {
+                if let Err(error) = task.run_with(|follower| prepare.prepare(follower)) {
                     eprintln!("LitePulse follower: {error}");
                 }
             })?;
@@ -101,10 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for stream in listener.incoming() {
         if let Err(error) = stream.map_err(|error| error.into()).and_then(|stream| {
             litepulse::serve::connection(stream, |request| {
-                Ok(litepulse::reply_with_head(
-                    request,
-                    follower.as_ref().map(|follower| follower.window()),
-                )?)
+                Ok(rpc.reply(request, follower.as_deref())?)
             })
         }) {
             eprintln!("LitePulse HTTP connection: {error}");

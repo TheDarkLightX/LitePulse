@@ -5,9 +5,36 @@ use serde_json::{Value, json};
 
 use crate::{
     call::{self, DEFAULT_GAS_CAP},
+    follow::Follower,
     head::{BlockSelector, HeaderWindow, ResolveError},
+    per_head::{Context, History},
     serve::{Request, Response},
 };
+
+#[derive(Default)]
+pub struct Rpc {
+    history: History,
+}
+
+impl Rpc {
+    pub fn prepare(&self, follower: &Follower) {
+        self.history.prepare(follower);
+    }
+
+    pub fn reply(
+        &self,
+        request: Request<'_>,
+        follower: Option<&Follower>,
+    ) -> serde_json::Result<Response> {
+        self.respond(
+            request,
+            follower.map(|follower| Context {
+                window: follower.window(),
+                peers: Some(follower.peers()),
+            }),
+        )
+    }
+}
 
 pub fn reply(request: Request<'_>) -> serde_json::Result<Response> {
     reply_with_head(request, None)
@@ -17,52 +44,75 @@ pub fn reply_with_head(
     request: Request<'_>,
     head: Option<&RwLock<HeaderWindow>>,
 ) -> serde_json::Result<Response> {
-    if request.method != "POST" || request.target != "/" {
-        return Ok(Response {
-            status: "404 Not Found",
-            body: Vec::new(),
-            headers: Vec::new(),
-        });
-    }
-    let mut state_request = false;
-    let message = match serde_json::from_slice::<Value>(request.body) {
-        Err(_) => error(&Value::Null, -32700, "parse error".to_owned()),
-        Ok(value) => match value.get("method").and_then(Value::as_str) {
-            Some(method) if value.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => {
-                let id = value.get("id").unwrap_or(&Value::Null);
-                match method {
-                    "eth_getBalance"
-                    | "eth_getTransactionCount"
-                    | "eth_getCode"
-                    | "eth_getStorageAt"
-                    | "eth_call"
-                    | "eth_estimateGas" => {
-                        state_request = true;
-                        match state(head, method, value.get("params")) {
-                            Err(cause) => error(id, cause.code(), cause.to_string()),
-                            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+    Rpc::default().respond(
+        request,
+        head.map(|window| Context {
+            window,
+            peers: None,
+        }),
+    )
+}
+
+impl Rpc {
+    fn respond(
+        &self,
+        request: Request<'_>,
+        context: Option<Context<'_>>,
+    ) -> serde_json::Result<Response> {
+        if request.method != "POST" || request.target != "/" {
+            return Ok(Response {
+                status: "404 Not Found",
+                body: Vec::new(),
+                headers: Vec::new(),
+            });
+        }
+        let mut state_request = false;
+        let message = match serde_json::from_slice::<Value>(request.body) {
+            Err(_) => error(&Value::Null, -32700, "parse error".to_owned()),
+            Ok(value) => match value.get("method").and_then(Value::as_str) {
+                Some(method) if value.get("jsonrpc").and_then(Value::as_str) == Some("2.0") => {
+                    let id = value.get("id").unwrap_or(&Value::Null);
+                    match method {
+                        "eth_getBalance"
+                        | "eth_getTransactionCount"
+                        | "eth_getCode"
+                        | "eth_getStorageAt"
+                        | "eth_call"
+                        | "eth_estimateGas" => {
+                            state_request = true;
+                            match state(context.map(|ctx| ctx.window), method, value.get("params"))
+                            {
+                                Err(cause) => error(id, cause.code(), cause.to_string()),
+                                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                            }
                         }
+                        _ => match self.history.answer(context, method, value.get("params")) {
+                            Some(Ok(result)) => {
+                                json!({"jsonrpc": "2.0", "id": id, "result": result})
+                            }
+                            Some(Err(cause)) => error(id, cause.code(), cause.to_string()),
+                            None => error(
+                                id,
+                                -32601,
+                                format!("the method {method} does not exist/is not available"),
+                            ),
+                        },
                     }
-                    _ => error(
-                        id,
-                        -32601,
-                        format!("the method {method} does not exist/is not available"),
-                    ),
                 }
-            }
-            _ => error(&Value::Null, -32600, "invalid request".to_owned()),
-        },
-    };
-    let mut response = Response::json(serde_json::to_vec(&message)?);
-    if state_request {
-        // Requests currently refuse before the state transport. The reader's
-        // WaveCounts supplies the same fields once the root issuer is wired.
-        response.headers.extend([
-            ("x-litepulse-round-trips", "0".to_owned()),
-            ("x-litepulse-peer-exchanges", "0".to_owned()),
-        ]);
+                _ => error(&Value::Null, -32600, "invalid request".to_owned()),
+            },
+        };
+        let mut response = Response::json(serde_json::to_vec(&message)?);
+        if state_request {
+            // Requests currently refuse before the state transport. The reader's
+            // WaveCounts supplies the same fields once the root issuer is wired.
+            response.headers.extend([
+                ("x-litepulse-round-trips", "0".to_owned()),
+                ("x-litepulse-peer-exchanges", "0".to_owned()),
+            ]);
+        }
+        Ok(response)
     }
-    Ok(response)
 }
 
 fn error(id: &Value, code: i32, message: String) -> Value {
@@ -197,7 +247,7 @@ pub(crate) fn block_selector(value: &Value) -> Option<BlockSelector> {
     }
 }
 
-fn block_number(token: &str) -> Option<u64> {
+pub(crate) fn block_number(token: &str) -> Option<u64> {
     let token = token
         .strip_prefix("0x")
         .or_else(|| token.strip_prefix("0X"))?;

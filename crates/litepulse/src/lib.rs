@@ -3,17 +3,19 @@
 pub mod call;
 pub mod discover;
 pub mod exec;
+pub mod fees;
 pub mod follow;
 pub mod head;
+pub mod history;
 pub mod peers;
 pub mod read;
+pub mod receipts;
 pub mod serve;
+pub mod transaction;
 
 mod rpc;
 mod schedule;
 
-pub use rpc::{reply, reply_with_head};
+pub use rpc::{Rpc, reply, reply_with_head};
 
-mod per_head {
-    //! Prepared responses for methods that need no state proof.
-}
+mod per_head;
