@@ -6,11 +6,7 @@ mod captured_history;
 
 pub use beacon::{BEACON_DEADLINE, Beacon, BeaconError, HeadEvents};
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt,
-    sync::Arc,
-};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use litepulse_verify::{
     consensus::{AuthenticatedHead, HeadAuthority, TrustedHeader, TrustedRoot},
@@ -20,7 +16,10 @@ use litepulse_verify::{
 use litepulse_wire::chain::Head as WireHead;
 use sha3::{Digest as _, Keccak256};
 
-use crate::read::Keccak;
+use crate::{
+    read::Keccak,
+    retention::{Budget, Index, Lease, Usage, shared_bytes},
+};
 
 // README.md:457 and pulselite/internal/config/config.go:112–115 give these defaults.
 const HEADERS_WINDOW: u64 = 8192;
@@ -108,6 +107,7 @@ pub struct Header {
     parent_hash: Digest,
     state_root: Digest,
     trust: Option<TrustedLink>,
+    lease: Option<Lease>,
 }
 
 impl fmt::Debug for Header {
@@ -146,6 +146,7 @@ impl Header {
             parent_hash: decoded.parent_hash(),
             state_root: decoded.state_root(),
             trust: None,
+            lease: None,
         })
     }
 
@@ -158,6 +159,7 @@ impl Header {
             parent_hash: trust.header.parent_hash(),
             state_root: trust.header.state_root().digest(),
             trust: Some(trust),
+            lease: None,
         })
     }
 
@@ -176,6 +178,22 @@ impl Header {
                 header: parent,
             },
         )
+    }
+
+    fn reserve(&mut self, budget: Option<&Arc<Budget>>) -> Result<(), HeaderError> {
+        if let Some(budget) = budget {
+            // Each ancestor conservatively pays for the shared nomination.
+            let nomination = self
+                .trust
+                .as_ref()
+                .map_or(0, |_| shared_bytes::<AuthenticatedHead<Keccak>>());
+            let bytes = shared_bytes::<Self>()
+                .checked_add(self.wire.len())
+                .and_then(|bytes| bytes.checked_add(nomination))
+                .ok_or(HeaderError::Capacity)?;
+            self.lease = Some(budget.reserve(bytes).ok_or(HeaderError::Capacity)?);
+        }
+        Ok(())
     }
 
     pub fn wire(&self) -> &[u8] {
@@ -278,6 +296,7 @@ pub enum HeaderError {
     StaleBackfill,
     OutsideWindow,
     Allocation,
+    Capacity,
 }
 
 impl fmt::Display for HeaderError {
@@ -294,6 +313,7 @@ impl fmt::Display for HeaderError {
             }
             Self::OutsideWindow => f.write_str("backfill extends outside the header window"),
             Self::Allocation => f.write_str("could not allocate header batch"),
+            Self::Capacity => f.write_str("header cache byte limit"),
         }
     }
 }
@@ -370,8 +390,9 @@ impl std::error::Error for ResolveError {}
 pub struct HeaderWindow {
     authority: Option<HeadAuthority<Keccak>>,
     config: WindowConfig,
-    canonical: BTreeMap<u64, Digest>,
-    headers: HashMap<Digest, Arc<Header>>,
+    canonical: Index<u64, Digest>,
+    headers: Index<Digest, Arc<Header>>,
+    budget: Option<Arc<Budget>>,
     safe: Option<Digest>,
     finalized: Option<Digest>,
 }
@@ -386,8 +407,9 @@ impl HeaderWindow {
         Ok(Self {
             authority: None,
             config,
-            canonical: BTreeMap::new(),
-            headers: HashMap::new(),
+            canonical: Index::default(),
+            headers: Index::default(),
+            budget: None,
             safe: None,
             finalized: None,
         })
@@ -404,6 +426,44 @@ impl HeaderWindow {
         })
     }
 
+    /// Set the byte ceiling before admitting any headers.
+    pub fn with_byte_cap(mut self, cap: NonZeroUsize) -> Result<Self, HeaderError> {
+        if self.budget.is_some() || self.headers.first_key_value().is_some() {
+            return Err(HeaderError::Capacity);
+        }
+        let budget = Budget::new(cap.get());
+        let count = usize::try_from(self.config.headers)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or(HeaderError::Capacity)?;
+        // The canonical chain has one slot per height including the current head.
+        self.canonical = Index::default();
+        self.canonical
+            .reserve(count, Some(&budget))
+            .ok_or(HeaderError::Capacity)?;
+        self.budget = Some(budget);
+        Ok(self)
+    }
+
+    pub fn retention_usage(&self) -> Option<Usage> {
+        self.budget.as_ref().map(|budget| budget.usage())
+    }
+
+    fn reserve_canonical(&mut self, additional: usize) -> Result<(), HeaderError> {
+        if self.budget.is_none() {
+            self.canonical
+                .reserve(additional, None)
+                .ok_or(HeaderError::Allocation)?;
+        }
+        Ok(())
+    }
+
+    fn reserve_index(&mut self, additional: usize) -> Result<(), HeaderError> {
+        self.headers
+            .reserve(additional, self.budget.as_ref())
+            .ok_or(HeaderError::Capacity)
+    }
+
     fn check_claim(&mut self, claim: &HeadClaim, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
         if let Some(stored) = self.headers.get(&claim.hash)
             && stored.wire() == wire
@@ -411,7 +471,7 @@ impl HeaderWindow {
             claim.check_metadata(stored)?;
             return Ok(Arc::clone(stored));
         }
-        let header = match &mut self.authority {
+        let mut header = match &mut self.authority {
             Some(authority) => {
                 let nomination = Arc::new(authority.authenticate(claim.hash));
                 let header = TrustedHeader::from_head(&nomination, wire).map_err(kernel_error)?;
@@ -420,6 +480,7 @@ impl HeaderWindow {
             None => Header::check(wire, claim.hash, claim.number)?,
         };
         claim.check_metadata(&header)?;
+        header.reserve(self.budget.as_ref())?;
         Ok(Arc::new(header))
     }
 
@@ -428,7 +489,18 @@ impl HeaderWindow {
     }
 
     pub(crate) fn canonical_hashes_from(&self, floor: u64) -> impl Iterator<Item = &Digest> {
-        self.canonical.range(floor..).map(|(_, hash)| hash)
+        self.canonical.from(&floor).map(|(_, hash)| hash)
+    }
+
+    pub(crate) fn canonical_hashes_through(
+        &self,
+        floor: u64,
+        tip: u64,
+    ) -> impl Iterator<Item = &Digest> {
+        self.canonical
+            .from(&floor)
+            .take_while(move |(number, _)| *number <= tip)
+            .map(|(_, hash)| hash)
     }
 
     /// Publish a consensus-named head. Earlier canonical headers beyond a gap
@@ -459,16 +531,15 @@ impl HeaderWindow {
             }
             header = parent;
         };
-        if let Some(shared) = shared {
-            if let Some(first_replaced) = shared.checked_add(1) {
-                self.canonical.split_off(&first_replaced);
-            }
-        } else {
-            self.canonical.clear();
-        }
-        for header in path {
-            self.canonical.insert(header.number, header.hash);
-            self.headers.insert(header.hash, header);
+        self.reserve_canonical(path.len())?;
+        let incoming_new = self.headers.get(&incoming.hash).is_none();
+        self.reserve_index(usize::from(incoming_new))?;
+        self.canonical.retain(|number, _| {
+            *number >= bottom && shared.is_some_and(|shared| *number <= shared)
+        });
+        for header in path.into_iter().rev() {
+            self.canonical.insert_reserved(header.number, header.hash);
+            self.headers.insert_reserved(header.hash, header);
         }
         self.prune(incoming.number);
         if self.safe.is_some_and(|hash| {
@@ -511,7 +582,9 @@ impl HeaderWindow {
     fn observe_safe(&mut self, claim: &HeadClaim, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
         let header = self.check_claim(claim, wire)?;
         self.check_ptr_age(&header)?;
-        self.headers.insert(header.hash, Arc::clone(&header));
+        self.reserve_index(usize::from(self.headers.get(&header.hash).is_none()))?;
+        self.headers
+            .insert_reserved(header.hash, Arc::clone(&header));
         self.safe = Some(header.hash);
         Ok(header)
     }
@@ -529,7 +602,9 @@ impl HeaderWindow {
         {
             return Ok(Arc::clone(existing));
         }
-        self.headers.insert(header.hash, Arc::clone(&header));
+        self.reserve_index(usize::from(self.headers.get(&header.hash).is_none()))?;
+        self.headers
+            .insert_reserved(header.hash, Arc::clone(&header));
         self.finalized = Some(header.hash);
         Ok(header)
     }
@@ -595,19 +670,27 @@ impl HeaderWindow {
 
     /// Extend the canonical chain with a whole checked batch, or leave it as it was.
     pub fn backfill_from(&mut self, child: &Header, wires: &[&[u8]]) -> Result<usize, HeaderError> {
-        let headers = self.check_backfill(child, wires)?;
+        let mut headers = self.check_backfill(child, wires)?;
         let count = headers.len();
-        for header in headers {
-            self.canonical.insert(header.number, header.hash);
-            self.headers.insert(header.hash, header);
+        self.reserve_canonical(count)?;
+        for header in &mut headers {
+            Arc::get_mut(header)
+                .expect("checked backfill has no published owners")
+                .reserve(self.budget.as_ref())?;
+        }
+        let additions = headers
+            .iter()
+            .filter(|header| self.headers.get(&header.hash).is_none())
+            .count();
+        self.reserve_index(additions)?;
+        for header in headers.into_iter().rev() {
+            self.canonical.insert_reserved(header.number, header.hash);
+            self.headers.insert_reserved(header.hash, header);
         }
         Ok(count)
     }
 
     fn prune(&mut self, head: u64) {
-        self.canonical = self
-            .canonical
-            .split_off(&head.saturating_sub(self.config.headers));
         self.headers.retain(|hash, header| {
             let age = head.saturating_sub(header.number);
             let canonical = self.canonical.get(&header.number) == Some(hash);
@@ -748,6 +831,56 @@ mod tests {
             hash,
             require_canonical,
         }
+    }
+
+    #[test]
+    fn head_and_backfill_refusal_keep_the_previous_chain() {
+        let config = WindowConfig::default();
+        let canonical = (config.headers as usize + 1) * size_of::<(u64, Digest)>();
+        let (parent, parent_wire) = fixture([0; 32], 0, 1);
+        let (head, head_wire) = fixture(parent.hash, 1, 1);
+        let cap = canonical
+            + head_wire.len()
+            + shared_bytes::<Header>()
+            + size_of::<(Digest, Arc<Header>)>();
+        let mut window = HeaderWindow::new(config)
+            .unwrap()
+            .with_byte_cap(NonZeroUsize::new(cap).unwrap())
+            .unwrap();
+        let current = window.observe_head(&head, &head_wire).unwrap();
+        assert_eq!(window.retention_usage().unwrap().bytes, cap);
+        assert_eq!(
+            window.backfill_from(&current, &[&parent_wire]),
+            Err(HeaderError::Capacity)
+        );
+        let (next, next_wire) = fixture(head.hash, 2, 1);
+        assert_eq!(
+            window.observe_head(&next, &next_wire),
+            Err(HeaderError::Capacity)
+        );
+        assert_eq!(
+            window.resolve(BlockSelector::Latest).unwrap().hash(),
+            head.hash
+        );
+        assert!(window.resolve(BlockSelector::Number(0)).is_err());
+        assert_eq!(window.retention_usage().unwrap().bytes, cap);
+    }
+
+    #[test]
+    fn a_header_stays_charged_while_a_reader_pins_it() {
+        let window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let (claim, wire) = fixture([0; 32], 0, 1);
+        let budget = Budget::new(shared_bytes::<Header>() + wire.len());
+        let mut header = Header::check(&wire, claim.hash, claim.number).unwrap();
+        header.reserve(Some(&budget)).unwrap();
+        let reader = Arc::new(header);
+        let mut index = window.headers;
+        index.reserve(1, None).unwrap();
+        index.insert_reserved(claim.hash, Arc::clone(&reader));
+        index.retain(|_, _| false);
+        assert_eq!(budget.usage().bytes, budget.usage().cap);
+        drop(reader);
+        assert_eq!(budget.usage().bytes, 0);
     }
 
     #[test]

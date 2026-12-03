@@ -17,6 +17,8 @@ pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 // lines and trailers by a 4 KiB buffer and bound excess framing/extensions.
 const CHUNK_LINE_LIMIT: usize = 4096;
 const TRAILER_LIMIT: usize = 4096;
+// Hold one upstream-sized trailer section in the fixed transport read-ahead buffer.
+pub(crate) const HTTP_READ_BUFFER_BYTES: usize = TRAILER_LIMIT;
 const CHUNK_OVERHEAD_LIMIT: usize = 16 * 1024;
 const CHUNK_OVERHEAD_ALLOWANCE: usize = 16;
 const CHUNK_OVERHEAD_PER_BYTE: usize = 2;
@@ -202,7 +204,7 @@ pub(crate) fn connection_with_lifecycle(
         timed_read: false,
     };
     serve(
-        &mut BufReader::new(socket),
+        &mut BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, socket),
         Socket::set_header_deadline,
         lifecycle,
         handler,
@@ -215,11 +217,11 @@ fn serve<T: Read + Write>(
     mut lifecycle: impl FnMut(RequestPhase) -> bool,
     mut handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut header = Vec::new();
-    let mut body = Vec::new();
-    let mut chunk_line = Vec::new();
-    let mut output = Vec::new();
     loop {
+        let mut header = Vec::new();
+        let mut body = Vec::new();
+        let mut chunk_line = Vec::new();
+        let mut output = Vec::new();
         let deadline = Instant::now()
             .checked_add(HEADER_DEADLINE)
             .ok_or_else(|| io::Error::other("header deadline out of range"))?;
@@ -261,6 +263,7 @@ fn serve<T: Read + Write>(
             close,
             send_body,
         )?;
+        drop((header, body, chunk_line, output));
         if close || !lifecycle(RequestPhase::Idle) {
             return Ok(());
         }
@@ -692,6 +695,48 @@ mod tests {
             input: Cursor::new(bytes.to_vec()),
             output: Vec::new(),
         })
+    }
+
+    #[test]
+    fn fixed_read_buffer_keeps_pipeline_after_larger_request_scratch_is_dropped() {
+        let large = vec![b'x'; HTTP_READ_BUFFER_BYTES * 2];
+        let mut input = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            large.len()
+        ).into_bytes();
+        input.extend_from_slice(&large);
+        input.extend_from_slice(
+            b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let mut reader = BufReader::with_capacity(
+            HTTP_READ_BUFFER_BYTES,
+            MemoryStream {
+                input: Cursor::new(input),
+                output: Vec::new(),
+            },
+        );
+        let mut bodies = [&large[..], &[][..]].into_iter();
+        let mut idles = 0;
+        serve(
+            &mut reader,
+            |_, _| {},
+            |phase| {
+                if matches!(phase, RequestPhase::Idle) {
+                    idles += 1;
+                }
+                true
+            },
+            |request| {
+                assert_eq!(request.body, bodies.next().unwrap());
+                Ok(Response::json(b"ok".to_vec()))
+            },
+        )
+        .unwrap();
+        assert!(bodies.next().is_none());
+        assert_eq!(idles, 1);
+        assert_eq!(reader.capacity(), HTTP_READ_BUFFER_BYTES);
+        let output = std::str::from_utf8(&reader.get_ref().output).unwrap();
+        assert_eq!(output.matches("HTTP/1.1 200 OK").count(), 2);
     }
 
     #[test]

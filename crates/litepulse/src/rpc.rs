@@ -32,6 +32,16 @@ pub struct Rpc {
     state: Option<StateRpc>,
 }
 
+/// Positive caller budgets for the service's verified caches.
+pub struct CacheLimits {
+    pub state_entries: NonZeroUsize,
+    pub state_bytes: NonZeroUsize,
+    pub code_bytes: NonZeroUsize,
+    pub read_set_bytes: NonZeroUsize,
+    pub body_bytes: NonZeroUsize,
+    pub receipt_bytes: NonZeroUsize,
+}
+
 struct StateRpc {
     reader: Reader,
     calls: Calls,
@@ -50,6 +60,48 @@ impl Rpc {
             }),
             ..Self::default()
         })
+    }
+
+    pub fn with_cache_limits(limits: CacheLimits) -> Result<Self, discover::ConfigError> {
+        Ok(Self {
+            history: History::with_byte_caps(limits.body_bytes, limits.receipt_bytes),
+            state: Some(StateRpc {
+                reader: Reader::with_byte_caps(
+                    limits.state_entries,
+                    limits.state_bytes,
+                    limits.code_bytes,
+                ),
+                calls: Calls::new(limits.read_set_bytes)?,
+            }),
+        })
+    }
+
+    pub fn retention_usage(&self) -> impl Iterator<Item = (&'static str, crate::retention::Usage)> {
+        fn usage(value: crate::CacheUsage) -> Option<crate::retention::Usage> {
+            Some(crate::retention::Usage {
+                bytes: value.bytes,
+                cap: value.cap?.get(),
+            })
+        }
+
+        let state = self
+            .state
+            .as_ref()
+            .and_then(|state| state.reader.cache_usage().ok());
+        let read_sets = self
+            .state
+            .as_ref()
+            .and_then(|state| state.calls.cache_usage());
+        let history = self.history.retention_usage();
+        [
+            ("state", state.and_then(|value| usage(value.arena))),
+            ("code", state.and_then(|value| value.code).and_then(usage)),
+            ("completedReads", read_sets.and_then(usage)),
+            ("bodies", history.map(|(body, _)| body)),
+            ("receipts", history.map(|(_, receipt)| receipt)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
     }
 
     pub fn prepare(&self, follower: &Follower) {

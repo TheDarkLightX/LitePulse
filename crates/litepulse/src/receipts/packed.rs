@@ -81,7 +81,6 @@ impl PackedReceipts {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn backing_bytes(&self) -> usize {
         self.arena.len() + size_of_val(self.ends.as_ref())
     }

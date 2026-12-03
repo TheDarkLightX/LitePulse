@@ -299,6 +299,15 @@ impl VerifiedBody {
         &self.header
     }
 
+    pub(crate) fn backing_bytes(&self) -> usize {
+        // Vec allocations have a representable layout. Include spare slots.
+        self.transactions.capacity() * size_of::<Box<[u8]>>()
+            + self.transactions.iter().map(|tx| tx.len()).sum::<usize>()
+            + self.withdrawals.as_ref().map_or(0, |withdrawals| {
+                withdrawals.capacity() * size_of::<Withdrawal>()
+            })
+    }
+
     /// Exact consensus envelopes, in their committed order.
     pub fn transactions(&self) -> &[Box<[u8]>] {
         &self.transactions
@@ -480,12 +489,20 @@ fn list_size(payload: usize) -> Result<usize, Error> {
 }
 
 #[cfg(test)]
+pub(crate) fn empty_body_fixture() -> Arc<VerifiedBody> {
+    let empty = [0xc0];
+    let wire = tests::fixture_header(&[], &empty, None);
+    let header = crate::head::fixture_header(Keccak.hash(&wire), &wire).unwrap();
+    Arc::new(VerifiedBody::check(header, &tests::list(&[&empty, &empty])).unwrap())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use litepulse_verify::ordered;
     use litepulse_wire::rlp::{encode_bytes, encode_list, encode_uint};
 
-    fn list(fields: &[&[u8]]) -> Vec<u8> {
+    pub(super) fn list(fields: &[&[u8]]) -> Vec<u8> {
         let mut wire = Vec::new();
         encode_list(&mut wire, &fields.concat());
         wire
@@ -497,7 +514,7 @@ mod tests {
         wire
     }
 
-    fn fixture_header(
+    pub(super) fn fixture_header(
         transactions: &[&[u8]],
         ommers: &[u8],
         withdrawals: Option<&[&[u8]]>,

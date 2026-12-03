@@ -49,6 +49,10 @@ impl Follower {
         &self.window
     }
 
+    pub fn header_retention(&self) -> Option<crate::retention::Usage> {
+        self.window.read().ok()?.retention_usage()
+    }
+
     pub fn peers(&self) -> &PeerPool {
         &self.peers
     }
@@ -216,8 +220,14 @@ impl Follower {
             if count == 0 || count > amount {
                 return Err(FetchError::Count);
             }
-            accept(&headers)
-        })?)
+            match accept(&headers) {
+                // A checked response can exceed the local retention budget.
+                // Keep the peer session available for other requests.
+                Err(error @ FetchError::Header(HeaderError::Capacity)) => Ok(Err(error)),
+                Ok(value) => Ok(Ok(value)),
+                Err(error) => Err(error),
+            }
+        })??)
     }
 }
 

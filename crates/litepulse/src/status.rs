@@ -119,7 +119,7 @@ struct SyncSample {
 #[derive(Default)]
 struct BeaconObservation {
     sample: Option<SyncSample>,
-    error: Option<String>,
+    error: Option<Box<str>>,
     down_since: Option<Instant>,
     last_slot: Option<(u64, Instant)>,
 }
@@ -127,7 +127,7 @@ struct BeaconObservation {
 #[derive(Default)]
 struct Consensus {
     sample: Option<SyncSample>,
-    error: Option<String>,
+    error: Option<Box<str>>,
     down: Duration,
     stalled: Duration,
 }
@@ -231,11 +231,24 @@ impl Status {
                 }
                 Err(error) => {
                     state.sample = None;
-                    state.error = Some(error.to_string());
+                    let mut message = error.to_string();
+                    let end =
+                        message.floor_char_boundary(beacon.response_limit().min(message.len()));
+                    message.truncate(end);
+                    state.error = Some(message.into_boxed_str());
                     state.down_since.get_or_insert(now);
                 }
             }
         }
+    }
+
+    pub fn diagnostic_retention(&self, beacon: &Beacon) -> crate::retention::Usage {
+        // Diagnostics share the endpoint's positive caller-supplied input bound.
+        let cap = beacon.response_limit();
+        let bytes = self.beacon.lock().map_or(cap, |state| {
+            state.error.as_ref().map_or(0, |error| error.len())
+        });
+        crate::retention::Usage { bytes, cap }
     }
 
     /// Count one public HTTP RPC request, including a whole JSON-RPC batch.

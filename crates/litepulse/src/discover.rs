@@ -1,7 +1,7 @@
 //! Discover the reads that a call needs and remember them for its next execution.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fmt,
     num::NonZeroUsize,
     sync::{Arc, Mutex},
@@ -10,6 +10,11 @@ use std::{
 use litepulse_verify::{
     state::{Address, Word},
     trie::Digest,
+};
+
+use crate::{
+    CacheUsage,
+    retained_index::{Index, ReserveError, Retained, arc_backing},
 };
 
 // Incumbent --exec.max-rounds default and minimum, pulselite/internal/config/config.go:122,217.
@@ -111,32 +116,35 @@ impl<E: std::error::Error + 'static, F: std::error::Error + 'static> std::error:
     }
 }
 
-struct Remembered {
-    keys: Arc<[ReadKey]>,
-    bytes: usize,
+type Remembered = Arc<Box<[ReadKey]>>;
+
+impl Retained for Remembered {
+    fn bytes(&self) -> usize {
+        arc_backing::<Box<[ReadKey]>>() + size_of_val(self.as_ref().as_ref())
+    }
+
+    fn uniquely_owned(&mut self) -> bool {
+        Arc::get_mut(self).is_some()
+    }
 }
 
+#[cfg(test)]
 fn entry_bytes(keys: usize) -> Option<usize> {
-    keys.checked_mul(size_of::<ReadKey>())?
-        .checked_add(size_of::<(Digest, Remembered)>())
-}
-
-#[derive(Default)]
-struct Memory {
-    entries: HashMap<Digest, Remembered>,
-    bytes: usize,
+    let payload = keys.checked_mul(size_of::<ReadKey>())?;
+    payload.checked_add(Index::<Digest, Remembered>::entry_bytes(arc_backing::<
+        Box<[ReadKey]>,
+    >()))
 }
 
 pub struct Discovery {
     max_rounds: usize,
     budget: NonZeroUsize,
-    memory: Mutex<Memory>,
+    memory: Mutex<Index<Digest, Remembered>>,
 }
 
 impl Discovery {
-    /// The budget counts retained call identities, entry records and read keys by
-    /// their in-memory type widths. Map allocation overhead and in-flight copies
-    /// of an evicted hint fall outside the retained payload budget.
+    /// Charge requested identity-index backing and read-set allocations,
+    /// including a retired hint until active users release it.
     pub fn new(budget: NonZeroUsize, max_rounds: usize) -> Result<Self, ConfigError> {
         if max_rounds < MIN_ROUNDS {
             return Err(ConfigError);
@@ -144,17 +152,21 @@ impl Discovery {
         Ok(Self {
             max_rounds,
             budget,
-            memory: Mutex::new(Memory::default()),
+            memory: Mutex::new(Index::new()),
         })
     }
 
-    fn remembered(&self, call: Digest) -> Option<Arc<[ReadKey]>> {
-        self.memory
-            .lock()
-            .ok()?
-            .entries
-            .get(&call)
-            .map(|entry| Arc::clone(&entry.keys))
+    pub fn cache_usage(&self) -> Option<CacheUsage> {
+        let mut memory = self.memory.lock().ok()?;
+        memory.reap();
+        Some(CacheUsage {
+            bytes: memory.bytes(),
+            cap: Some(self.budget),
+        })
+    }
+
+    fn remembered(&self, call: Digest) -> Option<Remembered> {
+        self.memory.lock().ok()?.get(&call).map(Arc::clone)
     }
 
     fn remember(&self, call: Digest, keys: BTreeSet<ReadKey>) {
@@ -162,36 +174,30 @@ impl Discovery {
         let Ok(mut memory) = self.memory.lock() else {
             return;
         };
+        memory.reap();
         if memory
-            .entries
             .get(&call)
-            .is_some_and(|previous| previous.keys.iter().eq(keys.iter()))
+            .is_some_and(|previous| previous.iter().eq(keys.iter()))
         {
             return;
         }
-        if let Some(previous) = memory.entries.remove(&call) {
-            memory.bytes -= previous.bytes;
-        }
-        let Some(bytes) =
-            entry_bytes(keys.len()).filter(|&bytes| !keys.is_empty() && bytes <= limit)
-        else {
+        memory.retire(&call);
+        let Some(payload) = keys.len().checked_mul(size_of::<ReadKey>()) else {
             return;
         };
-        if bytes > limit - memory.bytes {
-            // Hints only affect fetch order. Clearing the cache needs no separate
-            // ordering index and makes room for the just-completed call.
-            memory.entries.clear();
-            memory.bytes = 0;
+        let entry = Index::<Digest, Remembered>::entry_bytes(arc_backing::<Box<[ReadKey]>>());
+        let Some(minimum) = entry.checked_add(payload) else {
+            return;
+        };
+        if keys.is_empty() || minimum > limit {
+            return;
         }
-        if memory.entries.try_reserve(1).is_ok() {
-            memory.entries.insert(
-                call,
-                Remembered {
-                    keys: keys.into_iter().collect(),
-                    bytes,
-                },
-            );
-            memory.bytes += bytes;
+        let keys = Arc::new(keys.into_iter().collect::<Box<[ReadKey]>>());
+        if memory.insert(call, Arc::clone(&keys), limit) == Err(ReserveError::Limit) {
+            // Hints only change fetch order. Keep retired owners charged until
+            // all current users finish, even after clearing the lookup index.
+            memory.retire_all();
+            let _ = memory.insert(call, keys, limit);
         }
     }
 
@@ -448,6 +454,46 @@ mod tests {
     }
 
     #[test]
+    fn retired_read_set_stays_charged_until_its_reader_releases_it() {
+        let exact = entry_bytes(1).unwrap();
+        let memo = discovery(exact);
+        memo.remember(CALL, BTreeSet::from([ROUTE]));
+        let pin = memo.remembered(CALL).unwrap();
+        memo.remember(CALL, BTreeSet::from([LEFT]));
+        assert_eq!(preferred(&memo, CALL), None);
+        assert_eq!(size_of_val(pin.as_ref().as_ref()), size_of::<ReadKey>());
+        assert_eq!(memo.cache_usage().unwrap().bytes, exact);
+        drop(pin);
+        assert_eq!(memo.cache_usage().unwrap().bytes, 0);
+        memo.remember(CALL, BTreeSet::from([LEFT]));
+        assert_eq!(preferred(&memo, CALL), Some(vec![LEFT]));
+        assert_eq!(memo.cache_usage().unwrap().bytes, exact);
+    }
+
+    #[test]
+    fn refusing_a_read_hint_preserves_a_completed_verified_absence() {
+        let exact = entry_bytes(1).unwrap();
+        for cap in [exact - 1, exact] {
+            let memo = discovery(cap);
+            let complete = memo
+                .run(
+                    CALL,
+                    &mut (),
+                    |_, pass| Ok::<_, ()>(pass.read::<Option<u8>>(ROUTE, Some(None))),
+                    |_, _| -> Result<(), ()> { panic!("verified absence must not fetch") },
+                )
+                .unwrap();
+            assert_eq!(complete.value, None);
+            assert_eq!(complete.stats.passes, 1);
+            assert_eq!(complete.stats.waves, 0);
+            assert_eq!(
+                memo.cache_usage().unwrap().bytes,
+                if cap == exact { exact } else { 0 }
+            );
+        }
+    }
+
+    #[test]
     fn capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint() {
         let one = entry_bytes(1).unwrap();
         let first = [1; 32];
@@ -456,21 +502,21 @@ mod tests {
         let memo = discovery(2 * one);
         memo.remember(first, BTreeSet::from([ROUTE]));
         memo.remember(second, BTreeSet::from([LEFT]));
-        assert_eq!(memo.memory.lock().unwrap().bytes, 2 * one);
+        assert_eq!(memo.memory.lock().unwrap().bytes(), 2 * one);
         memo.remember(third, BTreeSet::from([RIGHT]));
         assert_eq!(preferred(&memo, first), None);
         assert_eq!(preferred(&memo, second), None);
         assert_eq!(preferred(&memo, third), Some(vec![RIGHT]));
-        assert_eq!(memo.memory.lock().unwrap().bytes, one);
+        assert_eq!(memo.memory.lock().unwrap().bytes(), one);
 
         let small = discovery(one);
         small.remember(first, BTreeSet::from([ROUTE]));
         small.remember(first, BTreeSet::from([ROUTE, LEFT]));
         assert_eq!(preferred(&small, first), None);
-        assert_eq!(small.memory.lock().unwrap().bytes, 0);
+        assert_eq!(small.memory.lock().unwrap().bytes(), 0);
         small.remember(first, BTreeSet::from([RIGHT]));
         small.remember(first, BTreeSet::new());
         assert_eq!(preferred(&small, first), None);
-        assert_eq!(small.memory.lock().unwrap().bytes, 0);
+        assert_eq!(small.memory.lock().unwrap().bytes(), 0);
     }
 }

@@ -5,8 +5,8 @@ mod direct_fixture;
 
 use std::{
     cell::Cell,
-    collections::HashMap,
     fmt,
+    num::NonZeroUsize,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ use crate::{
     peers::{PeerPool, PoolError, WaveCounts},
     read::Keccak,
     receipts,
+    retention::{Budget, Index, Lease, Usage as RetentionUsage, shared_bytes},
     rpc::{block_number, block_selector, fixed_hex},
     status::{HistoryCoverage, HistoryPrefetch, Usage},
     transaction::{MinedLocation, Transaction, TxError},
@@ -48,6 +49,7 @@ pub(crate) enum Error {
     Header(ResolveError),
     OutsideBodyWindow,
     Unavailable,
+    Capacity,
     Body(PoolError<history::Error>),
     Receipt(PoolError<receipts::Error>),
     Block(history::Error),
@@ -75,6 +77,7 @@ impl fmt::Display for Error {
                 formatter.write_str("not available in lite node: outside the recent block window")
             }
             Self::Unavailable => formatter.write_str("block data unavailable"),
+            Self::Capacity => formatter.write_str("recent block cache byte limit"),
             Self::Body(error) => error.fmt(formatter),
             Self::Receipt(error) => error.fmt(formatter),
             Self::Block(error) => error.fmt(formatter),
@@ -90,7 +93,8 @@ struct Block {
     prices: Vec<TxPrice>,
     hashes: Vec<Digest>,
     senders: Vec<Address>,
-    receipts: Mutex<Option<Arc<PreparedReceipts>>>,
+    receipts: Mutex<ReceiptSlot>,
+    lease: Option<Lease>,
 }
 
 impl Block {
@@ -119,7 +123,8 @@ impl Block {
             prices,
             hashes,
             senders,
-            receipts: Mutex::new(None),
+            receipts: Mutex::new(ReceiptSlot::default()),
+            lease: None,
         })
     }
 
@@ -136,7 +141,33 @@ impl Block {
         let records = receipts
             .into_packed(&self.body)
             .map_err(|_| Error::Unavailable)?;
-        Ok(PreparedReceipts { records, curve })
+        Ok(PreparedReceipts {
+            records,
+            curve,
+            lease: None,
+        })
+    }
+
+    fn reserve(&mut self, budget: Option<&Arc<Budget>>) -> Result<(), Error> {
+        if let Some(budget) = budget {
+            let arrays = [
+                self.prices.capacity() * size_of::<TxPrice>(),
+                self.hashes.capacity() * size_of::<Digest>(),
+                self.senders.capacity() * size_of::<Address>(),
+            ];
+            let bytes = arrays
+                .into_iter()
+                .try_fold(
+                    shared_bytes::<Self>()
+                        .checked_add(shared_bytes::<VerifiedBody>())
+                        .and_then(|bytes| bytes.checked_add(self.body.backing_bytes()))
+                        .ok_or(Error::Capacity)?,
+                    usize::checked_add,
+                )
+                .ok_or(Error::Capacity)?;
+            self.lease = Some(budget.reserve(bytes).ok_or(Error::Capacity)?);
+        }
+        Ok(())
     }
 
     fn transaction_json(
@@ -193,14 +224,35 @@ impl Block {
     }
 }
 
+#[derive(Default)]
+struct ReceiptSlot {
+    value: Option<Arc<PreparedReceipts>>,
+    pressure: bool,
+}
+
 struct PreparedReceipts {
     records: receipts::PackedReceipts,
     curve: RewardCurve,
+    lease: Option<Lease>,
+}
+
+impl PreparedReceipts {
+    fn reserve(&mut self, budget: Option<&Arc<Budget>>) -> Result<(), Error> {
+        if let Some(budget) = budget {
+            let bytes = shared_bytes::<Self>()
+                .checked_add(self.records.backing_bytes())
+                .and_then(|bytes| bytes.checked_add(self.curve.backing_bytes()))
+                .ok_or(Error::Capacity)?;
+            self.lease = Some(budget.reserve(bytes).ok_or(Error::Capacity)?);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct Cache {
-    blocks: HashMap<Digest, Arc<Block>>,
+    blocks: Index<Digest, Arc<Block>>,
+    body_pressure_through: Option<u64>,
     tip: Option<(Digest, U256)>,
     prefetch_head: Option<Digest>,
     prefetch: Option<HistoryPrefetch>,
@@ -209,6 +261,8 @@ struct Cache {
 #[derive(Default)]
 pub(crate) struct History {
     cache: Mutex<Cache>,
+    bodies: Option<Arc<Budget>>,
+    receipts: Option<Arc<Budget>>,
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +369,21 @@ impl<'a> Context<'a> {
 }
 
 impl History {
+    pub(crate) fn with_byte_caps(bodies: NonZeroUsize, receipts: NonZeroUsize) -> Self {
+        Self {
+            bodies: Some(Budget::new(bodies.get())),
+            receipts: Some(Budget::new(receipts.get())),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn retention_usage(&self) -> Option<(RetentionUsage, RetentionUsage)> {
+        Some((
+            self.bodies.as_ref()?.usage(),
+            self.receipts.as_ref()?.usage(),
+        ))
+    }
+
     pub(crate) fn operational_usage(&self, follower: Option<&Follower>) -> Usage {
         let head = follower.and_then(|follower| {
             follower
@@ -371,7 +440,7 @@ impl History {
             if let Some(block) = cache.blocks.get(hash) {
                 coverage.canonical_bodies += 1;
                 // A receipt fetch may hold its lock while waiting for a peer.
-                if block.receipts.try_lock().ok()?.is_some() {
+                if block.receipts.try_lock().ok()?.value.is_some() {
                     coverage.canonical_receipts += 1;
                 }
             }
@@ -412,7 +481,9 @@ impl History {
                 }
                 let body = match self.body(ctx, &header, deadline) {
                     Ok(body) => body,
-                    Err(Error::Body(PoolError::Busy | PoolError::Closed)) => break,
+                    Err(Error::Capacity | Error::Body(PoolError::Busy | PoolError::Closed)) => {
+                        break;
+                    }
                     Err(_) => continue,
                 };
                 if counts.get().messages_sent >= HISTORY_REQUESTS_PER_HEAD {
@@ -420,7 +491,7 @@ impl History {
                 }
                 if matches!(
                     self.receipts(ctx, &body, deadline),
-                    Err(Error::Receipt(PoolError::Busy | PoolError::Closed))
+                    Err(Error::Capacity | Error::Receipt(PoolError::Busy | PoolError::Closed))
                 ) {
                     break;
                 }
@@ -534,7 +605,7 @@ impl History {
         }
         match self.body(ctx, &header, deadline()?) {
             Ok(block) => block.block_json(full).map_err(Error::Block),
-            Err(error) if full => Err(error),
+            Err(error) if full || matches!(error, Error::Capacity) => Err(error),
             Err(_) => history::header_json(&header).map_err(Error::Block),
         }
     }
@@ -673,12 +744,20 @@ impl History {
         let inputs = headers
             .iter()
             .map(|header| {
+                let prices = cache
+                    .blocks
+                    .get(&header.hash())
+                    .map(|block| block.prices.as_slice());
+                if prices.is_none()
+                    && cache
+                        .body_pressure_through
+                        .is_some_and(|n| n >= header.number())
+                {
+                    return Err(Error::Capacity);
+                }
                 Ok(FeeBlock {
                     header: fee_header(header)?,
-                    prices: cache
-                        .blocks
-                        .get(&header.hash())
-                        .map(|block| block.prices.as_slice()),
+                    prices,
                     cumulative_gas: None,
                 })
             })
@@ -722,12 +801,24 @@ impl History {
         let live: Vec<_> = headers
             .iter()
             .map(|header| {
-                let block = self.cached(&header.hash())?;
-                let receipt = block
-                    .as_ref()
-                    .map(|block| block.receipts.lock().map_err(|_| Error::Unavailable))
-                    .transpose()?;
-                Ok(receipt.as_ref().and_then(|value| value.as_ref()).cloned())
+                let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
+                let block = cache.blocks.get(&header.hash()).cloned();
+                let body_pressure = cache
+                    .body_pressure_through
+                    .is_some_and(|n| n >= header.number());
+                drop(cache);
+                let Some(block) = block else {
+                    return if !percentiles.is_empty() && body_pressure {
+                        Err(Error::Capacity)
+                    } else {
+                        Ok(None)
+                    };
+                };
+                let receipt = block.receipts.lock().map_err(|_| Error::Unavailable)?;
+                if !percentiles.is_empty() && receipt.pressure {
+                    return Err(Error::Capacity);
+                }
+                Ok(receipt.value.clone())
             })
             .collect::<Result<_, Error>>()?;
         let data = headers
@@ -772,14 +863,50 @@ impl History {
             history::fetch_body_observed(peers, Arc::clone(header), deadline, attempts, counts)
                 .map_err(Error::Body)
         })?;
-        let block = Arc::new(Block::prepare(body)?);
+        // Pin the new reachability and floor while publishing the checked body.
+        // History lookups always take the window before the cache.
+        let block = Block::prepare(body)?;
+        let window = ctx.window.read().map_err(|_| Error::Unavailable)?;
+        window
+            .resolve(BlockSelector::Hash {
+                hash: header.hash(),
+                require_canonical: false,
+            })
+            .map_err(Error::Header)?;
+        let head = window
+            .resolve(BlockSelector::Latest)
+            .map_err(Error::Header)?;
+        let result = self.retain_body(block, head.number().saturating_sub(window.config().logs));
+        drop(window);
+        result
+    }
+
+    fn retain_body(&self, mut block: Block, floor: u64) -> Result<Arc<Block>, Error> {
+        let hash = block.body.header().hash();
+        let number = block.body.header().number();
+        if number < floor {
+            return Err(Error::OutsideBodyWindow);
+        }
         let mut cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
+        if let Some(existing) = cache.blocks.get(&hash) {
+            return Ok(Arc::clone(existing));
+        }
         cache
             .blocks
             .retain(|_, block| block.body.header().number() >= floor);
-        Ok(Arc::clone(
-            cache.blocks.entry(header.hash()).or_insert(block),
-        ))
+        if block.reserve(self.bodies.as_ref()).is_err()
+            || cache.blocks.reserve(1, self.bodies.as_ref()).is_none()
+        {
+            cache.body_pressure_through = Some(
+                cache
+                    .body_pressure_through
+                    .map_or(number, |old| old.max(number)),
+            );
+            return Err(Error::Capacity);
+        }
+        let block = Arc::new(block);
+        cache.blocks.insert_reserved(hash, Arc::clone(&block));
+        Ok(block)
     }
 
     fn receipts(
@@ -789,7 +916,7 @@ impl History {
         deadline: Instant,
     ) -> Result<Arc<PreparedReceipts>, Error> {
         let mut cache = block.receipts.lock().map_err(|_| Error::Unavailable)?;
-        if let Some(receipts) = cache.as_ref() {
+        if let Some(receipts) = &cache.value {
             return Ok(Arc::clone(receipts));
         }
         let receipts = if block.body.transactions().is_empty() {
@@ -805,8 +932,21 @@ impl History {
                     .map_err(Error::Receipt)
             })?
         };
-        let result = Arc::new(block.prepare_receipts(receipts)?);
-        *cache = Some(Arc::clone(&result));
+        self.retain_receipts(&mut cache, block.prepare_receipts(receipts)?)
+    }
+
+    fn retain_receipts(
+        &self,
+        slot: &mut ReceiptSlot,
+        mut receipts: PreparedReceipts,
+    ) -> Result<Arc<PreparedReceipts>, Error> {
+        if let Err(error) = receipts.reserve(self.receipts.as_ref()) {
+            slot.pressure = true;
+            return Err(error);
+        }
+        let result = Arc::new(receipts);
+        slot.value = Some(Arc::clone(&result));
+        slot.pressure = false;
         Ok(result)
     }
 
@@ -838,6 +978,13 @@ impl History {
             {
                 return Ok(Some((Arc::clone(block), index)));
             }
+        }
+        if cache.body_pressure_through.is_some_and(|number| {
+            window
+                .canonical_hashes_through(floor, number)
+                .any(|hash| cache.blocks.get(hash).is_none())
+        }) {
+            return Err(Error::Capacity);
         }
         Ok(None)
     }
@@ -1112,6 +1259,74 @@ fn choices<const N: usize>(value: Option<&Value>) -> Result<Vec<[u8; N]>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limit(bytes: usize) -> NonZeroUsize {
+        NonZeroUsize::new(bytes).unwrap()
+    }
+
+    #[test]
+    fn body_admission_refuses_and_counts_an_evicted_block_until_last_reader() {
+        let bytes = shared_bytes::<Block>()
+            + shared_bytes::<VerifiedBody>()
+            + size_of::<(Digest, Arc<Block>)>();
+        let history = History::with_byte_caps(limit(bytes), limit(1));
+        let fixture = || Block::prepare(history::empty_body_fixture()).unwrap();
+        let reader = history.retain_body(fixture(), 0).unwrap();
+        let duplicate = history.retain_body(fixture(), 0).unwrap();
+        assert!(Arc::ptr_eq(&reader, &duplicate));
+        drop(duplicate);
+        let body_usage = || history.retention_usage().unwrap().0.bytes;
+        assert_eq!(body_usage(), bytes);
+        history.cache.lock().unwrap().blocks.retain(|_, _| false);
+        assert_eq!(body_usage(), bytes);
+        assert!(matches!(
+            history.retain_body(fixture(), 0),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(body_usage(), bytes);
+        drop(reader);
+        assert_eq!(body_usage(), size_of::<(Digest, Arc<Block>)>());
+        assert!(history.retain_body(fixture(), 0).is_ok());
+
+        let undersized = History::with_byte_caps(limit(bytes - 1), limit(1));
+        assert!(matches!(
+            undersized.retain_body(fixture(), 0),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(undersized.retention_usage().unwrap().0.bytes, 0);
+    }
+
+    #[test]
+    fn receipt_admission_refuses_and_keeps_a_shared_result_charged() {
+        let usage = shared_bytes::<PreparedReceipts>();
+        let history = History::with_byte_caps(limit(1), limit(usage));
+        let body = Block::prepare(history::empty_body_fixture()).unwrap();
+        let fixture = || {
+            let verified = receipts::VerifiedReceipts::check(
+                &body.body,
+                litepulse_wire::session::EthVersion::V69,
+                &[0xc0],
+            )
+            .unwrap();
+            body.prepare_receipts(verified).unwrap()
+        };
+        let receipt_usage = || history.retention_usage().unwrap().1.bytes;
+        let mut slot = body.receipts.lock().unwrap();
+        let result = history.retain_receipts(&mut slot, fixture()).unwrap();
+        assert_eq!(receipt_usage(), usage);
+        slot.value = None;
+        assert!(matches!(
+            history.retain_receipts(&mut slot, fixture()),
+            Err(Error::Capacity)
+        ));
+        assert!(slot.value.is_none());
+        assert!(slot.pressure);
+        assert_eq!(receipt_usage(), usage);
+        drop(result);
+        assert_eq!(receipt_usage(), 0);
+        assert!(history.retain_receipts(&mut slot, fixture()).is_ok());
+        assert_eq!(receipt_usage(), usage);
+    }
 
     #[test]
     fn fee_and_identity_methods_without_a_head() {

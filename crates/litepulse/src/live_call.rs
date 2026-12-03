@@ -14,7 +14,7 @@ use litepulse_verify::consensus::TrustedRoot;
 use revm::{
     DatabaseRef,
     bytecode::Bytecode,
-    context::result::ExecutionResult,
+    context::{BlockEnv, result::ExecutionResult},
     database_interface::WrapDatabaseRef,
     primitives::{Address, B256, Bytes, KECCAK_EMPTY, U256},
     state::AccountInfo,
@@ -35,11 +35,6 @@ use crate::{
 const EXECUTION_DEADLINE: Duration = Duration::from_secs(20);
 
 type Database = WrapDatabaseRef<CallDb>;
-
-thread_local! {
-    // revm's retained frame state is local to the HTTP connection worker.
-    static ENGINE: RefCell<Option<Engine<Database>>> = const { RefCell::new(None) };
-}
 
 #[derive(Default)]
 struct Reads {
@@ -131,6 +126,10 @@ impl Calls {
         })
     }
 
+    pub(crate) fn cache_usage(&self) -> Option<crate::CacheUsage> {
+        self.discovery.cache_usage()
+    }
+
     pub(crate) fn answer(
         &self,
         source: Source<'_>,
@@ -144,6 +143,7 @@ impl Calls {
             .map_err(|error| RpcError::new(error.code(), error.to_string()))?;
         let deadline = Instant::now() + EXECUTION_DEADLINE;
         let mut reads = Reads::default();
+        let mut engine = None;
         let passes = Cell::new(0_usize);
         let waves = Cell::new(0_usize);
         let prefetched = Cell::new(false);
@@ -154,29 +154,7 @@ impl Calls {
             |reads, pass| {
                 passes.set(passes.get() + 1);
                 check_deadline(deadline)?;
-                let outcome = ENGINE.with(|slot| {
-                    let mut slot = slot
-                        .try_borrow_mut()
-                        .map_err(|_| RpcError::new(-32000, "execution engine unavailable"))?;
-                    let engine = slot
-                        .get_or_insert_with(|| exec::prepare(Database::default(), &block, false));
-                    let database = CallDb {
-                        reads: mem::take(reads),
-                        pass: RefCell::new(Pass::default()),
-                    };
-                    exec::reset(
-                        engine,
-                        WrapDatabaseRef(database),
-                        &block,
-                        &call.transaction,
-                        false,
-                    );
-                    let outcome = simulate(engine, method, call);
-                    let database = mem::take(&mut engine.ctx.journaled_state.database).0;
-                    *reads = database.reads;
-                    *pass = database.pass.into_inner();
-                    Ok::<_, RpcError>(outcome)
-                })?;
+                let outcome = execution_pass(&mut engine, &block, method, call, reads, pass);
                 check_deadline(deadline)?;
                 Ok(outcome)
             },
@@ -238,6 +216,33 @@ impl Calls {
             )),
         }
     }
+}
+
+fn execution_pass(
+    engine: &mut Option<Engine<Database>>,
+    block: &BlockEnv,
+    method: Method,
+    call: &call::Request,
+    reads: &mut Reads,
+    pass: &mut Pass,
+) -> Result<Value, RpcError> {
+    let engine = engine.get_or_insert_with(|| exec::prepare(Database::default(), block, false));
+    let database = CallDb {
+        reads: mem::take(reads),
+        pass: RefCell::new(Pass::default()),
+    };
+    exec::reset(
+        engine,
+        WrapDatabaseRef(database),
+        block,
+        &call.transaction,
+        false,
+    );
+    let outcome = simulate(engine, method, call);
+    let database = mem::take(&mut engine.ctx.journaled_state.database).0;
+    *reads = database.reads;
+    *pass = database.pass.into_inner();
+    outcome
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), RpcError> {
@@ -311,4 +316,80 @@ fn revert_reason(output: &[u8]) -> Option<&str> {
     let string = body.get(offset..)?;
     let size = usize::try_from(U256::from_be_slice(string.get(..WORD)?)).ok()?;
     str::from_utf8(string.get(WORD..WORD.checked_add(size)?)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::{context::TxEnv, primitives::TxKind};
+
+    #[test]
+    fn request_execution_recovers_after_intrinsic_gas_refusal() {
+        let block = BlockEnv {
+            prevrandao: Some(B256::ZERO),
+            ..BlockEnv::default()
+        };
+        // This empty Shanghai call needs only the 21,000 intrinsic gas.
+        let mut request = call::Request {
+            selector: crate::head::BlockSelector::Latest,
+            transaction: TxEnv {
+                kind: TxKind::Call(Address::ZERO),
+                gas_limit: 21_000,
+                chain_id: None,
+                ..TxEnv::default()
+            },
+            requested_gas: 21_000,
+        };
+        let mut reads = Reads::default();
+        let mut pass = Pass::default();
+        let mut request_engine = None;
+        let expected = execution_pass(
+            &mut request_engine,
+            &block,
+            Method::Call,
+            &request,
+            &mut reads,
+            &mut pass,
+        )
+        .expect("empty call succeeds");
+        request.transaction.gas_limit = 0;
+        assert!(
+            execution_pass(
+                &mut request_engine,
+                &block,
+                Method::Call,
+                &request,
+                &mut reads,
+                &mut pass,
+            )
+            .is_err()
+        );
+        request.transaction.gas_limit = request.requested_gas;
+        assert_eq!(
+            execution_pass(
+                &mut request_engine,
+                &block,
+                Method::Call,
+                &request,
+                &mut reads,
+                &mut pass,
+            )
+            .expect("same request recovers after reset"),
+            expected
+        );
+        drop(request_engine);
+        let mut next_request_engine = None;
+        assert_eq!(
+            execution_pass(
+                &mut next_request_engine,
+                &block,
+                Method::Call,
+                &request,
+                &mut Reads::default(),
+                &mut Pass::default(),
+            )
+            .expect("fresh request succeeds"),
+            expected
+        );
+    }
 }
