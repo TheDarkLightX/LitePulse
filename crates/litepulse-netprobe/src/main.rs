@@ -2,6 +2,8 @@
 
 mod census;
 mod probe;
+mod shape;
+mod shape_proof;
 
 use std::{
     collections::HashSet,
@@ -20,6 +22,9 @@ const USAGE: &str = "usage: litepulse-netprobe probe|account|interactive|census 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mode = args.next().ok_or(USAGE)?;
+    if mode == "shape" {
+        return shape::run(args);
+    }
     let peers = load_peers(Path::new(&args.next().ok_or(USAGE)?))?;
     let target = Target::load(Path::new(&args.next().ok_or(USAGE)?))?;
     let directory = args.next().ok_or(USAGE)?;

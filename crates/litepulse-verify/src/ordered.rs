@@ -1,4 +1,4 @@
-//! Commitments for index-keyed lists of transaction, receipt or withdrawal bytes.
+//! Commitments for complete index-keyed or secure-keyed tries.
 
 use crate::{
     hex_prefix::{self, Nibbles, RADIX},
@@ -13,17 +13,11 @@ pub enum Error {
     Path(hex_prefix::Error),
     Allocation,
     InvalidIndexPath,
+    KeyOrder,
 }
 
-struct Entry<'a> {
-    key: Vec<u8>,
-    value: &'a [u8],
-}
-
-impl Entry<'_> {
-    fn path(&self) -> Result<Nibbles<'_>, Error> {
-        Nibbles::from_bytes(&self.key).map_err(Error::Path)
-    }
+fn path(key: &impl AsRef<[u8]>) -> Result<Nibbles<'_>, Error> {
+    Nibbles::from_bytes(key.as_ref()).map_err(Error::Path)
 }
 
 /// Commit to opaque protocol values keyed by RLP-encoded zero-based indices.
@@ -45,31 +39,47 @@ pub fn root(hash: &impl Hasher, values: &[&[u8]]) -> Result<Digest, Error> {
             .unwrap_or(bytes.len());
         let significant = bytes.get(offset..).ok_or(Error::InvalidIndexPath)?;
         let key = rlp::encode_bytes(significant).map_err(Error::Rlp)?;
-        entries.push(Entry { key, value });
+        entries.push((key, value));
     }
     // RLP(0) sorts after the bare single-byte positive indices. Sorting by the
     // encoded bytes gives nibble order across every index-width transition.
-    entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     encode_subtree(hash, &entries, 0).map(|wire| hash.hash(&wire))
+}
+
+/// Commit to a complete trie whose keys are already hashed and strictly ascending.
+pub fn secure_root(hash: &impl Hasher, entries: &[(Digest, &[u8])]) -> Result<Digest, Error> {
+    if entries.is_empty() {
+        return Ok(hash.hash(trie::EMPTY_TRIE));
+    }
+    if entries
+        .iter()
+        .zip(entries.iter().skip(1))
+        .any(|(left, right)| left.0 >= right.0)
+    {
+        return Err(Error::KeyOrder);
+    }
+    encode_subtree(hash, entries, 0).map(|wire| hash.hash(&wire))
 }
 
 fn encode_subtree(
     hash: &impl Hasher,
-    entries: &[Entry<'_>],
+    entries: &[(impl AsRef<[u8]>, &[u8])],
     depth: usize,
 ) -> Result<Vec<u8>, Error> {
     let first = entries.first().ok_or(Error::InvalidIndexPath)?;
-    let tail = first
-        .path()?
+    let tail = path(&first.0)?
         .advance(depth)
         .ok_or(Error::InvalidIndexPath)?;
-    if let [entry] = entries {
-        let value = rlp::encode_bytes(entry.value).map_err(Error::Rlp)?;
+    if let [(_, value)] = entries {
+        let value = rlp::encode_bytes(value).map_err(Error::Rlp)?;
         return encode_short(tail, true, &value);
     }
 
     let last = entries.last().ok_or(Error::InvalidIndexPath)?;
-    let last_tail = last.path()?.advance(depth).ok_or(Error::InvalidIndexPath)?;
+    let last_tail = path(&last.0)?
+        .advance(depth)
+        .ok_or(Error::InvalidIndexPath)?;
     let common = tail
         .iter()
         .zip(last_tail.iter())
@@ -77,8 +87,8 @@ fn encode_subtree(
         .count();
     if common != 0 {
         let next_depth = depth.checked_add(common).ok_or(Error::InvalidIndexPath)?;
-        // Each call consumes a positive number of nibbles. Index keys are one
-        // RLP prefix byte plus at most size_of::<usize>() magnitude bytes.
+        // Each call consumes at least one nibble of the fixed-width digest or
+        // RLP index, both bounded by the caller.
         let child = encode_subtree(hash, entries, next_depth)?;
         let reference = child_reference(hash, child)?;
         let prefix = tail.prefix(common).ok_or(Error::InvalidIndexPath)?;
@@ -91,9 +101,8 @@ fn encode_subtree(
     for (digit, encoding) in children.iter_mut().enumerate() {
         let length = ungrouped
             .iter()
-            .take_while(|entry| {
-                entry
-                    .path()
+            .take_while(|(key, _)| {
+                path(key)
                     .ok()
                     .and_then(|path| path.get(depth))
                     .map(usize::from)
@@ -108,7 +117,7 @@ fn encode_subtree(
         }
         ungrouped = rest;
     }
-    // Index encodings are prefix-free. No index can end at a branch value slot.
+    // Both key encodings are prefix-free, so branch value slots are empty.
     if !ungrouped.is_empty() {
         return Err(Error::InvalidIndexPath);
     }
