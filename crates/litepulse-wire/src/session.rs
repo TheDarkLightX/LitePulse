@@ -3,6 +3,10 @@
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -131,6 +135,7 @@ impl Error {
 struct DeadlineStream {
     socket: TcpStream,
     until: Instant,
+    counter: Option<Arc<SocketCounter>>,
 }
 
 impl DeadlineStream {
@@ -145,6 +150,11 @@ impl DeadlineStream {
 impl Read for DeadlineStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.socket.set_read_timeout(Some(self.time_left()?))?;
+        if let Some(counter) = &self.counter {
+            let count = self.socket.read(bytes)?;
+            SocketCounter::add(&counter.read, count);
+            return Ok(count);
+        }
         self.socket.read(bytes)
     }
 }
@@ -152,6 +162,11 @@ impl Read for DeadlineStream {
 impl Write for DeadlineStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.socket.set_write_timeout(Some(self.time_left()?))?;
+        if let Some(counter) = &self.counter {
+            let count = self.socket.write(bytes)?;
+            SocketCounter::add(&counter.written, count);
+            return Ok(count);
+        }
         self.socket.write(bytes)
     }
 
@@ -172,6 +187,98 @@ pub struct Exchange {
     pub snap: bool,
     pub hello_payload: Option<Vec<u8>>,
     pub status_payload: Option<Vec<u8>>,
+}
+
+/// Bytes delivered by successful TCP reads and accepted by successful TCP writes.
+/// Includes partial transfers before errors. Counts saturate at `u64::MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketBytes {
+    pub read: u64,
+    pub written: u64,
+}
+
+#[derive(Default)]
+struct SocketCounter {
+    read: AtomicU64,
+    written: AtomicU64,
+}
+
+impl SocketCounter {
+    fn add(counter: &AtomicU64, count: usize) {
+        // The stream has exclusive access during I/O and is the only writer.
+        let total = counter.load(Ordering::Relaxed);
+        counter.store(total.saturating_add(count as u64), Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> SocketBytes {
+        SocketBytes {
+            read: self.read.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionPhase {
+    Tcp,
+    AuthAck,
+    Hello,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhaseObservation {
+    pub elapsed: Duration,
+    pub bytes: SocketBytes,
+}
+
+/// Capture from a single `Session::connect_observed` call. Each phase has a
+/// sample if started, including on failure. A best-effort Disconnect on failure
+/// is charged to the phase that failed.
+#[derive(Debug, Default)]
+pub struct ConnectionObservation {
+    pub exchange: Exchange,
+    pub tcp: Option<PhaseObservation>,
+    pub auth_ack: Option<PhaseObservation>,
+    pub hello: Option<PhaseObservation>,
+    pub status: Option<PhaseObservation>,
+    pub failure_phase: Option<ConnectionPhase>,
+    pub bytes: SocketBytes,
+}
+
+struct ConnectionRecorder<'a> {
+    observation: &'a mut ConnectionObservation,
+    counter: Arc<SocketCounter>,
+    active: Option<(ConnectionPhase, Instant)>,
+}
+
+impl ConnectionRecorder<'_> {
+    fn begin(&mut self, phase: ConnectionPhase, now: Instant) {
+        self.finish(now);
+        self.active = Some((phase, now));
+    }
+
+    fn finish(&mut self, now: Instant) {
+        let Some((phase, start)) = self.active.take() else {
+            return;
+        };
+        let previous = self.observation.bytes;
+        let bytes = self.counter.snapshot();
+        let sample = match phase {
+            ConnectionPhase::Tcp => &mut self.observation.tcp,
+            ConnectionPhase::AuthAck => &mut self.observation.auth_ack,
+            ConnectionPhase::Hello => &mut self.observation.hello,
+            ConnectionPhase::Status => &mut self.observation.status,
+        };
+        *sample = Some(PhaseObservation {
+            elapsed: now.saturating_duration_since(start),
+            bytes: SocketBytes {
+                read: bytes.read.saturating_sub(previous.read),
+                written: bytes.written.saturating_sub(previous.written),
+            },
+        });
+        self.observation.bytes = bytes;
+    }
 }
 
 #[derive(Default, Debug)]
@@ -231,7 +338,65 @@ impl Session {
         until: Instant,
         observed: &mut Exchange,
     ) -> Result<Self, Error> {
+        Self::connect_inner(
+            endpoint, local, remote, local_name, head, until, observed, None,
+        )
+    }
+
+    /// Like `connect`, with phase durations and socket byte counts even on error.
+    /// The supplied observation is reset before starting the attempt.
+    pub fn connect_observed(
+        endpoint: SocketAddr,
+        local: &SecretKey,
+        remote: &PublicKey,
+        local_name: &str,
+        head: Head,
+        until: Instant,
+        observed: &mut ConnectionObservation,
+    ) -> Result<Self, Error> {
+        *observed = ConnectionObservation::default();
+        let mut exchange = Exchange::default();
+        let mut recorder = ConnectionRecorder {
+            observation: observed,
+            counter: Arc::new(SocketCounter::default()),
+            active: None,
+        };
+        let result = Self::connect_inner(
+            endpoint,
+            local,
+            remote,
+            local_name,
+            head,
+            until,
+            &mut exchange,
+            Some(&mut recorder),
+        );
+        if result.is_err() {
+            recorder.observation.failure_phase = recorder.active.map(|(phase, _)| phase);
+        }
+        recorder.finish(Instant::now());
+        observed.exchange = exchange;
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shares the connect path with optional observation"
+    )]
+    fn connect_inner(
+        endpoint: SocketAddr,
+        local: &SecretKey,
+        remote: &PublicKey,
+        local_name: &str,
+        head: Head,
+        until: Instant,
+        observed: &mut Exchange,
+        mut recorder: Option<&mut ConnectionRecorder<'_>>,
+    ) -> Result<Self, Error> {
         let start = Instant::now();
+        if let Some(recorder) = &mut recorder {
+            recorder.begin(ConnectionPhase::Tcp, start);
+        }
         let timeout = budget(start, CONNECT_TIMEOUT, until).saturating_duration_since(start);
         if timeout.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "pass deadline").into());
@@ -240,13 +405,22 @@ impl Session {
         observed.tcp = Some(start.elapsed());
         socket.set_nodelay(true)?;
         let handshake_start = Instant::now();
+        if let Some(recorder) = &mut recorder {
+            recorder.begin(ConnectionPhase::AuthAck, handshake_start);
+        }
         let link = DeadlineStream {
             socket,
             until: budget(handshake_start, HANDSHAKE_TIMEOUT, until),
+            counter: recorder
+                .as_ref()
+                .map(|recorder| Arc::clone(&recorder.counter)),
         };
         let mut link = Transport::connect(link, local, remote)?;
         observed.auth_ack = Some(handshake_start.elapsed());
 
+        if let Some(recorder) = &mut recorder {
+            recorder.begin(ConnectionPhase::Hello, Instant::now());
+        }
         let hello = exchange_hello(&mut link, local, remote, local_name, observed);
         let (version, snap_offset) = match hello {
             Ok(negotiated) => negotiated,
@@ -265,6 +439,9 @@ impl Session {
             }
         };
         let status_start = Instant::now();
+        if let Some(recorder) = &mut recorder {
+            recorder.begin(ConnectionPhase::Status, status_start);
+        }
         link.io_mut().until = budget(status_start, HANDSHAKE_TIMEOUT, until);
         let status = Eth::Status(head.status(version));
         let result = (|| {
@@ -317,8 +494,28 @@ impl Session {
         self.snap_offset.is_some()
     }
 
+    /// Cumulative bytes for an observed session, including failed attempts.
+    /// Sessions opened with `connect` return zero counts.
+    pub fn socket_bytes(&self) -> SocketBytes {
+        self.link
+            .io()
+            .counter
+            .as_deref()
+            .map_or_else(SocketBytes::default, SocketCounter::snapshot)
+    }
+
     /// Send a normal Disconnect (reason 0x00, disconnect requested).
     pub fn close(mut self, until: Instant) -> Result<(), Error> {
+        self.disconnect(until)
+    }
+
+    /// Send a normal Disconnect and return the final cumulative byte counts.
+    pub fn close_observed(mut self, until: Instant) -> (Result<(), Error>, SocketBytes) {
+        let result = self.disconnect(until);
+        (result, self.socket_bytes())
+    }
+
+    fn disconnect(&mut self, until: Instant) -> Result<(), Error> {
         self.link.io_mut().until = budget(Instant::now(), HANDSHAKE_TIMEOUT, until);
         send_disconnect(&mut self.link, 0x00)
     }
@@ -722,4 +919,108 @@ fn node_id(key: &PublicKey) -> Result<[u8; 64], Error> {
 
 fn budget(start: Instant, duration: Duration, stop: Instant) -> Instant {
     start.checked_add(duration).unwrap_or(stop).min(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_connect_reports_tcp_failure_and_resets_previous_capture() {
+        let local = SecretKey::from_slice(&[1; 32]).unwrap();
+        let remote = SecretKey::from_slice(&[2; 32]).unwrap().public_key();
+        let head = Head {
+            number: 0,
+            timestamp: 0,
+            hash: crate::chain::GENESIS,
+        };
+        let previous_phase = PhaseObservation {
+            elapsed: Duration::ZERO,
+            bytes: SocketBytes::default(),
+        };
+        let mut observed = ConnectionObservation {
+            exchange: Exchange {
+                tcp: Some(Duration::ZERO),
+                client: Some(String::from("previous attempt")),
+                ..Exchange::default()
+            },
+            auth_ack: Some(previous_phase),
+            hello: Some(previous_phase),
+            status: Some(previous_phase),
+            bytes: SocketBytes {
+                read: 17,
+                written: 19,
+            },
+            ..ConnectionObservation::default()
+        };
+        let result = Session::connect_observed(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            &local,
+            &remote,
+            "test",
+            head,
+            Instant::now(),
+            &mut observed,
+        );
+        assert!(matches!(result, Err(ref error) if error.is_timeout()));
+        assert_eq!(observed.failure_phase, Some(ConnectionPhase::Tcp));
+        assert_eq!(observed.tcp.unwrap().bytes, SocketBytes::default());
+        assert_eq!(observed.bytes, SocketBytes::default());
+        assert!(observed.auth_ack.is_none());
+        assert!(observed.hello.is_none());
+        assert!(observed.status.is_none());
+        assert!(observed.exchange.tcp.is_none());
+        assert!(observed.exchange.client.is_none());
+    }
+
+    #[test]
+    fn phase_samples_capture_deltas_and_preserve_total() {
+        let mut observed = ConnectionObservation::default();
+        let counter = Arc::new(SocketCounter::default());
+        let mut recorder = ConnectionRecorder {
+            observation: &mut observed,
+            counter: Arc::clone(&counter),
+            active: None,
+        };
+        let start = Instant::now();
+        let auth_time = Duration::from_millis(3);
+        let hello_time = Duration::from_millis(7);
+        let auth_bytes = SocketBytes {
+            read: 13,
+            written: 17,
+        };
+        let hello_bytes = SocketBytes {
+            read: 5,
+            written: 7,
+        };
+        recorder.begin(ConnectionPhase::AuthAck, start);
+        SocketCounter::add(&counter.read, 13);
+        SocketCounter::add(&counter.written, 17);
+        recorder.begin(ConnectionPhase::Hello, start + auth_time);
+        SocketCounter::add(&counter.read, 5);
+        SocketCounter::add(&counter.written, 7);
+        recorder.finish(start + auth_time + hello_time);
+
+        assert_eq!(
+            observed.auth_ack,
+            Some(PhaseObservation {
+                elapsed: auth_time,
+                bytes: auth_bytes,
+            }),
+        );
+        assert_eq!(
+            observed.hello,
+            Some(PhaseObservation {
+                elapsed: hello_time,
+                bytes: hello_bytes,
+            }),
+        );
+        assert_eq!(
+            observed.bytes,
+            SocketBytes {
+                read: 18,
+                written: 24,
+            },
+        );
+    }
 }
