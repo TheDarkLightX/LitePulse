@@ -6,7 +6,9 @@ use litepulse_verify::{
     state,
     trie::{self, Digest, Hasher, NodeStore},
 };
-use revm::primitives::{AccountInfo, Address, B256, Bytecode, Bytes, U256, hex};
+use revm::bytecode::Bytecode;
+use revm::primitives::{Address, B256, U256, hex};
+use revm::state::AccountInfo;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as _, Keccak256};
 
@@ -227,7 +229,7 @@ impl Memory {
                     }
                     memory
                         .codes
-                        .insert(account.code_hash.into(), Bytecode::new_raw(code.into()));
+                        .insert(account.code_hash.into(), Bytecode::new_legacy(code.into()));
                 }
             }
             memory.accounts.insert(address.into(), account);
@@ -303,6 +305,7 @@ impl Memory {
                 nonce: account.nonce,
                 code_hash: account.code_hash.into(),
                 code: None,
+                ..AccountInfo::default()
             })
         })
     }
@@ -319,7 +322,7 @@ impl Memory {
 
     pub fn code(&self, hash: B256) -> Option<Bytecode> {
         if hash == revm::primitives::KECCAK_EMPTY {
-            return Some(Bytecode::new_raw(Bytes::new()));
+            return Some(Bytecode::default());
         }
         self.codes.get(&hash).cloned()
     }

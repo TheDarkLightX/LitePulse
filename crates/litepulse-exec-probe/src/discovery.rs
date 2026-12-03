@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::hint::black_box;
 use std::time::Instant;
 
-use revm::primitives::EVMError;
+use revm::context::result::EVMError;
 use serde::Serialize;
 
 use crate::blocking::{BlockingGate, with_broker};

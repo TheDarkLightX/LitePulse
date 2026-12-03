@@ -2,6 +2,8 @@
 
 mod blocking;
 mod discovery;
+mod estimate;
+mod estimate_replay;
 mod fixture;
 
 use std::cell::RefCell;
@@ -9,14 +11,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::time::Instant;
 
-use revm::EVM;
-use revm::db::{CacheDB, DatabaseRef};
-use revm::primitives::{
-    AccountInfo, Address, B256, BlockEnv, Bytecode, EVMError, ExecutionResult, InvalidTransaction,
-    SpecId, TransactTo, TxEnv, U256,
-};
+use revm::bytecode::Bytecode;
+use revm::context::result::{EVMError, ExecutionResult, HaltReason};
+use revm::context::{BlockEnv, TxEnv};
+use revm::context_interface::transaction::{AccessList, AccessListItem};
+use revm::database::CacheDB;
+use revm::database_interface::DBErrorMarker;
+use revm::handler::{FrameResult, Handler, MainnetContext};
+use revm::primitives::{Address, B256, TxKind, U256, hardfork::SpecId};
+use revm::state::AccountInfo;
+use revm::{DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainnetEvm};
 use serde::{Deserialize, Serialize};
 
 pub use crate::fixture::Failure;
@@ -27,11 +34,6 @@ use crate::fixture::{
 
 // PulseChain's vendored chain configuration identifies this chain.
 const PULSE_CHAIN_ID: u64 = 369;
-// The intrinsic gas lower bound for an empty-calldata call under Shanghai.
-const CALL_INTRINSIC_GAS: u64 = 21_000;
-// The incumbent exposes a 20% estimate cushion at the RPC boundary.
-const ESTIMATE_PAD_DENOMINATOR: u64 = 5;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadKey {
     Account(Address),
@@ -53,6 +55,9 @@ impl fmt::Display for ReadKey {
     }
 }
 
+impl std::error::Error for ReadKey {}
+impl DBErrorMarker for ReadKey {}
+
 struct Access<'a> {
     memory: &'a Memory,
     allow: Option<&'a dyn Fn(ReadKey) -> bool>,
@@ -71,48 +76,78 @@ impl Access<'_> {
 impl DatabaseRef for Access<'_> {
     type Error = ReadKey;
 
-    fn basic(&self, address: Address) -> Result<Option<AccountInfo>, ReadKey> {
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, ReadKey> {
         let key = ReadKey::Account(address);
         self.permit(key)?;
         self.memory.account(address).ok_or(key)
     }
 
-    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, ReadKey> {
+    fn code_by_hash_ref(&self, hash: B256) -> Result<Bytecode, ReadKey> {
         let key = ReadKey::Code(hash);
         self.permit(key)?;
         self.memory.code(hash).ok_or(key)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> Result<U256, ReadKey> {
+    fn storage_ref(&self, address: Address, slot: U256) -> Result<U256, ReadKey> {
         let key = ReadKey::Storage(address, slot);
         self.permit(key)?;
         self.memory.slot(address, slot).ok_or(key)
     }
 
-    fn block_hash(&self, number: U256) -> Result<B256, ReadKey> {
-        // Valid BLOCKHASH queries are relative to the fixture's u64 height.
-        let number = number
-            .try_into()
-            .map_err(|_| ReadKey::BlockHash(u64::MAX))?;
+    fn block_hash_ref(&self, number: u64) -> Result<B256, ReadKey> {
         let key = ReadKey::BlockHash(number);
         self.permit(key)?;
         self.memory.headers.get(&number).copied().ok_or(key)
     }
 }
 
-type Engine<'a> = EVM<CacheDB<Access<'a>>>;
+type Engine<'a> = MainnetEvm<MainnetContext<CacheDB<Access<'a>>>>;
 type EngineError = EVMError<ReadKey>;
+
+// Fee-free simulations discard the journal. The final credit of zero cannot
+// affect their return value, gas or logs. Keep Shanghai's beneficiary warmth
+// and every interpreter read and validation, including the value balance check.
+struct FeeFreeCall<'a>(PhantomData<&'a ()>);
+
+impl<'a> Handler for FeeFreeCall<'a> {
+    type Evm = Engine<'a>;
+    type Error = EngineError;
+    type HaltReason = HaltReason;
+
+    fn reward_beneficiary(
+        &self,
+        _evm: &mut Self::Evm,
+        _result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn replay_call(evm: &mut Engine<'_>) -> Result<ExecutionResult, EngineError> {
+    let tx = &evm.ctx.tx;
+    if tx.gas_price != 0 || tx.gas_priority_fee.unwrap_or_default() != 0 {
+        return evm.replay().map(|execution| execution.result);
+    }
+    let result = FeeFreeCall(PhantomData).run(evm);
+    let _ = evm.finalize();
+    result
+}
 
 fn block_env(head: &Header) -> Result<BlockEnv, Failure> {
     Ok(BlockEnv {
         number: word(&head.number)?,
         timestamp: word(&head.timestamp)?,
-        gas_limit: word(&head.gas_limit)?,
-        basefee: word(&head.base_fee_per_gas)?,
-        coinbase: fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&head.miner)?.into(),
+        gas_limit: word(&head.gas_limit)?
+            .try_into()
+            .map_err(|_| "block gas limit exceeds u64")?,
+        basefee: word(&head.base_fee_per_gas)?
+            .try_into()
+            .map_err(|_| "block base fee exceeds u64")?,
+        beneficiary: fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&head.miner)?.into(),
         difficulty: U256::ZERO,
         prevrandao: Some(fixed::<{ litepulse_verify::trie::HASH_BYTES }>(&head.mix_hash)?.into()),
         blob_excess_gas_and_price: None,
+        ..BlockEnv::default()
     })
 }
 
@@ -122,37 +157,49 @@ fn tx_env(input: &Input, signed: bool) -> Result<TxEnv, Failure> {
         .iter()
         .flatten()
         .map(|access| {
-            Ok((
-                fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&access.address)?.into(),
-                access
+            Ok(AccessListItem {
+                address: fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&access.address)?
+                    .into(),
+                storage_keys: access
                     .storage_keys
                     .iter()
-                    .map(|slot| word(slot))
+                    .map(|slot| word(slot).map(|word| B256::from(word.to_be_bytes::<32>())))
                     .collect::<Result<_, _>>()?,
-            ))
+            })
         })
-        .collect::<Result<_, Failure>>()?;
-    Ok(TxEnv {
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let mut tx = TxEnv {
         caller: fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(&input.from)?.into(),
         gas_limit: input.gas,
-        gas_price: word(&input.fee)?,
-        gas_priority_fee: input.typed.then(|| word(&input.tip)).transpose()?,
-        transact_to: input
+        gas_price: word(&input.fee)?
+            .try_into()
+            .map_err(|_| "gas price exceeds u128")?,
+        gas_priority_fee: input
+            .typed
+            .then(|| -> Result<u128, Failure> {
+                word(&input.tip)?
+                    .try_into()
+                    .map_err(|_| "priority fee exceeds u128".into())
+            })
+            .transpose()?,
+        kind: input
             .to
             .as_ref()
             .map(|to| {
                 fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(to)
-                    .map(|to| TransactTo::Call(to.into()))
+                    .map(|to| TxKind::Call(to.into()))
             })
             .transpose()?
-            .unwrap_or_else(TransactTo::create),
-        nonce: signed.then_some(input.nonce),
-        chain_id: signed.then_some(PULSE_CHAIN_ID),
+            .unwrap_or(TxKind::Create),
+        nonce: input.nonce,
+        chain_id: (signed || input.typed || !access_list.is_empty()).then_some(PULSE_CHAIN_ID),
         data: bytes(&input.data)?.into(),
         value: word(&input.value)?,
-        access_list,
+        access_list: AccessList(access_list),
         ..TxEnv::default()
-    })
+    };
+    tx.derive_tx_type()?;
+    Ok(tx)
 }
 
 fn prepare<'a>(
@@ -161,15 +208,16 @@ fn prepare<'a>(
     head: &BlockEnv,
     signed: bool,
 ) -> Engine<'a> {
-    let mut evm = EVM::new();
-    evm.env.cfg.spec_id = SpecId::SHANGHAI;
-    evm.env.cfg.chain_id = PULSE_CHAIN_ID;
-    evm.env.cfg.disable_base_fee = !signed;
-    evm.env.cfg.disable_eip3607 = !signed;
-    evm.env.cfg.disable_block_gas_limit = !signed;
-    evm.env.block = head.clone();
-    evm.database(CacheDB::new(Access { memory, allow }));
-    evm
+    MainnetContext::new(CacheDB::new(Access { memory, allow }), SpecId::SHANGHAI)
+        .with_block(head.clone())
+        .modify_cfg_chained(|cfg| {
+            cfg.chain_id = PULSE_CHAIN_ID;
+            cfg.disable_nonce_check = !signed;
+            cfg.disable_base_fee = !signed;
+            cfg.disable_eip3607 = !signed;
+            cfg.disable_block_gas_limit = !signed;
+        })
+        .build_mainnet()
 }
 
 fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
@@ -184,18 +232,19 @@ fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
             .map(|log| Log {
                 address: encode(log.address.as_slice()),
                 topics: log
-                    .topics
+                    .data
+                    .topics()
                     .iter()
                     .map(|topic| encode(topic.as_slice()))
                     .collect(),
-                data: encode(&log.data),
+                data: encode(&log.data.data),
             })
             .collect(),
         _ => Vec::new(),
     };
     Outcome {
         status: status.into(),
-        gas: result.gas_used(),
+        gas: result.tx_gas_used(),
         output: encode(result.output().map_or(&[], |bytes| bytes.as_ref())),
         logs,
         estimate,
@@ -203,43 +252,9 @@ fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
 }
 
 fn run_at(evm: &mut Engine<'_>, base: &TxEnv, gas: u64) -> Result<ExecutionResult, EngineError> {
-    evm.env.tx = base.clone();
-    evm.env.tx.gas_limit = gas;
-    Ok(evm.transact()?.result)
-}
-
-// Independent exact-search fixture candidate. These transfer and storage
-// fixtures have a monotone success predicate over their gas limits. The
-// caller times the search separately from verifying execution at its answer.
-fn estimate(evm: &mut Engine<'_>, tx: &TxEnv) -> Result<(u64, ExecutionResult), EngineError> {
-    let first = run_at(evm, tx, CALL_INTRINSIC_GAS);
-    if let Err(EVMError::Database(key)) = first {
-        return Err(EVMError::Database(key));
-    }
-    if first.as_ref().is_ok_and(ExecutionResult::is_success) {
-        let gas = CALL_INTRINSIC_GAS * (ESTIMATE_PAD_DENOMINATOR + 1) / ESTIMATE_PAD_DENOMINATOR;
-        return Ok((gas, first?));
-    }
-    let mut unsuccessful = CALL_INTRINSIC_GAS;
-    let mut successful = tx.gas_limit;
-    let mut last = run_at(evm, tx, successful)?;
-    if !last.is_success() {
-        return Ok((successful, last));
-    }
-    while successful - unsuccessful > 1 {
-        let gas = unsuccessful + (successful - unsuccessful) / 2;
-        match run_at(evm, tx, gas) {
-            Ok(result) if result.is_success() => {
-                successful = gas;
-                last = result;
-            }
-            Ok(_) | Err(EVMError::Transaction(InvalidTransaction::CallGasCostMoreThanGasLimit)) => {
-                unsuccessful = gas;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok((successful + successful / ESTIMATE_PAD_DENOMINATOR, last))
+    evm.ctx.tx = base.clone();
+    evm.ctx.tx.gas_limit = gas;
+    replay_call(evm)
 }
 
 struct PreparedCase {
@@ -264,7 +279,8 @@ impl PreparedCase {
             .collect::<Result<_, _>>()?;
         let mut block = block_env(block)?;
         if let Some(address) = &case.input.coinbase_override {
-            block.coinbase = fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(address)?.into();
+            block.beneficiary =
+                fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(address)?.into();
         }
         Ok(Self {
             block,
@@ -282,18 +298,19 @@ impl PreparedCase {
     ) -> Result<Engine<'a>, EngineError> {
         let mut evm = prepare(memory, allow, &self.block, self.signed);
         for tx in &self.prefix {
-            evm.env.tx = tx.clone();
-            evm.transact_commit()?;
+            evm.transact_commit(tx.clone())?;
         }
-        evm.env.tx = self.tx.clone();
+        evm.ctx.tx = self.tx.clone();
         Ok(evm)
     }
 
     fn execute(&self, evm: &mut Engine<'_>) -> Result<(ExecutionResult, Option<u64>), EngineError> {
         if self.estimate {
-            estimate(evm, &self.tx).map(|(gas, result)| (result, Some(gas)))
+            estimate_replay::estimate_case(evm, &self.tx).map(|(gas, result)| (result, Some(gas)))
+        } else if self.signed {
+            evm.replay().map(|result| (result.result, None))
         } else {
-            evm.transact().map(|result| (result.result, None))
+            replay_call(evm).map(|result| (result, None))
         }
     }
 
@@ -389,16 +406,15 @@ fn check_case<'a>(case: &'a Case, prepared: &PreparedCase, memory: &Memory) -> C
 }
 
 fn check_precompiles(data: &Dataset) -> Result<(), Failure> {
-    let spec = revm::precompile::SpecId::from_spec_id(SpecId::SHANGHAI);
+    let spec = revm::precompile::PrecompileSpecId::from_spec_id(SpecId::SHANGHAI);
     let expected = data
         .precompiles
         .iter()
         .map(|address| fixed(address))
         .collect::<Result<HashSet<_>, _>>()?;
     let observed: HashSet<_> = revm::precompile::Precompiles::new(spec)
-        .fun
-        .keys()
-        .copied()
+        .addresses()
+        .map(|address| address.into_array())
         .collect();
     if observed != expected {
         return Err(format!("precompile set differs at {}", data.head.number).into());
@@ -449,14 +465,14 @@ impl WarmFixture {
         let address =
             |text| fixed::<{ litepulse_verify::state::ADDRESS_BYTES }>(text).map(Address::from);
         let mut evm = prepare(&self.state, None, &self.head, false);
-        evm.env.tx = TxEnv {
+        evm.ctx.tx = TxEnv {
             caller: address(from)?,
             gas_limit: self.call_gas_limit,
-            transact_to: TransactTo::Call(address(to)?),
+            kind: TxKind::Call(address(to)?),
             data: bytes(calldata)?.into(),
             ..TxEnv::default()
         };
-        let result = evm.transact()?.result;
+        let result = replay_call(&mut evm)?;
         if !result.is_success() {
             return Err(format!("verified fixture call failed: {result:?}").into());
         }
@@ -471,6 +487,9 @@ pub fn run_cli() -> Result<(), Failure> {
     let mode = arguments.next().ok_or("mode required")?;
     let file = arguments.next().ok_or("fixture file required")?;
     let output = arguments.next().ok_or("output file required")?;
+    if mode == "estimate-check" {
+        return estimate_replay::run(file, output);
+    }
     let datasets: Vec<Dataset> = serde_json::from_reader(fs::File::open(file)?)?;
     let mut checks = Vec::new();
     let mut samples: BTreeMap<&str, Vec<Sample>> = BTreeMap::new();
