@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1.8
+# Build with the repository root as the context. This file has its own ignore list.
+FROM rust:1.97.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+COPY pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
+RUN cargo build --locked --release -p litepulse && strip target/release/litepulse
+
+FROM debian:bookworm-slim
+RUN groupadd --system litepulse \
+    && useradd --system --gid litepulse --home-dir /var/lib/litepulse --no-create-home litepulse \
+    && install -d -o litepulse -g litepulse /var/lib/litepulse
+COPY --from=build /src/target/release/litepulse /usr/local/bin/litepulse
+COPY LICENSE.txt /usr/share/doc/litepulse/copyright
+USER litepulse:litepulse
+WORKDIR /var/lib/litepulse
+EXPOSE 8546
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/litepulse", "--listen", "0.0.0.0:8546", "--datadir", "/var/lib/litepulse"]

@@ -1,0 +1,10 @@
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+!pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
+!LICENSE.txt
+**/target
+**/.git

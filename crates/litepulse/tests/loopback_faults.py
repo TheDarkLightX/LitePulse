@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Exercise the service against synthetic Beacon and ETH/SNAP fixtures."""
+import argparse
+import contextlib
+import http.server
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+WPLS = "0xa1077a294dde1b09bb078844df40758a5d0f9a27"
+ABSENT = "0x0000000000000000000000000000000000000000"
+# Rust runtime SHUTDOWN_GRACE and Go readiness/dial-history boundaries.
+GRACE = 10
+HEAD_MAX_AGE = 90
+REDIAL = 35
+# Rust polling cadence plus the readiness State/SSE budgets.
+RECOVERY_LIMIT = REDIAL + 2 * GRACE
+# The HTTP test client must outlive the service.s 25 s RPC request budget.
+HTTP_TIMEOUT = 25 + 1
+# Reuse the service readiness cadence at finer resolution for loopback assertions.
+TICK = 0.2
+
+
+def request(url, payload=None):
+    try:
+        data = None if payload is None else json.dumps(payload).encode()
+        req = Request(url, data, {"Content-Type": "application/json"})
+        with urlopen(req, timeout=HTTP_TIMEOUT) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def balance(url, address=WPLS, selector="latest"):
+    return request(url, {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance",
+                         "params": [address, selector]})[1]
+
+
+def available(url, path="/ready"):
+    try:
+        return request(url + path)[1]
+    except (OSError, URLError, ValueError):
+        return {}
+
+
+def until(predicate, seconds=RECOVERY_LIMIT):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(TICK)
+    raise AssertionError(f"fixture condition did not hold within {seconds} seconds")
+
+
+def record(case, **result):
+    print(json.dumps({"case": case, "unix_s": time.time(), **result}), flush=True)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(GRACE + TICK * 5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise AssertionError("process exceeded its drain deadline")
+
+
+class Beacon(http.server.ThreadingHTTPServer):
+    def __init__(self, head):
+        super().__init__(("127.0.0.1", 0), BeaconHandler)
+        self.head = head
+        self.outage = False
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_port}"
+
+
+class BeaconHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.server.outage:
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        if self.path.startswith("/eth/v1/beacon/blinded_blocks/"):
+            data = {"message": {"body": {"execution_payload_header": self.server.head}}}
+        elif self.path == "/eth/v1/node/syncing":
+            data = {"head_slot": "1", "sync_distance": "0",
+                    "is_syncing": False, "is_optimistic": False}
+        elif self.path == "/eth/v1/node/peer_count":
+            data = {"connected": "1"}
+        else:
+            data = {}
+        body = json.dumps({"data": data}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@contextlib.contextmanager
+def serve_beacon(head):
+    with Beacon(head) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def peer(stack, binary, root, identity, timestamp, port=0):
+    mode_file = root / f"mode-{identity}"
+    if not mode_file.exists():
+        mode_file.write_text("good")
+    diagnostics = stack.enter_context((root / f"peer-{identity}.log").open("a"))
+    process = stack.enter_context(subprocess.Popen(
+        [binary, "--mode-file", mode_file, "--port", str(port),
+         "--timestamp", str(timestamp), "--identity", str(identity)],
+        stdout=subprocess.PIPE, stderr=diagnostics, text=True,
+    ))
+    stack.callback(stop, process)
+    url = process.stdout.readline().strip()
+    assert url.startswith("enode://") and "@127.0.0.1:" in url, url
+    return process, mode_file, url, json.loads(process.stdout.readline())
+
+
+def service(stack, binary, root, beacon, fixed, *flags):
+    if fixed is not None:
+        peers = root / "configured-peers"
+        peers.write_text("".join(url + "\n" for url in fixed))
+        flags = ("--peers", peers, "--no-discovery", *flags)
+    log = root / "service.log"
+    diagnostics = stack.enter_context(log.open("w"))
+    process = stack.enter_context(subprocess.Popen(
+        [binary, "--beacon", beacon.url, "--listen", "127.0.0.1:0",
+         "--datadir", root / "data", *flags],
+        cwd=root, stdout=diagnostics, stderr=diagnostics,
+    ))
+    stack.callback(stop, process)
+    try:
+        match = until(lambda: re.search(r"LitePulse listening on (127\.0\.0\.1:\d+)", log.read_text()), GRACE)
+    except AssertionError:
+        raise AssertionError(log.read_text()) from None
+    return process, "http://" + match.group(1), log
+
+
+def retained_ceiling(url):
+    stores = request(url + "/api/status")[1]["retainedMemory"]
+    assert stores["ceilingBytes"] == sum(store["cap"] for store in stores["stores"].values()), stores
+    assert all(0 <= store["bytes"] <= store["cap"] for store in stores["stores"].values()), stores
+    record("retained-memory", **stores)
+
+
+def verify_recovery(args, root):
+    with contextlib.ExitStack() as stack:
+        timestamp = int(time.time())
+        (root / "mode-1").write_text("bad")
+        first, mode, endpoint, head = peer(stack, args.peer, root, 1, timestamp)
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, log = service(stack, args.service, root, beacon, [endpoint])
+        until(lambda: "invalid account reply" in (root / "peer-1.log").read_text())
+        refused = balance(url)
+        assert refused.get("error", {}).get("code") == -32000, refused
+        assert request(url + "/api/status")[1]["p2p"]["snap"] == 0
+        assert "event=first_verified" not in log.read_text()
+        record("bad-admission", result=refused)
+
+        mode.write_text("good")
+        start = time.monotonic()
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+        record("verified-recovery", seconds=time.monotonic() - start)
+        retained_ceiling(url)
+
+        # Leave one active exchange without a response. The absent account
+        # deliberately misses the cache entry populated by the verified read.
+        mode.write_text("stall")
+        start = time.monotonic()
+        refused = balance(url, ABSENT)
+        elapsed = time.monotonic() - start
+        assert refused.get("error", {}).get("code") == -32000 and elapsed <= HTTP_TIMEOUT, refused
+        assert "held a SNAP reply" in (root / "peer-1.log").read_text()
+        assert request(url + "/ready")[0] == 503
+        assert request(url + "/api/status")[1]["p2p"]["snap"] == 0
+        stop(first)
+        record("mid-exchange-timeout", seconds=elapsed, result=refused)
+
+        mode.write_text("good")
+        start = time.monotonic()
+        _, _, replacement, head = peer(
+            stack, args.peer, root, 1, int(time.time()), int(endpoint.rsplit(":", 1)[1]),
+        )
+        assert replacement == endpoint
+        beacon.head = head
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+        assert process.poll() is None
+        record("all-peers-return", seconds=time.monotonic() - start)
+
+        # Stop the service while a request is blocked on the peer.
+        mode.write_text("stall")
+        active_reply = []
+        active = threading.Thread(target=lambda: active_reply.append(balance(url, ABSENT)))
+        active.start()
+        until(lambda: (root / "peer-1.log").read_text().count("held a SNAP reply") >= 2)
+        start = time.monotonic()
+        stop(process)
+        active.join(HTTP_TIMEOUT)
+        assert not active.is_alive()
+        assert active_reply and active_reply[0].get("error", {}).get("code") == -32000, active_reply
+        assert process.returncode == 0, log.read_text()
+        record("sigterm-in-flight", seconds=time.monotonic() - start, result=active_reply[0])
+
+
+def verify_disconnect(args, root):
+    with contextlib.ExitStack() as stack:
+        first, _, endpoint, head = peer(stack, args.peer, root, 6, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, _ = service(stack, args.service, root, beacon, [endpoint])
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+        started = time.monotonic()
+        stop(first)
+        until(lambda: available(url, "/api/status").get("p2p", {}).get("snap") == 0, 2 * GRACE + 1)
+        refusal = balance(url)
+        assert refusal.get("error", {}).get("message") == "no verified serving peers", refusal
+        assert request(url + "/ready")[0] == 503
+        record("all-peers-disconnect", seconds=time.monotonic() - started, result=refusal)
+        started = time.monotonic()
+        _, _, replacement, head = peer(
+            stack, args.peer, root, 6, int(time.time()), int(endpoint.rsplit(":", 1)[1]),
+        )
+        assert replacement == endpoint
+        beacon.head = head
+        until(lambda: available(url).get("ready"))
+        assert process.poll() is None and balance(url).get("result") == "0x2a"
+        record("all-peers-reconnect", seconds=time.monotonic() - started)
+
+
+def verify_bad_exchange(args, root):
+    with contextlib.ExitStack() as stack:
+        _, mode, endpoint, head = peer(stack, args.peer, root, 2, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        _, url, log = service(stack, args.service, root, beacon, [endpoint])
+        until(lambda: available(url).get("ready"))
+        # The readiness probe uses a separate reader, so the wallet
+        # request forces a fresh account proof.
+        mode.write_text("bad")
+        response = balance(url)
+        assert response.get("error", {}).get("code") == -32000, response
+        assert "verification_failed" in log.read_text()
+        assert request(url + "/api/status")[1]["p2p"]["snap"] == 0
+        record("bad-serving-reply", result=response)
+
+
+def verify_beacon(args, root):
+    with contextlib.ExitStack() as stack:
+        # The initial head stays within the age cutoff until the test
+        # disconnects Beacon and observes the real clock cross it.
+        timestamp = int(time.time()) - (HEAD_MAX_AGE - 2 * GRACE)
+        _, _, endpoint, head = peer(stack, args.peer, root, 3, timestamp)
+        _, _, alternate, new_head = peer(stack, args.peer, root, 5, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, _ = service(stack, args.service, root, beacon, [endpoint, alternate])
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+        beacon.outage = True
+        until(lambda: not available(url, "/api/status").get("consensus", {}).get("reachable", True), 2 * GRACE)
+        until(lambda: int(time.time()) - timestamp > HEAD_MAX_AGE, 2 * GRACE + 1)
+        result = balance(url)
+        assert result.get("error", {}).get("message") == "latest verified head is stale", result
+        assert request(url + "/ready")[0] == 503
+        head_status = request(url + "/api/status")[1]["head"]
+        assert head_status["ageSec"] > HEAD_MAX_AGE, head_status
+        record("beacon-stale", head_age=head_status["ageSec"], result=result)
+        beacon.head = new_head
+        beacon.outage = False
+        start = time.monotonic()
+        until(lambda: available(url).get("ready") and available(url, "/api/status").get(
+            "head", {}).get("hash") == new_head["block_hash"], 2 * GRACE)
+        assert process.poll() is None and balance(url).get("result") == "0x2a"
+        record("beacon-back", seconds=time.monotonic() - start)
+
+
+def verify_disk_at_start(args, root):
+    with serve_beacon({}) as beacon:
+        datadir = root / "data"
+        datadir.mkdir()
+        (datadir / "existing").write_bytes(b"\0" * 2)
+        result = subprocess.run(
+            [args.service, "--beacon", beacon.url, "--listen", "127.0.0.1:0",
+             "--datadir", datadir, "--disk.limit", "1B", "--no-discovery", "--peers", root / "peers"],
+            capture_output=True, text=True, timeout=GRACE,
+        )
+        assert result.returncode != 0 and "Exceeded" in result.stderr, result.stderr
+        record("disk-limit-at-start", exit=result.returncode)
+
+
+def verify_disk_at_runtime(args, root):
+    with contextlib.ExitStack() as stack:
+        _, _, endpoint, head = peer(stack, args.peer, root, 7, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, log = service(stack, args.service, root, beacon, [endpoint], "--disk.limit", "1MiB")
+        until(lambda: available(url).get("ready"))
+        file = root / "data" / "over-limit"
+        started = time.monotonic()
+        file.write_bytes(b"\0" * ((1 << 20) + 1))
+        # Go disk.interval default is one minute. One status polling pass
+        # can already be running when the interval elapses.
+        code = process.wait(timeout=60 + 2 * GRACE)
+        assert code != 0 and "disk limit exceeded" in log.read_text(), log.read_text()
+        record("disk-limit-at-runtime", exit=code, seconds=time.monotonic() - started)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--service", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--peer", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--tmpdir", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.tmpdir) as temporary:
+        root = Path(temporary)
+        failures = []
+        for check in (verify_recovery, verify_disconnect, verify_bad_exchange, verify_beacon,
+                      verify_disk_at_start, verify_disk_at_runtime):
+            directory = root / check.__name__
+            directory.mkdir()
+            if check == verify_disk_at_start:
+                with contextlib.ExitStack() as stack:
+                    _, _, endpoint, _ = peer(stack, args.peer, directory, 4, int(time.time()))
+                    (directory / "peers").write_text(endpoint + "\n")
+            try:
+                check(args, directory)
+            except Exception as error:
+                for log in directory.glob("*.log"):
+                    print(f"{log.name}\n{log.read_text()}")
+                failures.append((check.__name__, str(error)))
+        assert not failures, failures
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,4 @@
-//! Authenticated sessions to explicitly configured PulseChain peers.
+//! Authenticated PulseChain sessions and bounded wallet exchanges.
 
 use std::{
     collections::HashSet,
@@ -15,7 +15,8 @@ use std::{
 };
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
-use litepulse_verify::consensus::Verified;
+use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
+use litepulse_verify::{consensus::Verified, trie::Hasher};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -29,6 +30,9 @@ use rand_core::{OsRng, RngCore};
 
 use crate::{
     disk,
+    head::HeadClaim,
+    managed_peers,
+    read::Keccak,
     schedule::{Delays, attempt_deadline},
     submit::AdmittedTransaction,
 };
@@ -102,6 +106,7 @@ pub enum PoolError<E> {
     NoHead,
     Closed,
     Busy,
+    NoServingPeers,
     Poisoned,
     InvalidRequest,
     InvalidSnap(SnapRefusal),
@@ -116,6 +121,7 @@ impl<E> fmt::Display for PoolError<E> {
             Self::NoHead => f.write_str("no consensus head for the peer handshake"),
             Self::Closed => f.write_str("peer pool closed"),
             Self::Busy => f.write_str("no eligible idle peer slots"),
+            Self::NoServingPeers => f.write_str("no verified serving peers"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
             Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
@@ -366,14 +372,17 @@ fn unix_millis() -> u128 {
 #[derive(Default)]
 struct Control {
     head: Option<Head>,
+    probe: Option<Probe>,
     shutdown: Option<Instant>,
 }
 
-/// Each configured node identity owns one session slot. Independent callers
+/// Each admitted node identity owns one session slot. Independent callers
 /// can use independent peers, with a busy slot skipped without a lock wait.
 pub struct PeerPool {
-    secret: SecretKey,
-    peers: Vec<Peer>,
+    // Only library callers that select the fixed dial-on-demand constructor
+    // have a key here. Managed service sockets enter through admit_managed.
+    secret: Option<SecretKey>,
+    peers: RwLock<Vec<Arc<Peer>>>,
     control: RwLock<Control>,
     bootstrapped: AtomicBool,
     remembered: Option<RememberedPeers>,
@@ -448,12 +457,161 @@ impl PeerPool {
             return Err(ConfigError::NoPeers);
         }
         Ok(Self {
-            secret: load_key_with_guard(key_path, guard.as_deref())?,
-            peers,
+            secret: Some(load_key_with_guard(key_path, guard.as_deref())?),
+            peers: RwLock::new(peers.into_iter().map(Arc::new).collect()),
             control: RwLock::default(),
             bootstrapped: AtomicBool::new(false),
             remembered,
         })
+    }
+
+    pub fn managed(
+        fixed: Option<&Path>,
+        datadir: PathBuf,
+        discovery: bool,
+        disk: Arc<disk::DiskGuard>,
+    ) -> Result<(Self, managed_peers::Config), ConfigError> {
+        let mut roster = Vec::new();
+        if let Some(path) = fixed {
+            let mut text = String::new();
+            // The fixed roster has the same maximum record count and enode
+            // width as the persisted roster. The extra byte detects overflow.
+            fs::File::open(path)?
+                .take((MAX_REMEMBERED_BYTES + 1) as u64)
+                .read_to_string(&mut text)?;
+            if text.len() > MAX_REMEMBERED_BYTES {
+                return Err(ConfigError::TooManyPeers);
+            }
+            let mut addresses = Vec::new();
+            read_peers(&text, &mut HashSet::new(), &mut addresses)?;
+            if addresses.is_empty() {
+                return Err(ConfigError::NoPeers);
+            }
+            roster.extend(
+                addresses
+                    .into_iter()
+                    .map(|peer| ConfiguredPeer::new(peer.address.endpoint, peer.address.key)),
+            );
+        } else if !discovery {
+            return Err(ConfigError::NoPeers);
+        }
+        let key_path = datadir.join("nodekey");
+        let remembered = datadir.join("p2p/verified-peers.txt");
+        disk.check()?;
+        disk.owns(&key_path)?;
+        disk.owns(&remembered)?;
+        let key = Arc::new(load_key_with_guard(&key_path, Some(&disk))?);
+        let dial_guard = std::env::var_os("LITEPULSE_DIAL_JOURNAL")
+            .map(DialGuard::open)
+            .transpose()?;
+        let fallback = managed_peers::DEFAULT_ORDER;
+        let (order, adaptive) = match std::env::var("LITEPULSE_PEER_POLICY") {
+            Err(std::env::VarError::NotPresent) => (fallback, false),
+            Ok(value) if value == "signed" => (fallback, false),
+            Ok(value) if value == "fork" => (Order::CompatibleFork, false),
+            Ok(value) if value == "adaptive" => (fallback, true),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected signed, fork or adaptive peer policy",
+                )
+                .into());
+            }
+        };
+        Ok((
+            Self {
+                secret: None,
+                peers: RwLock::new(Vec::with_capacity(MAX_OUTBOUND)),
+                control: RwLock::default(),
+                bootstrapped: AtomicBool::new(false),
+                remembered: None,
+            },
+            managed_peers::Config {
+                fixed: roster,
+                key,
+                remembered,
+                disk,
+                discovery,
+                order,
+                adaptive,
+                dial_guard,
+            },
+        ))
+    }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.secret.is_none()
+    }
+
+    pub(crate) fn set_head_claim(&self, claim: &HeadClaim) -> Result<(), PoolError<Infallible>> {
+        let mut control = self.control.write().map_err(|_| PoolError::Poisoned)?;
+        if control.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        let head = claim.wire_head();
+        control.head = Some(head);
+        if self.is_managed() {
+            control.probe = Some(Probe {
+                head,
+                root: claim.state_root(),
+                key: Keccak.hash(&crate::status::STATE_PROBE_ACCOUNT),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn managed_probe(&self) -> Option<Probe> {
+        let control = self.control.read().ok()?;
+        control
+            .shutdown
+            .is_none()
+            .then_some(control.probe)
+            .flatten()
+    }
+
+    pub(crate) fn managed_connected(&self, id: PeerId) -> bool {
+        self.peers.read().is_ok_and(|peers| {
+            peers.iter().any(|peer| {
+                peer.connected.load(Ordering::Relaxed) && node_id(&peer.address.key) == id
+            })
+        })
+    }
+
+    pub(crate) fn admit_managed(
+        &self,
+        admitted: AdmittedSession,
+    ) -> Result<(), PoolError<Infallible>> {
+        let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+        control.head()?;
+        if !self.is_managed() {
+            return Err(PoolError::InvalidRequest);
+        }
+        let mut peers = self.peers.write().map_err(|_| PoolError::Poisoned)?;
+        peers.retain(|peer| peer.connected.load(Ordering::Relaxed));
+        let neighbor = admitted.peer();
+        let id = neighbor.node_id();
+        if peers.iter().any(|peer| node_id(&peer.address.key) == id) || peers.len() == MAX_OUTBOUND
+        {
+            return Err(PoolError::Busy);
+        }
+        let address = Enode {
+            endpoint: admitted.endpoint(),
+            key: neighbor.key,
+        };
+        let session = admitted.into_session();
+        peers.push(Arc::new(Peer {
+            address,
+            slot: Mutex::new(Slot {
+                session: Some(session),
+                ..Slot::default()
+            }),
+            connected: AtomicBool::new(true),
+        }));
+        Ok(())
+    }
+
+    fn slots<E>(&self) -> Result<Vec<Arc<Peer>>, PoolError<E>> {
+        Ok(self.peers.read().map_err(|_| PoolError::Poisoned)?.clone())
     }
 
     /// The beacon-named metadata seeds ETH Status on future dials.
@@ -465,7 +623,14 @@ impl PeerPool {
         // Session's optional socket counter has two AtomicU64 fields.
         let per_session = SNAPPY_TABLE_BYTES
             + crate::retention::shared_bytes::<[std::sync::atomic::AtomicU64; 2]>();
-        let fixed = self.peers.capacity() * size_of::<Peer>();
+        let peers = self.peers.read().ok()?;
+        let capacity = if self.is_managed() {
+            MAX_OUTBOUND
+        } else {
+            peers.len()
+        };
+        let index = peers.capacity() * size_of::<Arc<Peer>>();
+        let owner = crate::retention::shared_bytes::<Peer>();
         let (remembered, remembered_cap) = if let Some(book) = &self.remembered {
             // Restoring grows up to MAX_REMEMBERED_PEERS. Recording clones that
             // vector, appends at most one entry, then truncates to the limit.
@@ -481,18 +646,19 @@ impl PeerPool {
         } else {
             (0, 0)
         };
-        let active = self
-            .peers
+        let active = peers
             .iter()
             .filter(|peer| peer.connected.load(Ordering::Relaxed))
             .count();
         Some(crate::retention::Usage {
-            bytes: fixed
+            bytes: index
+                .checked_add(peers.len() * owner)?
                 .checked_add(remembered)?
                 .checked_add(active * per_session)?,
-            cap: fixed
+            cap: index
+                .checked_add(capacity * owner)?
                 .checked_add(remembered_cap)?
-                .checked_add(self.peers.len() * per_session)?,
+                .checked_add(capacity * per_session)?,
         })
     }
 
@@ -507,13 +673,13 @@ impl PeerPool {
 
     pub fn status(&self) -> Result<PeerStatus, PoolError<Infallible>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
-        let connected = self
-            .peers
+        let peers = self.peers.read().map_err(|_| PoolError::Poisoned)?;
+        let connected = peers
             .iter()
             .filter(|peer| peer.connected.load(Ordering::Relaxed))
             .count();
         Ok(PeerStatus {
-            configured: self.peers.len(),
+            configured: peers.len(),
             eth: connected,
             snap: connected,
             closed: control.shutdown.is_some(),
@@ -524,8 +690,9 @@ impl PeerPool {
     /// Each slot gets a share of the pass deadline so a partial frame on one
     /// connection leaves time for the other sessions.
     pub fn poll_idle(&self, deadline: Instant) -> Result<(), PoolError<Infallible>> {
-        let count = u32::try_from(self.peers.len()).map_err(|_| PoolError::InvalidRequest)?;
-        for (peer, remaining) in self.peers.iter().zip((1..=count).rev()) {
+        let peers = self.slots()?;
+        let count = u32::try_from(peers.len()).map_err(|_| PoolError::InvalidRequest)?;
+        for (peer, remaining) in peers.iter().zip((1..=count).rev()) {
             if Instant::now() >= deadline {
                 break;
             }
@@ -593,8 +760,11 @@ impl PeerPool {
         if Instant::now() >= deadline {
             return Err(BroadcastError::Deadline);
         }
-        let mut eligible = Vec::with_capacity(self.peers.len());
-        for peer in &self.peers {
+        let peers = self
+            .slots::<Infallible>()
+            .map_err(|_| BroadcastError::Unavailable)?;
+        let mut eligible = Vec::with_capacity(peers.len());
+        for peer in &peers {
             if let Ok(slot) = peer.slot.try_lock()
                 && slot.session.is_some()
             {
@@ -678,7 +848,7 @@ impl PeerPool {
         self.eth_observed(
             request,
             deadline,
-            self.peers.len(),
+            MAX_OUTBOUND,
             &mut WaveCounts::default(),
             verify,
         )
@@ -755,7 +925,7 @@ impl PeerPool {
         deadline: Instant,
         counts: &mut WaveCounts,
         mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
-    ) -> Result<(T, &Peer), PoolError<E>> {
+    ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
         self.exchange(
             Protocol::Snap {
@@ -763,7 +933,7 @@ impl PeerPool {
                 grouped: requests.len() > 1,
             },
             deadline,
-            self.peers.len(),
+            MAX_OUTBOUND,
             |session, until| {
                 let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
                 let started = Instant::now();
@@ -784,17 +954,28 @@ impl PeerPool {
         deadline: Instant,
         max_attempts: usize,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
-    ) -> Result<(T, &Peer), PoolError<E>> {
+    ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
         if Instant::now() >= deadline {
             return Err(PoolError::Deadline(Vec::new()));
         }
-        let mut eligible = Vec::with_capacity(self.peers.len());
-        for peer in &self.peers {
+        let peers = self.slots()?;
+        if self.is_managed()
+            && !peers
+                .iter()
+                .any(|peer| peer.connected.load(Ordering::Relaxed))
+        {
+            return Err(PoolError::NoServingPeers);
+        }
+        let mut eligible = Vec::with_capacity(peers.len());
+        for peer in peers {
             match peer.slot.try_lock() {
-                Ok(slot) if slot.can_exchange(Instant::now()) => {
-                    eligible.push((protocol.score(&slot), peer));
+                Ok(slot)
+                    if slot.can_exchange(Instant::now())
+                        && (!self.is_managed() || slot.session.is_some()) =>
+                {
+                    eligible.push((protocol.score(&slot), Arc::clone(&peer)));
                 }
                 Ok(_) | Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
@@ -806,8 +987,9 @@ impl PeerPool {
         if eligible.is_empty() {
             return Err(PoolError::Busy);
         }
-        let bootstrap =
-            matches!(protocol, Protocol::Eth) && !self.bootstrapped.swap(true, Ordering::Relaxed);
+        let bootstrap = !self.is_managed()
+            && matches!(protocol, Protocol::Eth)
+            && !self.bootstrapped.swap(true, Ordering::Relaxed);
         let mut verified = None;
         let mut failures = Vec::new();
         let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
@@ -831,11 +1013,11 @@ impl PeerPool {
                 continue;
             }
             let until = attempt_deadline(now, deadline, untried);
-            let answer = self.attempt(peer, &mut slot, head, protocol, until, &mut exchange);
+            let answer = self.attempt(&peer, &mut slot, head, protocol, until, &mut exchange);
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
             if let Some(shutdown) = control.shutdown {
                 drop(control);
-                close(peer, &mut slot, shutdown);
+                close(&peer, &mut slot, shutdown);
                 return Err(PoolError::Closed);
             }
             // Release the slot before handing shutdown the control lock.
@@ -875,10 +1057,13 @@ impl PeerPool {
         exchange: &mut impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<T, AttemptError<E>> {
         if slot.session.is_none() {
+            let Some(secret) = self.secret.as_ref() else {
+                return Err(AttemptError::Wire(session::Error::Disconnected(None)));
+            };
             let dial_started = unix_millis();
             let connected = Session::connect(
                 peer.address.endpoint,
-                &self.secret,
+                secret,
                 &peer.address.key,
                 CLIENT_NAME,
                 head,
@@ -955,7 +1140,7 @@ impl PeerPool {
             .map_err(|_| PoolError::Poisoned)?
             .shutdown = Some(deadline);
         let mut busy = false;
-        for peer in &self.peers {
+        for peer in &self.slots()? {
             match peer.slot.try_lock() {
                 Ok(mut slot) => close(peer, &mut slot, deadline),
                 Err(TryLockError::WouldBlock) => busy = true,
@@ -1450,8 +1635,14 @@ mod tests {
         let a = PeerPool::with_remembered(&fixed, &key, Some(&remembered)).unwrap();
         let b = PeerPool::new(&fixed, &key).unwrap();
         assert_eq!(a.status().unwrap().configured, 1);
-        assert_eq!(a.peers[0].address.endpoint, "[::1]:30303".parse().unwrap());
-        assert_eq!(a.secret.public_key(), b.secret.public_key());
+        assert_eq!(
+            a.peers.read().unwrap()[0].address.endpoint,
+            "[::1]:30303".parse().unwrap()
+        );
+        assert_eq!(
+            a.secret.as_ref().unwrap().public_key(),
+            b.secret.as_ref().unwrap().public_key()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

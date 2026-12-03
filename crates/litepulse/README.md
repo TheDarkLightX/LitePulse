@@ -1,139 +1,221 @@
 # LitePulse for Rust
 
-LitePulse is a PulseChain light JSON-RPC client under construction. The Go
-service remains the supported implementation.
-
-Run beside a PulseChain consensus client with its Beacon REST listener
-enabled. Supply a file with one serving peer enode URL per line and set
-`BEACON_MAX_RESPONSE_BYTES` for the largest Beacon response the deployment
-will accept.
+LitePulse is a PulseChain light JSON-RPC client. Give it a trusted Beacon
+REST endpoint and a writable working directory. It discovers execution peers
+and verifies state before serving a wallet.
 
 ```sh
-cargo run --locked -p litepulse -- \
-  --listen 127.0.0.1:8546 \
-  --http.max-connections "$HTTP_MAX_CONNECTIONS" \
-  --beacon http://127.0.0.1:3500 \
-  --beacon.max-response-bytes "$BEACON_MAX_RESPONSE_BYTES" \
-  --peers /path/to/serving-peers.txt \
-  --datadir /path/to/litepulse-data \
-  --headers.cache-bytes "$HEADERS_CACHE_BYTES" \
-  --history.body-cache-bytes "$BODY_CACHE_BYTES" \
-  --history.receipt-cache-bytes "$RECEIPT_CACHE_BYTES" \
-  --state.cache-entries "$STATE_CACHE_ENTRIES" \
-  --state.cache-bytes "$STATE_CACHE_BYTES" \
-  --state.code-cache-bytes "$STATE_CODE_CACHE_BYTES" \
-  --exec.read-set-bytes "$EXEC_READ_SET_BYTES"
+cargo build --locked --release -p litepulse
+./target/release/litepulse --beacon http://127.0.0.1:3500
 ```
 
-LitePulse follows the execution hash announced by the configured Beacon URL.
-It checks the exact RLP header hash before admitting the header and checks
-backfill headers against their child's parent hash. The header window
-supports upstream's `--headers.window`, `--logs.window`, `--blocks.window`,
-and `--state.window` flags. The Beacon-only follower has no safe pointer.
-The data directory holds this client's devp2p key and any remembered
-serving peer endpoints. An empty fixed-peer file is accepted when the
-directory already has remembered peers.
+See [Run LitePulse](QUICKSTART.md) for lighthouse-pulse, a balance check,
+Docker Compose, systemd, and troubleshooting. If the Go service occupies the
+wallet port, add `--listen 127.0.0.1:8546` to the Rust command.
 
-The binary prints the bound address and the block hash of each accepted
-head. It checks block bodies and receipts against those headers and serves
-recent block, transaction, receipt, log, and fee queries from verified data.
-The window keeps transaction envelopes with their checked sender, hash and
-fee inputs. Packed receipt and log records share a contiguous buffer per
-block. The service builds the requested JSON only when the data is read.
-At startup and after a new head it fills recent canonical bodies and receipts
-within the logs window. The background pass uses up to 64 history messages
-per head and reports its payload and frame bytes in `/api/status`.
-The status report also counts canonical headers, bodies and receipts in
-the configured history window at its displayed head. `historyCoverage`
-is null when that observation is unavailable.
-The service provides proof-backed `eth_getBalance`,
-`eth_getTransactionCount`, `eth_getStorageAt` and `eth_getCode` at the
-latest block or a linked block inside the state window. The configured
-consensus ingress owns the kernel's authority to name execution headers.
-Ancestor roots are derived through the kernel's checked parent links.
-Supply a positive `--state.cache-entries` limit and `--state.cache-bytes`
-budget for retained accounts, storage values and their indexes. Set
-`--state.code-cache-bytes` for retained code and its index. `eth_call` and `eth_estimateGas` run Shanghai execution
-against verified state. The service groups missing reads and remembers
-completed read sets within the caller's `--exec.read-set-bytes` budget.
-`eth_sendRawTransaction` checks the signature, chain ID, nonce and
-maximum transaction cost against the sender's verified account at the
-current head. Transaction propagation is disabled.
+## Trust
 
-State responses report SNAP waves, completed exchanges and bytes in
-`x-litepulse-*` headers. A wave can send several requests. Payload bytes
-count uncompressed RLP data, while frame bytes include RLPx framing.
-Responses pinned to one state block include its hash and number. Call
-responses also report execution passes and logical discovery waves,
-including cache-only waves.
+The configured Beacon endpoint names the latest and finalized execution
+heads. Use a Beacon node you trust to follow PulseChain. Its optimistic
+execution status is visible in `consensus.isOptimistic`.
 
-An explicit `--features alloc-profile` build reports allocations and
-requested bytes as `count/bytes` in `x-litepulse-alloc-*` headers. The
-counts cover JSON decoding and encoding, method dispatch, and ordinary
-response telemetry on the handler thread. HTTP framing and the
-allocation report's own headers are outside this scope.
+LitePulse checks the byte-for-byte hash of an execution header against the
+Beacon nomination. It checks each older header against its checked child's
+parent hash. A proof for a state query must match the checked header's state
+root. A storage proof must also match the account's checked storage root.
 
-Open the listen address in a browser for the status page: readiness with
-each check, wallet connection details, the chain head, peers, work and
-storage, and recent blocks. It is one static document compiled into the
-binary, served at `/dashboard` and at `/` to a client that accepts
-`text/html`. It reads `/api/status` from the same address every three
-seconds, loads nothing from elsewhere, and is sent with a content security
-policy that admits only its own script.
+LitePulse verifies code against the code hash in the checked account. It
+verifies transactions, withdrawals, and receipts against the commitments in
+checked headers. Contract calls and gas estimates execute locally using
+verified reads.
 
-To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
-with `--authrpc.max-connections "$ENGINE_MAX_CONNECTIONS"` and
-`--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret
-on the consensus client. Engine traffic uses this separate listener and
-requires a signed HS256 bearer token. Payloads in RPC mode are handled
-optimistically. Beacon REST supplies the latest and finalized heads.
-An authenticated forkchoice update can name a safe block already linked
-to the same latest head. Validator execution and deposit history are pending.
+LitePulse validates the signature, chain ID, nonce, and maximum cost of a
+submitted transaction against verified state. Transaction relay is disabled.
+RPC-mode Engine payloads remain optimistic.
 
-`GET /ready` returns the status of each readiness check and responds
-with 503 while a check is pending or failing. `GET /api/status` gives the
-operational snapshot. `GET /metrics` exposes Prometheus text metrics on
-the same listener. The state check requires a verified WPLS account proof
-from a recent canonical head.
+## Flags
 
-### Retained memory limits
+`litepulse --help` prints the same defaults. Byte and connection limits accept
+positive values. The port in a listen address can be zero to let the OS
+choose a free port.
 
-The service prints the retained-memory ceiling at startup and exposes it
-as `retainedMemory.ceilingBytes` in `GET /api/status`. Each entry under
-`retainedMemory.stores` reports charged `bytes` and its `cap`. The sum of
-the store caps gives the ceiling. Header, body, receipt, state, code and
-read-set figures include spare entries in their backing indexes and
-allocations still held by a reader. Header charges include a conservative
-share for their consensus nominations. Session, connection and Beacon
-buffer figures can be upper charges for backing they may hold.
+| Flag | Unit | Default | Reason |
+| --- | --- | --- | --- |
+| `--help, -h` | switch | `off` | Print this reference and exit. |
+| `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
+| `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
+| `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
+| `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
+| `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
+| `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
+| `--datadir` | directory path | `litepulse-data` | Keep node identity and remembered peers in a writable local directory. |
+| `--headers.window` | blocks | `8192` | Match the Go header window. |
+| `--logs.window` | blocks | `1024` | Match the Go body and receipt window. |
+| `--blocks.window` | blocks | `128` | Match the Go reorganization window. |
+| `--state.window` | blocks | `120` | Match the Go state availability window. |
+| `--headers.cache-bytes` | bytes | `16777216` | Use the measured full-window header and index allowance. |
+| `--history.body-cache-bytes` | bytes | `67108864` | Use the measured full-window checked-body allowance. |
+| `--history.receipt-cache-bytes` | bytes | `67108864` | Round observed full-window packed receipt backing up to the next binary power of two. |
+| `--state.cache-entries` | entries | `15540` | Use the measured state arena profile. |
+| `--state.cache-bytes` | bytes | `16777216` | Use the measured state arena and index allowance. |
+| `--state.code-cache-bytes` | bytes | `1032192` | Use the measured bytecode allowance. |
+| `--exec.read-set-bytes` | bytes | `995456` | Use the measured allowance for completed call read sets. |
+| `--disk.limit` | bytes | `3221225472` | Match the Go RPC data directory allowance. |
+| `--disk.total-limit` | bytes | `8000000000` | Match the Go RPC combined disk allowance. |
+| `--disk.watch` | directory paths | `empty` | Monitor only the execution data directory by default. |
+| `--authrpc.listen` | IP:port | `unset` | The authenticated Engine listener is opt-in. |
+| `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
+| `--authrpc.max-connections` | connections | `4` | Reserve independent slots using the measured HTTP connection profile. |
 
-Set each verified-cache budget in bytes using the height window and
-observed block mix of the deployment. The byte settings have no
-implicit defaults. The header cache includes an inclusive canonical
-index reserved at startup. Allow room for the next checked header batch
-and for shared values still held by readers. A valid history object
-that exceeds the remaining byte budget is refused. The follower and
-cache still enforce the configured height windows. State, code and
-read-set retention is optional for the result of a successful verified
-read. A cache at capacity can cause later requests to fetch again.
-Choose `--http.max-connections` for the highest concurrent connection
-population the public listener should admit. The Engine listener has
-an independent limit.
+The Go RPC port, four block windows, and two disk limits come from
+[`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L97).
+Rust binds loopback by default. A nonloopback listen address exposes the public
+JSON-RPC listener to the network.
 
-The ceiling accounts for retained application storage. Active request
-scratch, thread stacks, allocator arenas, kernel sockets, mapped code
-and files contribute separately to process memory. The Go service's
-`cache.bytes` and `cache.cap` describe its disk-backed verified state
-and code cache. Rust's `retainedMemory` measures its in-process caches
-and buffers.
+The measured wallet profile sizes the HTTP connection registry. Engine
+connections use a separate registry. For the Engine API, set both
+`--authrpc.listen` and `--authrpc.jwtsecret`. The JWT secret file contains a
+32-byte hexadecimal JWT key shared with the consensus client. Engine requests
+require an HS256 bearer token.
 
-The default execution-directory ceiling is 3 GiB. The execution directory
-plus directories listed in `--disk.watch` have an 8 GB ceiling. Use
-`--disk.limit` and `--disk.total-limit` to set explicit ceilings. A disk
-limit violation exits with a failure status. SIGINT and SIGTERM stop new
-work and allow active HTTP handlers up to ten seconds to finish.
+A peer file contains one numeric enode URL per line. Use `--no-discovery`
+with `--peers` to confine all connections to that file. With discovery on,
+configured peers come first, followed by remembered hints and discovery.
 
-The wallet workload tools can freeze requests at a sampled block and
-compare JSON-RPC answers from the Rust and Go services. See the
-[workload guide](../../bench/WORKLOAD.md) for the sampler, paired driver
-and timing eligibility rules.
+`LITEPULSE_PEER_POLICY` can select `signed`, `fork`, or `adaptive`.
+`LITEPULSE_DIAL_JOURNAL` can name an existing shared attempt journal. The first
+line of a journal is a positive decimal limit padded to 20 digits. Each `+`
+after the newline reserves an attempt before the socket is opened.
+
+## Peer limits
+
+The service reads the PulseChain bootnodes from the
+[Go service's seed declaration](../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go).
+A connected candidate must present a WPLS account proof for the root named by
+Beacon before it joins the serving roster. The service aims to hold two
+admitted peers so one can replace a failed peer.
+
+The signed policy prioritizes signed compatible fork records that advertise
+SNAP. It widens at discovery exhaustion or after the SNAP response interval
+without an eligible preferred candidate. The fork policy uses the Go
+[compatible fork filter](../../pulselite/internal/p2pnet/node.go#L288).
+The adaptive policy reduces the number of new attempts when a peer is held.
+
+At most 16 outbound attempts can be in flight. The service also permits at most
+16 launches per rolling 35-second interval. The Go settings behind these bounds
+are the default 50 peer capacity, the outbound ratio of three, and the
+[dial history and inbound throttle](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/server.go#L45).
+
+A discovery pass caps its identities and queries at the Go discovery table's
+bucket capacity. It uses the Go refresh interval as its deadline. The manager
+pauses discovery when it holds enough serving peers. The peer book keeps the
+most recent 16 admissions and ignores entries older than the Go discovery seed
+age. It writes the book to `p2p/verified-peers.txt` under the data directory.
+The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
+[Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
+
+## Readiness and failure behavior
+
+`GET /ready` returns 200 when all checks pass and 503 otherwise. Its JSON fields
+are `ready`, `state`, `summary`, and `checks`. Each check has an `id`, `label`,
+`ok` boolean, `state` and `detail`. Individual states are `ok`, `pending`,
+and `fail`.
+
+| Check | Passing condition |
+| --- | --- |
+| `consensus` | Beacon is reachable, reports it is synced, and is at most two slots behind. |
+| `head` | The checked execution head is at most 90 seconds old and at most three blocks behind the observed network head. |
+| `peers` | At least one proof-admitted serving session is available. |
+| `state` | The recent WPLS probe succeeded on the current canonical chain and is within six blocks and the configured state window. |
+
+The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
+Latest and pending RPC reads check freshness against the timestamp of the
+pinned head. The age boundary also applies after a slow exchange finishes.
+
+An idle TCP disconnect is checked within one operations cycle and the next
+idle pass. The four-second idle, Beacon and proof budgets and the five-second
+polling interval give 21 seconds, plus scheduling time. A serving socket
+that goes silent is checked by request deadlines and the periodic state probe.
+
+| Fault | Service behavior | Check |
+| --- | --- | --- |
+| All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
+| Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
+| Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
+| Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
+| Process restarts | The verified peer book supplies dial hints. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
+| SIGINT or SIGTERM during a request | Listeners stop accepting new work and active handlers can drain for up to ten seconds. | Runtime tests and loopback SIGTERM |
+| Configured disk limit is exceeded | Startup refuses an already-over-limit directory. Runtime charges prospective writes and checks filesystem usage every minute. Actual over-limit usage causes a nonzero exit. | Disk unit tests and loopback cap fixture |
+
+## Status
+
+`GET /api/status` includes all readiness fields. It adds the following fields.
+Unavailable observations may be null. Head, finalized, and peer objects are
+omitted until they can be reported.
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `mode`, `validation`, `chainId` | Build version, RPC mode, execution-validation setting, and chain identifier. |
+| `uptimeSec`, `networkHead`, `finalized` | Seconds since startup, observed head number and finalized block number. |
+| `head`, `recentBlocks` | Checked blocks. Each has `number`, `hash`, Unix `time`, `ageSec`, `txs`, `gasUsed`, `gasLimit` and `baseFeeGwei`. An unknown transaction count is −1. |
+| `p2p` | Live `eth` and serving `snap` session counts. |
+| `gas` | `baseFeeGwei` and local `gasPriceGwei` observations. |
+| `consensus` | Beacon `reachable`, `headSlot`, `syncDistance`, `isSyncing`, `isOptimistic`, `peers`, and optional `error`, `downSec` and `stalledSec`. |
+| `stateProbe` | Probe `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
+| `cache` | Verified cache `bytes` and `cap`. |
+| `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
+| `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
+| `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
+| `window` | Retained `headers`, `txs`, and earliest `logsFrom` and `stateFrom` block numbers. |
+| `verified` | Reserved fields `proofs`, `proofsFailed`, `headers`, `receipts`, `codes`, and `cacheHitRatio` currently report null. |
+| `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
+| `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
+
+The service prints the retained-memory ceiling at startup. It is the sum of
+the cap for each reported store. A request can retain checked objects after
+they leave a live index, and their backing stays charged until it is released.
+
+Header, body and receipt charges include their indexes. The header index
+admits an inclusive canonical window and leaves room for the next checked
+batch. If checked history exceeds its byte allowance, a request can receive
+a capacity error even inside its block window.
+
+The state, code and call read-set limits may cause subsequent requests to
+fetch verified data again. Session and input-buffer charges reserve upper
+bounds. Process RSS also includes allocator arenas, thread stacks, mapped
+code and active request scratch.
+
+## Metrics and response telemetry
+
+`GET /metrics` serves Prometheus text on the public listener. It samples
+`pulselite_head_block`, `pulselite_cache_bytes`, `pulselite_disk_bytes`
+with an `execution`, `watched` or `total` component, and
+`pulselite_p2p_peers` and `pulselite_p2p_snap_peers`.
+
+It also samples `pulselite_rpc_http_requests_total` and the
+`pulselite_rpc_http_seconds` sum and count. Fields without a current
+observation have no sample. Other Go-compatible metric families expose
+HELP and TYPE metadata. The full list comes from
+[`status.rs`](src/status.rs).
+
+Public responses pinned to one block include its hash and number in the
+`x-litepulse-state-block-*` headers. State and call responses also expose
+SNAP exchanges and data volume. A build with Cargo feature
+`alloc-profile` includes JSON, dispatch and telemetry allocation counts.
+
+The dashboard is served at `/dashboard` and to HTML clients at `/`. It reads
+`/api/status` from the same listener. The
+[wallet workload guide](../../bench/WORKLOAD.md) covers pinned comparisons.
+
+## Loopback fault check
+
+Build the Rust binary and the Go fixture with the checkout's toolchains.
+Use a writable temporary directory for the fixture binary and test data.
+
+```sh
+cargo build --locked -p litepulse
+(cd pulselite && go build -mod=vendor -o "$TMPDIR/litepulse-fixture" \
+  ../crates/litepulse/tests/fixtures/peer.go)
+python3 -B crates/litepulse/tests/loopback_faults.py --service target/debug/litepulse \
+  --peer "$TMPDIR/litepulse-fixture" --tmpdir "$TMPDIR"
+```

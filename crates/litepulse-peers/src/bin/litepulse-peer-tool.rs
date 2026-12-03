@@ -278,7 +278,10 @@ fn run(
         .filter(|&until| until > start)
         .ok_or("bad run limit")?;
     let mut probe = target(target_path)?;
-    let mut pool = PeerPool::new(key.clone(), config.policy, config.limits, start)?;
+    let guard = std::env::var_os("LITEPULSE_DIAL_JOURNAL")
+        .map(|path| litepulse_peers::DialGuard::open(Path::new(&path)))
+        .transpose()?;
+    let mut pool = PeerPool::new_guarded(key.clone(), config.policy, config.limits, start, guard)?;
     let mut remembered = remembered_path
         .map(|path| {
             RememberedFile::load(

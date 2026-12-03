@@ -41,6 +41,29 @@ pub struct DiscoveryConfig {
     pub follow_neighbors: bool,
 }
 
+/// Upper charge for a frontier, seed list and the queued candidate backing
+/// when a caller buffers at most one candidate per queried identity.
+pub fn backing_ceiling(nodes: NonZeroUsize) -> Option<usize> {
+    let count = nodes.get();
+    // The standard HashSet uses power-of-two buckets at up to a 7/8 load.
+    // Charge two power-of-two bounds for its entries plus control bytes.
+    let slots = count.checked_next_power_of_two()?.checked_mul(2)?.max(4);
+    // The pinned HashSet mirrors one group of control bytes after the buckets.
+    const CONTROL_GROUP: usize = size_of::<u128>();
+    let seen = slots
+        .checked_mul(size_of::<Hash>() + size_of::<u8>())?
+        .checked_add(CONTROL_GROUP)?;
+    // VecDeque and Vec grow geometrically. A signed record is smaller than
+    // its complete datagram. A buffered candidate owns one such record.
+    let frontier = slots.checked_mul(size_of::<LearnedNode>() + size_of::<Neighbor>())?;
+    let candidates = count.checked_add(1)?.checked_mul(
+        size_of::<DiscoveredCandidate>()
+            + size_of::<(usize, Box<DiscoveredCandidate>)>()
+            + MAX_DATAGRAM,
+    )?;
+    seen.checked_add(frontier)?.checked_add(candidates)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscoverySource {
     Bootnode,
@@ -409,7 +432,7 @@ impl Frontier {
 }
 
 /// Public TCP fallback eligibility. The session must still authenticate the peer.
-pub(crate) fn is_public(peer: &Neighbor) -> bool {
+pub fn is_public(peer: &Neighbor) -> bool {
     peer.endpoint.tcp != 0 && public_ip(peer.endpoint.ip)
 }
 

@@ -12,6 +12,7 @@ use std::{
 };
 
 use litepulse_verify::{
+    consensus::TrustedRoot,
     state::Address,
     trie::{Digest, Hasher},
 };
@@ -29,7 +30,7 @@ use crate::{
     receipts,
     retention::{Budget, Index, Lease, Usage as RetentionUsage, shared_bytes},
     rpc::{block_number, block_selector, fixed_hex},
-    status::{HistoryCoverage, HistoryPrefetch, Usage},
+    status::{HistoryCoverage, HistoryPrefetch, Usage, head_age, head_age_is_fresh, unix_now},
     transaction::{MinedLocation, Transaction, TxError},
 };
 
@@ -270,6 +271,7 @@ pub(crate) struct Context<'a> {
     pub(crate) window: &'a RwLock<HeaderWindow>,
     pub(crate) peers: Option<&'a PeerPool>,
     meter: Option<Meter<'a>>,
+    latest: Option<&'a Cell<Option<u64>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +286,7 @@ impl<'a> Context<'a> {
             window: follower.window(),
             peers: Some(follower.peers()),
             meter: None,
+            latest: None,
         }
     }
 
@@ -292,6 +295,7 @@ impl<'a> Context<'a> {
             window,
             peers: None,
             meter: None,
+            latest: None,
         }
     }
 
@@ -307,6 +311,7 @@ impl<'a> Context<'a> {
             window: self.window,
             peers: self.peers,
             meter: Some(Meter { counts, limit }),
+            latest: self.latest,
         }
     }
 
@@ -331,12 +336,58 @@ impl<'a> Context<'a> {
         result
     }
 
+    pub(crate) fn track_latest<'b>(self, latest: &'b Cell<Option<u64>>) -> Context<'b>
+    where
+        'a: 'b,
+    {
+        Context {
+            latest: Some(latest),
+            ..self
+        }
+    }
+
+    pub(crate) fn check_latest_at(self, timestamp: u64, now: u64) -> Result<(), ResolveError> {
+        if !head_age_is_fresh(head_age(now, timestamp)) {
+            return Err(ResolveError::StaleHead);
+        }
+        if !self
+            .peers
+            .and_then(|peers| peers.status().ok())
+            .is_some_and(|peers| peers.snap > 0)
+        {
+            return Err(ResolveError::NoServingPeers);
+        }
+        Ok(())
+    }
+
+    fn check_latest(self, selector: BlockSelector, header: &Header) -> Result<(), ResolveError> {
+        if matches!(selector, BlockSelector::Latest | BlockSelector::Pending)
+            && let Some(latest) = self.latest
+            && self.peers.is_some_and(PeerPool::is_managed)
+        {
+            self.check_latest_at(header.timestamp(), unix_now())?;
+            latest.set(Some(header.timestamp()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_state(
+        self,
+        selector: BlockSelector,
+    ) -> Result<(Arc<Header>, TrustedRoot<Keccak>), Error> {
+        let window = self.window.read().map_err(|_| Error::Unavailable)?;
+        let selection = window.resolve_state(selector).map_err(Error::Header)?;
+        self.check_latest(selector, &selection.0)
+            .map_err(Error::Header)?;
+        Ok(selection)
+    }
+
     fn lookup(self, selector: BlockSelector) -> Result<Arc<Header>, Error> {
-        self.window
-            .read()
-            .map_err(|_| Error::Unavailable)?
-            .resolve(selector)
-            .map_err(Error::Header)
+        let window = self.window.read().map_err(|_| Error::Unavailable)?;
+        let header = window.resolve(selector).map_err(Error::Header)?;
+        self.check_latest(selector, &header)
+            .map_err(Error::Header)?;
+        Ok(header)
     }
 
     fn body_floor(self) -> Result<u64, Error> {
@@ -1178,6 +1229,14 @@ impl LogFilter {
                 return Err(Error::OutsideBodyWindow);
             }
             return Ok(vec![header]);
+        }
+        if [self.from, self.to].into_iter().any(|selector| {
+            selector.is_none_or(|selector| {
+                matches!(selector, BlockSelector::Latest | BlockSelector::Pending)
+            })
+        }) {
+            ctx.check_latest(BlockSelector::Latest, &head)
+                .map_err(Error::Header)?;
         }
         let number = |selector| match selector {
             None => Ok(head.number()),

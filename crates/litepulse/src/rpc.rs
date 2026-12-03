@@ -16,7 +16,7 @@ use crate::{
     head::{BlockSelector, HeaderWindow, ResolveError},
     live_call::{Calls, Source},
     peers::WaveCounts,
-    per_head::{Context, History, RPC_DEADLINE},
+    per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
     read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
     submit,
@@ -193,7 +193,9 @@ impl Rpc {
         trace: &mut StateTrace,
     ) -> Result<Value, RpcError> {
         let error = |cause: StateError| RpcError::new(cause.code(), cause.to_string());
-        match method {
+        let latest = Cell::new(None);
+        let context = context.map(|ctx| ctx.track_latest(&latest));
+        let answer = match method {
             "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
                 trace.used = true;
                 self.read_state(context, method, params, trace)
@@ -220,7 +222,14 @@ impl Rpc {
                     None => Err(RpcError::method_not_found(method)),
                 }
             }
+        }?;
+        if let (Some(ctx), Some(timestamp)) = (context, latest.get()) {
+            // An exchange can span the age boundary. Recheck the timestamp
+            // of the pinned answer, even if the follower has since advanced.
+            ctx.check_latest_at(timestamp, crate::status::unix_now())
+                .map_err(|cause| error(StateError::Resolve(cause)))?;
         }
+        Ok(answer)
     }
 
     fn read_state(
@@ -233,12 +242,7 @@ impl Rpc {
         let (address, slot, selector) =
             state_params(method, params).ok_or(StateError::InvalidParams)?;
         let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
-        let (header, root) = ctx
-            .window
-            .read()
-            .map_err(|_| StateError::WindowUnavailable)?
-            .resolve_state(selector)
-            .map_err(StateError::Resolve)?;
+        let (header, root) = ctx.resolve_state(selector).map_err(StateError::selection)?;
         trace.pin(header.number(), header.hash());
         let reader = &self
             .state
@@ -288,11 +292,8 @@ impl Rpc {
             .map_err(|cause| error(StateError::Call(cause)))?;
         let ctx = ctx.ok_or_else(|| error(StateError::Resolve(ResolveError::NoHead)))?;
         let (header, root) = ctx
-            .window
-            .read()
-            .map_err(|_| error(StateError::WindowUnavailable))?
             .resolve_state(call.selector)
-            .map_err(|cause| error(StateError::Resolve(cause)))?;
+            .map_err(|cause| error(StateError::selection(cause)))?;
         trace.pin(header.number(), header.hash());
         let state = self
             .state
@@ -337,15 +338,13 @@ impl Rpc {
         let envelope = submit::Envelope::decode(&raw).map_err(refusal)?;
         let ctx = ctx.ok_or_else(|| state_error(StateError::Resolve(ResolveError::NoHead)))?;
         let selection = ctx
-            .window
-            .read()
-            .map_err(|_| state_error(StateError::WindowUnavailable))?
-            .resolve_state(BlockSelector::Latest);
+            .resolve_state(BlockSelector::Latest)
+            .map_err(StateError::selection);
         // Preserve the pre-check order: a missing head precedes recovery,
         // while an available header without an authenticated root does not.
         let selection = match selection {
-            Err(ResolveError::RootUnavailable) => None,
-            Err(error) => return Err(state_error(StateError::Resolve(error))),
+            Err(StateError::Resolve(ResolveError::RootUnavailable)) => None,
+            Err(error) => return Err(state_error(error)),
             Ok(selection) => Some(selection),
         };
         let checked = envelope.check_signature().map_err(refusal)?;
@@ -465,6 +464,13 @@ enum StateError {
 }
 
 impl StateError {
+    fn selection(error: HistoryError) -> Self {
+        match error {
+            HistoryError::Header(error) => Self::Resolve(error),
+            _ => Self::WindowUnavailable,
+        }
+    }
+
     fn code(&self) -> i32 {
         match self {
             Self::InvalidParams => -32602,

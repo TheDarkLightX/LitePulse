@@ -16,6 +16,7 @@ base64 = "=0.22.1"
 hex = "0.4"
 hmac = "=0.12.1"
 k256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+litepulse-peers = { path = "../litepulse-peers" }
 litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }
 rand_core = { version = "0.6", features = ["getrandom"] }

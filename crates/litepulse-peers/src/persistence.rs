@@ -11,7 +11,7 @@ use std::{
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use litepulse_wire::discovery::{self, Endpoint, Neighbor};
 
-use crate::{PeerId, discovery::is_public};
+use crate::{PeerId, btree_backing, discovery::is_public};
 
 #[derive(Debug)]
 pub enum EnodeError {
@@ -100,13 +100,18 @@ impl Remembered {
 // Bound layout: scheme (8), 128 hex digits, @ (1), bracketed IPv6
 // with decimal scope and port (at most 58), discport (15), tab (1),
 // decimal u64 (20), CRLF (2). Keep layout arithmetic explicit.
-const MAX_LINE: usize = 8 + 128 + 1 + 58 + 15 + 1 + 20 + 2;
+pub const REMEMBERED_RECORD_BYTES: usize = 8 + 128 + 1 + 58 + 15 + 1 + 20 + 2;
 
 #[derive(Default)]
 pub struct RememberedFile {
     pub peers: BTreeMap<PeerId, Remembered>,
     pub malformed: usize,
     pub stale: usize,
+}
+
+/// Upper charge for the backing of one remembered-peer index.
+pub fn remembered_backing_ceiling(peers: std::num::NonZeroUsize) -> Option<usize> {
+    btree_backing::<PeerId, Remembered>(peers.get())
 }
 
 impl RememberedFile {
@@ -119,7 +124,7 @@ impl RememberedFile {
         max_peers: std::num::NonZeroUsize,
     ) -> io::Result<Self> {
         let mut result = Self::default();
-        let mut line = Vec::with_capacity(MAX_LINE);
+        let mut line = Vec::with_capacity(REMEMBERED_RECORD_BYTES);
         let mut oversized = false;
         loop {
             let bytes = input.fill_buf()?;
@@ -131,7 +136,7 @@ impl RememberedFile {
             }
             let newline = bytes.iter().position(|&byte| byte == b'\n');
             let consumed = newline.map_or(bytes.len(), |position| position.saturating_add(1));
-            if line.len().saturating_add(consumed) > MAX_LINE {
+            if line.len().saturating_add(consumed) > REMEMBERED_RECORD_BYTES {
                 oversized = true;
             }
             if !oversized && let Some(part) = bytes.get(..consumed) {
@@ -192,10 +197,14 @@ impl RememberedFile {
             WRITE_SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         let temporary = std::path::PathBuf::from(temporary);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
         let result = (|| {
             for record in self.peers.values() {
                 let stamp = record
@@ -205,7 +214,17 @@ impl RememberedFile {
                 writeln!(file, "{}\t{}", enode(&record.peer), stamp.as_secs())?;
             }
             file.sync_all()?;
-            fs::rename(&temporary, path)
+            fs::rename(&temporary, path)?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                let directory = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                File::open(directory)?.sync_all()?;
+            }
+            Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -227,7 +246,7 @@ mod tests {
             "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
         );
         let enode = format!("enode://{key}@1.1.1.1:30303");
-        let mut bytes = vec![b'x'; MAX_LINE + 1];
+        let mut bytes = vec![b'x'; REMEMBERED_RECORD_BYTES + 1];
         bytes.extend_from_slice(b"\n\xff\n");
         bytes.extend_from_slice(
             format!("{enode}\t10\n{enode}\t89\n{enode}\t99\n{enode}\t101").as_bytes(),

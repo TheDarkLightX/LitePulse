@@ -23,6 +23,7 @@ use litepulse::{
     follow::Follower,
     head::{Beacon, HeaderWindow, WindowConfig},
     jwt::JwtSecret,
+    managed_peers,
     peers::PeerPool,
     read::Keccak,
     retention::Usage as StoreUsage,
@@ -31,20 +32,15 @@ use litepulse::{
     status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
 };
 
-const USAGE: &str = "usage: litepulse --listen <IP:PORT> --http.max-connections <COUNT> \
-    [--beacon <URL> --beacon.max-response-bytes <BYTES> --peers <FILE> --datadir <DIRECTORY>] \
-    [--headers.window <BLOCKS>] [--logs.window <BLOCKS>] \
-    [--blocks.window <BLOCKS>] [--state.window <BLOCKS>] \
-    [--headers.cache-bytes <BYTES>] \
-    [--history.body-cache-bytes <BYTES> --history.receipt-cache-bytes <BYTES>] \
-    [--state.cache-entries <COUNT> --state.cache-bytes <BYTES> --state.code-cache-bytes <BYTES>] \
-    [--exec.read-set-bytes <BYTES>] \
-    [--disk.limit <SIZE>] [--disk.total-limit <SIZE>] [--disk.watch <DIRECTORIES>] \
-    [--authrpc.listen <IP:PORT> --authrpc.jwtsecret <FILE> --authrpc.max-connections <COUNT>]";
+mod settings;
+
+use settings::Flag;
+
+const USAGE: &str = "usage: litepulse [--beacon URL] [OPTIONS], see --help";
 
 struct Settings {
     address: SocketAddr,
-    source: Option<Source>,
+    source: Option<(Source, managed_peers::Config)>,
     http_connections: NonZeroUsize,
     engine: Option<(SocketAddr, JwtSecret, NonZeroUsize)>,
     cache: Option<CacheLimits>,
@@ -54,62 +50,69 @@ struct Source {
     follower: Arc<Follower>,
     disk: Arc<DiskGuard>,
     disk_limit: u64,
+    peer_discovery_memory: usize,
 }
 
 fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dyn Error>> {
+    let flags = settings::Flags::new();
     let mut args = env::args_os().skip(1);
-    let mut address = None;
+    let mut address = settings::LISTEN;
     let mut beacon = None;
-    let mut response_bytes = None::<NonZeroUsize>;
+    let mut response_bytes = settings::BEACON_BYTES;
     let mut peers = None::<PathBuf>;
-    let mut datadir = None::<PathBuf>;
+    let mut discovery = true;
+    let mut datadir = PathBuf::from(settings::DATADIR);
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
-    let mut http_connections = None::<NonZeroUsize>;
-    let mut engine_connections = None::<NonZeroUsize>;
-    let mut header_bytes = None::<NonZeroUsize>;
-    let mut body_bytes = None::<NonZeroUsize>;
-    let mut receipt_bytes = None::<NonZeroUsize>;
-    let mut state_bytes = None::<NonZeroUsize>;
+    let mut http_connections = settings::HTTP_CONNECTIONS;
+    let mut engine_connections = settings::HTTP_CONNECTIONS;
+    let mut has_engine_connections = false;
+    let mut header_bytes = settings::HEADER_BYTES;
+    let mut cache = settings::cache();
     let mut windows = WindowConfig::default();
-    let mut state_entries = None;
-    let mut code_bytes = None;
-    let mut read_set_bytes = None;
     let mut disk_limits = DiskLimits::default();
     let mut watched = Vec::new();
-    while let Some(flag) = args.next() {
-        let flag = flag.to_str().ok_or(USAGE)?;
-        if flag == "--help" || flag == "-h" {
+    while let Some(name) = args.next() {
+        let name = name.to_str().ok_or(USAGE)?;
+        let flag = flags.get(name).ok_or(USAGE)?;
+        if matches!(flag, Flag::Help) {
             return Ok(None);
+        }
+        if matches!(flag, Flag::NoDiscovery) {
+            discovery = false;
+            continue;
         }
         let value = args.next().ok_or(USAGE)?;
         match flag {
-            "--peers" => peers = Some(value.into()),
-            "--datadir" => datadir = Some(value.into()),
-            "--authrpc.jwtsecret" => jwt_secret = Some(value.into()),
+            Flag::Peers => peers = Some(value.into()),
+            Flag::DataDir => datadir = value.into(),
+            Flag::AuthJwt => jwt_secret = Some(value.into()),
             flag => {
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
-                    "--listen" => address = Some(value.parse()?),
-                    "--http.max-connections" => http_connections = Some(value.parse()?),
-                    "--authrpc.max-connections" => engine_connections = Some(value.parse()?),
-                    "--headers.cache-bytes" => header_bytes = Some(value.parse()?),
-                    "--history.body-cache-bytes" => body_bytes = Some(value.parse()?),
-                    "--history.receipt-cache-bytes" => receipt_bytes = Some(value.parse()?),
-                    "--state.cache-bytes" => state_bytes = Some(value.parse()?),
-                    "--authrpc.listen" => auth_address = Some(value.parse()?),
-                    "--beacon" => beacon = Some(value.to_owned()),
-                    "--beacon.max-response-bytes" => response_bytes = Some(value.parse()?),
-                    "--headers.window" => windows.headers = value.parse()?,
-                    "--logs.window" => windows.logs = value.parse()?,
-                    "--blocks.window" => windows.blocks = value.parse()?,
-                    "--state.window" => windows.state = value.parse()?,
-                    "--state.cache-entries" => state_entries = Some(value.parse()?),
-                    "--state.code-cache-bytes" => code_bytes = Some(value.parse()?),
-                    "--exec.read-set-bytes" => read_set_bytes = Some(value.parse()?),
-                    "--disk.limit" => disk_limits.execution = disk_size(value)?,
-                    "--disk.total-limit" => disk_limits.total = disk_size(value)?,
-                    "--disk.watch" => watched.extend(
+                    Flag::Listen => address = value.parse()?,
+                    Flag::HttpConnections => http_connections = value.parse()?,
+                    Flag::AuthConnections => {
+                        engine_connections = value.parse()?;
+                        has_engine_connections = true;
+                    }
+                    Flag::HeadersBytes => header_bytes = value.parse()?,
+                    Flag::BodyBytes => cache.body_bytes = value.parse()?,
+                    Flag::ReceiptBytes => cache.receipt_bytes = value.parse()?,
+                    Flag::StateBytes => cache.state_bytes = value.parse()?,
+                    Flag::AuthListen => auth_address = Some(value.parse()?),
+                    Flag::Beacon => beacon = Some(value.to_owned()),
+                    Flag::BeaconBytes => response_bytes = value.parse()?,
+                    Flag::HeadersWindow => windows.headers = value.parse()?,
+                    Flag::LogsWindow => windows.logs = value.parse()?,
+                    Flag::BlocksWindow => windows.blocks = value.parse()?,
+                    Flag::StateWindow => windows.state = value.parse()?,
+                    Flag::StateEntries => cache.state_entries = value.parse()?,
+                    Flag::CodeBytes => cache.code_bytes = value.parse()?,
+                    Flag::ReadSetBytes => cache.read_set_bytes = value.parse()?,
+                    Flag::DiskLimit => disk_limits.execution = disk_size(value)?,
+                    Flag::DiskTotal => disk_limits.total = disk_size(value)?,
+                    Flag::DiskWatch => watched.extend(
                         value
                             .split(',')
                             .map(str::trim)
@@ -121,70 +124,40 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             }
         }
     }
-    let address = address.ok_or(USAGE)?;
-    let http_connections = http_connections.ok_or("set --http.max-connections")?;
-    let engine =
-        match (auth_address, jwt_secret, engine_connections) {
-            (None, None, None) => None,
-            (Some(address), Some(path), Some(connections)) => {
-                Some((address, JwtSecret::read(path)?, connections))
-            }
-            _ => return Err(
-                "set --authrpc.listen, --authrpc.jwtsecret and --authrpc.max-connections together"
-                    .into(),
-            ),
-        };
-    let cache = match (
-        state_entries,
-        state_bytes,
-        code_bytes,
-        read_set_bytes,
-        body_bytes,
-        receipt_bytes,
-    ) {
-        (
-            Some(state_entries),
-            Some(state_bytes),
-            Some(code_bytes),
-            Some(read_set_bytes),
-            Some(body_bytes),
-            Some(receipt_bytes),
-        ) if beacon.is_some() => Some(CacheLimits {
-            state_entries,
-            state_bytes,
-            code_bytes,
-            read_set_bytes,
-            body_bytes,
-            receipt_bytes,
-        }),
-        (None, None, None, None, None, None) if beacon.is_none() && header_bytes.is_none() => None,
-        _ => {
-            return Err("verified mode requires the history byte limits, --state.cache-entries, --state.cache-bytes, --state.code-cache-bytes and --exec.read-set-bytes".into());
-        }
+    let engine = match (auth_address, jwt_secret) {
+        (None, None) if !has_engine_connections => None,
+        (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?, engine_connections)),
+        _ => return Err("set --authrpc.listen and --authrpc.jwtsecret together".into()),
     };
-    let source = match (beacon, response_bytes, peers, datadir) {
-        (None, None, None, None) => None,
-        (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
+    if !discovery && peers.is_none() {
+        return Err("--no-discovery requires --peers".into());
+    }
+    let cache = beacon.as_ref().map(|_| cache);
+    let source = beacon
+        .map(|beacon| {
             let beacon = Beacon::new(&beacon, response_bytes)?;
-            let window = HeaderWindow::with_authority(windows, authority)?
-                .with_byte_cap(header_bytes.ok_or("set --headers.cache-bytes")?)?;
+            let window =
+                HeaderWindow::with_authority(windows, authority)?.with_byte_cap(header_bytes)?;
             let disk_limit = disk_limits.execution;
-            let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
             std::fs::create_dir_all(&datadir)?;
-            let peers = PeerPool::with_disk_guard(
-                peers,
-                datadir.join("nodekey"),
-                Some(&datadir.join("p2p/good-peers.txt")),
-                Arc::clone(&disk),
-            )?;
-            Some(Source {
-                follower: Arc::new(Follower::new(beacon, peers, window)),
-                disk,
-                disk_limit,
-            })
-        }
-        _ => return Err(USAGE.into()),
-    };
+            let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
+            let (peers, managed) =
+                PeerPool::managed(peers.as_deref(), datadir, discovery, Arc::clone(&disk))?;
+            let peer_discovery_memory = managed
+                .retention_usage()
+                .ok_or_else(retention_overflow)?
+                .cap;
+            Ok::<_, Box<dyn Error>>((
+                Source {
+                    follower: Arc::new(Follower::new(beacon, peers, window)),
+                    disk,
+                    disk_limit,
+                    peer_discovery_memory,
+                },
+                managed,
+            ))
+        })
+        .transpose()?;
     Ok(Some(Settings {
         address,
         source,
@@ -290,6 +263,7 @@ impl Retention {
                     .retention_usage()
                     .ok_or_else(retention_overflow)?,
             );
+            stores.insert("peerDiscovery", fixed(source.peer_discovery_memory));
             let beacon = source.follower.beacon();
             stores.insert(
                 "beacon",
@@ -482,7 +456,7 @@ fn report_drain(listener: &str, drain: Drain) {
 fn main() -> Result<(), Box<dyn Error>> {
     let authority = HeadAuthority::take(Keccak).ok_or("consensus authority already acquired")?;
     let Some(settings) = settings(authority)? else {
-        println!("{USAGE}");
+        print!("{}", settings::help());
         return Ok(());
     };
     let server = Server::with_connection_limit(
@@ -502,7 +476,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(cache) => Rpc::with_cache_limits(cache)?,
         None => Rpc::default(),
     });
-    let source = settings.source.map(Arc::new);
+    let (source, peer_config) = match settings.source {
+        Some((source, config)) => (Some(Arc::new(source)), Some(config)),
+        None => (None, None),
+    };
     let usage = source
         .as_ref()
         .map(|source| source.disk.check())
@@ -546,7 +523,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             result.map(|drain| report_drain("Engine HTTP", drain))
         })?);
     }
-    if let Some(source) = &source {
+    if let (Some(source), Some(peer_config)) = (&source, peer_config) {
+        let (follower, stop) = (Arc::clone(&source.follower), shutdown.clone());
+        jobs.push(Background::start("litepulse-peers", move || {
+            let result = managed_peers::run(follower, peer_config, stop.clone());
+            if result.is_err() {
+                stop.stop();
+            }
+            result
+        })?);
         let (operations, source, stop) = (
             Arc::clone(&operations),
             Arc::clone(source),

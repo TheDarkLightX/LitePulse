@@ -501,7 +501,7 @@ class Comparison:
         rust = [args.rust, "--listen", "127.0.0.1:0"]
         # A fresh Rust data directory also refuses an empty peer file.
         if peers:
-            rust += ["--beacon", args.beacon, "--peers", peer_copy, "--datadir", self.private / "candidate"]
+            rust += ["--beacon", args.beacon, "--peers", peer_copy, "--no-discovery", "--datadir", self.private / "candidate"]
         self.start("candidate", [*rust, *args.rust_arg], args.rust_cpus)
         rust_urls = self.listeners("candidate", lambda logs: {"rpc": "http://" + match[1]}
                                    if (match := RUST_LISTENER.search(logs)) else None)
