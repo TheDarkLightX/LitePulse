@@ -1,6 +1,6 @@
 pub(crate) mod envelope;
 
-use std::{fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
+use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
 use litepulse_verify::{
     state::{Address, Word, parse_storage_key},
@@ -89,13 +89,7 @@ pub fn reply_with_head(
     request: Request<'_>,
     head: Option<&RwLock<HeaderWindow>>,
 ) -> serde_json::Result<Response> {
-    Rpc::default().respond(
-        request,
-        head.map(|window| Context {
-            window,
-            peers: None,
-        }),
-    )
+    Rpc::default().respond(request, head.map(Context::from_window))
 }
 
 impl Rpc {
@@ -147,10 +141,18 @@ impl Rpc {
                 trace.used = true;
                 submit_raw(context.map(|ctx| ctx.window), params)
             }
-            _ => self.history.answer(context, method, params).map_or_else(
-                || Err(RpcError::method_not_found(method)),
-                |answer| answer.map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
-            ),
+            _ => {
+                let meter = Cell::new(trace.counts);
+                let ctx = context.map(|ctx| ctx.measured(&meter, None));
+                match self.history.answer(ctx, method, params) {
+                    Some(answer) => {
+                        trace.used = true;
+                        trace.counts = meter.get();
+                        answer.map_err(|cause| RpcError::new(cause.code(), cause.to_string()))
+                    }
+                    None => Err(RpcError::method_not_found(method)),
+                }
+            }
         }
     }
 

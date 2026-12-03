@@ -50,6 +50,29 @@ pub struct Usage {
     pub transactions: Option<usize>,
     pub head_transactions: Option<usize>,
     pub gas_price_gwei: Option<f64>,
+    pub(crate) history_prefetch: Option<HistoryPrefetch>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryPrefetch {
+    pub(crate) number: u64,
+    pub(crate) hash: Digest,
+    pub(crate) counts: WaveCounts,
+}
+
+impl HistoryPrefetch {
+    fn json(self) -> Value {
+        json!({
+            "blockNumber": self.number,
+            "blockHash": format!("0x{}", hex::encode(self.hash)),
+            "requests": self.counts.messages_sent,
+            "exchanges": self.counts.messages_completed,
+            "payloadSent": self.counts.payload_bytes_sent,
+            "payloadReceived": self.counts.payload_bytes_received,
+            "frameSent": self.counts.bytes_sent,
+            "frameReceived": self.counts.bytes_received,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -677,6 +700,7 @@ impl Snapshot {
                 StateProbe::json,
             )),
             ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
+            ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
             ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
             ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),

@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     head::Header,
-    peers::{PeerPool, PoolError},
+    peers::{PeerPool, PoolError, WaveCounts},
     read::Keccak,
     transaction::{MinedLocation, Transaction, TxError, body_envelope},
 };
@@ -346,21 +346,43 @@ pub fn fetch_body(
     header: Arc<Header>,
     deadline: Instant,
 ) -> Result<Arc<VerifiedBody>, PoolError<Error>> {
+    fetch_body_observed(
+        peers,
+        header,
+        deadline,
+        usize::MAX,
+        &mut WaveCounts::default(),
+    )
+}
+
+pub fn fetch_body_observed(
+    peers: &PeerPool,
+    header: Arc<Header>,
+    deadline: Instant,
+    max_attempts: usize,
+    counts: &mut WaveCounts,
+) -> Result<Arc<VerifiedBody>, PoolError<Error>> {
     let request = Eth::GetBlockBodies {
         id: 0,
         hashes: vec![header.hash()],
     };
-    peers.eth(&request, deadline, |version, response| {
-        let Eth::BlockBodies { bodies, .. } =
-            Eth::decode(version.number(), Eth::BLOCK_BODIES, response).map_err(Error::Codec)?
-        else {
-            return Err(Error::BodyCount);
-        };
-        let [body] = bodies.as_slice() else {
-            return Err(Error::BodyCount);
-        };
-        VerifiedBody::check(Arc::clone(&header), body.raw()).map(Arc::new)
-    })
+    peers.eth_observed(
+        &request,
+        deadline,
+        max_attempts,
+        counts,
+        |version, response| {
+            let Eth::BlockBodies { bodies, .. } =
+                Eth::decode(version.number(), Eth::BLOCK_BODIES, response).map_err(Error::Codec)?
+            else {
+                return Err(Error::BodyCount);
+            };
+            let [body] = bodies.as_slice() else {
+                return Err(Error::BodyCount);
+            };
+            VerifiedBody::check(Arc::clone(&header), body.raw()).map(Arc::new)
+        },
+    )
 }
 
 struct CheckedBody<'a> {

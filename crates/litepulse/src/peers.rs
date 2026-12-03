@@ -219,9 +219,9 @@ pub enum SnapRefusal {
     ResponseBudget(u64),
 }
 
-/// Request-scoped SNAP telemetry, including failed attempts. A wave starts
-/// when an authenticated session attempts the batch. Message and byte counts
-/// cover fully observed frames, including replies later refused by validation.
+/// Request-scoped ETH and SNAP telemetry, including failed attempts. A wave
+/// starts when an authenticated session attempts an exchange. Message and
+/// byte counts cover fully observed frames, including replies later refused by validation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WaveCounts {
     pub waves: usize,
@@ -237,19 +237,30 @@ pub struct WaveCounts {
 
 impl WaveCounts {
     fn record_wave(&mut self, entries: &[SnapExchange<'_>]) {
+        self.record_attempt(
+            entries
+                .iter()
+                .map(|entry| (&entry.timing, entry.response.is_some())),
+        );
+    }
+
+    fn record_attempt<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = (&'a RequestTiming, bool)>,
+    ) {
         self.waves = self.waves.saturating_add(1);
-        for entry in entries {
-            if let Some(sent) = entry.timing.sent {
+        for (timing, completed) in messages {
+            if let Some(sent) = timing.sent {
                 self.messages_sent = self.messages_sent.saturating_add(1);
                 self.bytes_sent = self.bytes_sent.saturating_add(sent.wire);
                 self.payload_bytes_sent = self.payload_bytes_sent.saturating_add(sent.raw);
             }
-            if let Some(received) = entry.timing.received {
+            if let Some(received) = timing.received {
                 self.bytes_received = self.bytes_received.saturating_add(received.wire);
                 self.payload_bytes_received =
                     self.payload_bytes_received.saturating_add(received.raw);
             }
-            if entry.response.is_some() {
+            if completed {
                 self.messages_completed = self.messages_completed.saturating_add(1);
             }
         }
@@ -623,6 +634,25 @@ impl PeerPool {
         &self,
         request: &Eth<'_>,
         deadline: Instant,
+        verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        self.eth_observed(
+            request,
+            deadline,
+            self.peers.len(),
+            &mut WaveCounts::default(),
+            verify,
+        )
+    }
+
+    /// Try at most `max_attempts` peer candidates, including any failed dials.
+    /// Record exchanges that reach an authenticated session.
+    pub fn eth_observed<T, E>(
+        &self,
+        request: &Eth<'_>,
+        deadline: Instant,
+        max_attempts: usize,
+        counts: &mut WaveCounts,
         mut verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
         if !matches!(
@@ -631,12 +661,15 @@ impl PeerPool {
         ) {
             return Err(PoolError::InvalidRequest);
         }
-        self.exchange(Protocol::Eth, deadline, |session, until| {
+        if max_attempts == 0 {
+            return Err(PoolError::Exhausted(Vec::new()));
+        }
+        self.exchange(Protocol::Eth, deadline, max_attempts, |session, until| {
             let version = session.eth_version();
             let mut timing = RequestTiming::default();
-            let response = session
-                .request_eth(request, until, &mut timing)
-                .map_err(AttemptError::Wire)?;
+            let response = session.request_eth(request, until, &mut timing);
+            counts.record_attempt([(&timing, response.is_ok())]);
+            let response = response.map_err(AttemptError::Wire)?;
             if response.empty {
                 return Err(AttemptError::Empty);
             }
@@ -691,6 +724,7 @@ impl PeerPool {
                 grouped: requests.len() > 1,
             },
             deadline,
+            self.peers.len(),
             |session, until| {
                 let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
                 let started = Instant::now();
@@ -709,6 +743,7 @@ impl PeerPool {
         &self,
         protocol: Protocol,
         deadline: Instant,
+        max_attempts: usize,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<(T, &Peer), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
@@ -728,6 +763,7 @@ impl PeerPool {
         }
         drop(control);
         eligible.sort_by_key(|(preference, _)| *preference);
+        eligible.truncate(max_attempts);
         if eligible.is_empty() {
             return Err(PoolError::Busy);
         }
@@ -1403,6 +1439,12 @@ mod tests {
             hashes: Vec::new(),
         };
         let verify = |_, _: &[u8]| Ok::<_, Infallible>(());
+        let mut counts = WaveCounts::default();
+        assert!(matches!(
+            pool.eth_observed(&request, deadline, 0, &mut counts, verify),
+            Err(PoolError::Exhausted(attempts)) if attempts.is_empty()
+        ));
+        assert_eq!(counts, WaveCounts::default());
         assert!(matches!(
             pool.eth(&request, deadline, verify),
             Err(PoolError::NoHead)
@@ -1536,6 +1578,33 @@ mod tests {
             check_snap_requests(&[codes(1, SNAP_RESPONSE_LIMIT + 1)]),
             Err(SnapRefusal::ResponseBudget(2)),
         );
+    }
+
+    #[test]
+    fn eth_counts_an_observed_frame_even_when_the_reply_is_refused() {
+        let frame = MessageSize {
+            raw: 9,
+            compressed: 10,
+            wire: 64,
+        };
+        let timing = RequestTiming {
+            sent: Some(frame),
+            received: Some(frame),
+            ..RequestTiming::default()
+        };
+        let mut counts = WaveCounts::default();
+        counts.record_attempt([(&timing, false)]);
+        assert_eq!(counts.waves, 1);
+        assert_eq!(counts.messages_sent, 1);
+        assert_eq!(counts.messages_completed, 0);
+        assert_eq!(counts.bytes_sent, frame.wire);
+        assert_eq!(counts.bytes_received, frame.wire);
+        assert_eq!(counts.payload_bytes_sent, frame.raw);
+        assert_eq!(counts.payload_bytes_received, frame.raw);
+
+        counts.record_attempt([(&timing, true)]);
+        assert_eq!(counts.waves, 2);
+        assert_eq!(counts.messages_completed, 1);
     }
 
     #[test]
