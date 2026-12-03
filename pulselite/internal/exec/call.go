@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/gasestimator"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 	"github.com/pulsechainlite/pulselite/internal/verified"
 )
 
@@ -64,7 +65,10 @@ func (e *Executor) Call(ctx context.Context, header *types.Header, msg *core.Mes
 			case <-stop:
 			}
 		}()
+		trace := rpctrace.From(ctx)
+		start := trace.Start()
 		res, aerr := core.ApplyMessage(evm, copyMsg(msg), new(core.GasPool).AddGas(math.MaxUint64))
+		trace.End(start, "evm", r.TraceRound())
 		if !r.Misses().Empty() {
 			return nil
 		}
@@ -110,7 +114,10 @@ func (e *Executor) EstimateGas(ctx context.Context, header *types.Header, msg *c
 			State:      sdb,
 			ErrorRatio: 0.015,
 		}
+		trace := rpctrace.From(ctx)
+		start := trace.Start()
 		g, rev, eerr := gasestimator.Estimate(ctx, copyMsg(msg), opts, gasCap)
+		trace.End(start, "evm", r.TraceRound())
 		if !r.Misses().Empty() {
 			return nil
 		}

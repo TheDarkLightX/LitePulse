@@ -38,19 +38,21 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/pulsechainlite/pulselite/internal/metrics"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 )
 
 // Config configures the node.
 type Config struct {
-	DataDir    string
-	ListenPort int
-	MaxPeers   int
-	Bootnodes  []string
-	NAT        string
-	NetworkID  uint64
-	Chain      *params.ChainConfig
-	Genesis    *types.Block
-	Name       string
+	TraceTraffic bool // count background ETH/SNAP request payloads when RPC tracing is enabled
+	DataDir      string
+	ListenPort   int
+	MaxPeers     int
+	Bootnodes    []string
+	NAT          string
+	NetworkID    uint64
+	Chain        *params.ChainConfig
+	Genesis      *types.Block
+	Name         string
 	// Head returns the current head header (may be nil before sync).
 	Head func() *types.Header
 	// ServeHeaders answers remote GetBlockHeaders requests from the window.
@@ -159,17 +161,22 @@ type Node struct {
 	pmu     sync.Mutex
 	pending map[uint64]*pendingReq
 
-	good *goodPeers
+	good               *goodPeers
+	backgroundSent     atomic.Uint64
+	backgroundReceived atomic.Uint64
 }
 
 // pendingReq binds a request ID to the peer it was sent to and to the
 // response message it expects. ch is nil once the requester has abandoned
 // the request, so a late answer from that peer is dropped without penalty.
 type pendingReq struct {
-	peer      string
-	snapProto bool
-	code      uint64
-	ch        chan response
+	peer       string
+	snapProto  bool
+	code       uint64
+	ch         chan response
+	trace      *rpctrace.Call
+	observed   *rpctrace.Peer
+	background bool
 }
 
 type response struct {
@@ -552,13 +559,13 @@ func (n *Node) handleEth(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg, version ui
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(pp, false, msg.Code, res.RequestId, []*types.Header(res.BlockHeadersRequest))
+		n.deliver(pp, false, msg.Code, res.RequestId, []*types.Header(res.BlockHeadersRequest), msg.Size)
 	case eth.BlockBodiesMsg:
 		var res eth.BlockBodiesPacket
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(pp, false, msg.Code, res.RequestId, []*eth.BlockBody(res.BlockBodiesResponse))
+		n.deliver(pp, false, msg.Code, res.RequestId, []*eth.BlockBody(res.BlockBodiesResponse), msg.Size)
 	case eth.ReceiptsMsg:
 		if version == eth.ETH69 {
 			var res eth.ReceiptsPacket[*eth.ReceiptList69]
@@ -569,7 +576,7 @@ func (n *Node) handleEth(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg, version ui
 			if err != nil {
 				return err
 			}
-			n.deliver(pp, false, msg.Code, res.RequestId, list)
+			n.deliver(pp, false, msg.Code, res.RequestId, list, msg.Size)
 			break
 		}
 		var res struct {
@@ -579,7 +586,7 @@ func (n *Node) handleEth(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg, version ui
 		if err := msg.Decode(&res); err != nil {
 			return err
 		}
-		n.deliver(pp, false, msg.Code, res.RequestId, res.List)
+		n.deliver(pp, false, msg.Code, res.RequestId, res.List, msg.Size)
 	case eth.GetBlockHeadersMsg:
 		var req eth.GetBlockHeadersPacket
 		if err := msg.Decode(&req); err != nil {
@@ -644,25 +651,25 @@ func (n *Node) handleSnap(pp *peer, rw p2p.MsgReadWriter, msg p2p.Msg) error {
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(pp, true, msg.Code, res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res, msg.Size)
 	case snap.StorageRangesMsg:
 		res := new(snap.StorageRangesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(pp, true, msg.Code, res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res, msg.Size)
 	case snap.ByteCodesMsg:
 		res := new(snap.ByteCodesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(pp, true, msg.Code, res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res, msg.Size)
 	case snap.TrieNodesMsg:
 		res := new(snap.TrieNodesPacket)
 		if err := msg.Decode(res); err != nil {
 			return err
 		}
-		n.deliver(pp, true, msg.Code, res.ID, res)
+		n.deliver(pp, true, msg.Code, res.ID, res, msg.Size)
 	case snap.GetAccountRangeMsg:
 		var req snap.GetAccountRangePacket
 		if err := msg.Decode(&req); err != nil {
@@ -699,7 +706,7 @@ const unsolicitedPenalty = time.Second
 // from the peer the request was sent to. A response from any other peer, or
 // for an ID that is not pending, is dropped and counts against the sender.
 // A response of the wrong message type fails the request for that peer.
-func (n *Node) deliver(pp *peer, snapProto bool, code, id uint64, v any) {
+func (n *Node) deliver(pp *peer, snapProto bool, code, id uint64, v any, size ...uint32) {
 	n.pmu.Lock()
 	req := n.pending[id]
 	if req == nil || req.peer != pp.id {
@@ -711,6 +718,14 @@ func (n *Node) deliver(pp *peer, snapProto bool, code, id uint64, v any) {
 	}
 	delete(n.pending, id)
 	n.pmu.Unlock()
+	if len(size) > 0 {
+		if req.observed != nil {
+			req.trace.PeerReceived(req.observed, size[0])
+		}
+		if req.background {
+			n.backgroundReceived.Add(uint64(size[0]))
+		}
+	}
 	if req.ch == nil {
 		return // the requester gave up (hedge lost): not the peer's fault
 	}
@@ -808,13 +823,34 @@ const (
 // attempt sends one request to one peer and waits for a checked response.
 // want is the message code of the expected response.
 func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto bool, want uint64, timeout time.Duration,
-	send func(rw p2p.MsgReadWriter, id uint64) error, check func(any) error) (any, error) {
+	send func(rw p2p.MsgReadWriter, id uint64) error, check func(any) error, observations ...*rpctrace.Peer) (any, error) {
+	var observed *rpctrace.Peer
+	var trace *rpctrace.Call
+	outcome := "panic"
+	if len(observations) > 0 {
+		observed = observations[0]
+	}
+	if observed != nil {
+		trace = rpctrace.From(ctx)
+		defer func() { trace.PeerEnd(observed, outcome) }()
+	}
 	rw := pp.rw(snapProto)
 	if rw == nil {
+		outcome = "disconnected"
 		return nil, errors.New("peer disconnected")
 	}
 	id := n.reqID.Add(1)
-	req := &pendingReq{peer: pp.id, snapProto: snapProto, code: want, ch: make(chan response, 1)}
+	req := &pendingReq{peer: pp.id, snapProto: snapProto, code: want, ch: make(chan response, 1),
+		trace: trace, observed: observed, background: n.cfg.TraceTraffic && observed == nil}
+	if observed != nil || req.background {
+		rw = measuringWriter{MsgReadWriter: rw, sent: func(size uint32) {
+			if observed != nil {
+				trace.PeerSent(observed, size)
+			} else {
+				n.backgroundSent.Add(uint64(size))
+			}
+		}}
+	}
 	n.pmu.Lock()
 	n.pending[id] = req
 	n.pmu.Unlock()
@@ -846,7 +882,7 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 		if err == errAbandoned && n.pending[id] == req {
 			// Keep the ID bound to the peer for a while, so its late answer
 			// is dropped quietly instead of counting as unsolicited.
-			n.pending[id] = &pendingReq{peer: pp.id}
+			n.pending[id] = &pendingReq{peer: pp.id, background: req.background}
 			time.AfterFunc(timeout, func() {
 				n.pmu.Lock()
 				if r := n.pending[id]; r != nil && r.ch == nil {
@@ -860,10 +896,14 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 		n.pmu.Unlock()
 	}
 	if err == errAbandoned {
+		outcome = "abandoned"
 		return nil, err // not the peer's fault: no metrics, no penalty
 	}
 	if err == nil {
-		if err = check(res); err != nil {
+		start := trace.Start()
+		err = check(res)
+		trace.End(start, "verify", 0)
+		if err != nil {
 			reason = "invalid"
 			if errors.Is(err, errEmpty) {
 				reason = "empty"
@@ -886,11 +926,13 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 			pp.strikes.Store(0)
 		}
 		metrics.P2PRequests("ok").Inc()
+		outcome = "ok"
 		metrics.P2PKind(kind, "ok").Inc()
 		metrics.P2PLatency(kind).Observe(d.Seconds())
 		return res, nil
 	}
 	metrics.P2PRequests("fail").Inc()
+	outcome = reason
 	metrics.P2PKind(kind, reason).Inc()
 	// Penalise slow/empty peers in the ordering and bench repeat offenders.
 	pp.penalise(timeout / 4)
@@ -898,6 +940,25 @@ func (n *Node) attempt(ctx context.Context, kind string, pp *peer, snapProto boo
 		n.strikeSilent(pp)
 	}
 	return nil, fmt.Errorf("peer %s: %w", shortID(pp.id), err)
+}
+
+// BackgroundPayload reports request/response RLP payload bytes for node work
+// outside traced RPC callbacks.
+func (n *Node) BackgroundPayload() (sent, received uint64) {
+	return n.backgroundSent.Load(), n.backgroundReceived.Load()
+}
+
+type measuringWriter struct {
+	p2p.MsgReadWriter
+	sent func(uint32)
+}
+
+func (w measuringWriter) WriteMsg(msg p2p.Msg) error {
+	err := w.MsgReadWriter.WriteMsg(msg)
+	if err == nil {
+		w.sent(msg.Size)
+	}
+	return err
 }
 
 // rememberGood records a peer that served state so later starts dial it
@@ -928,6 +989,10 @@ func shortID(id string) string {
 // answer wins, so a single slow or state-less peer does not stall callers.
 func (n *Node) request(parent context.Context, kind string, snapProto bool, want uint64, timeout time.Duration, attempts int,
 	send func(rw p2p.MsgReadWriter, id uint64) error, check func(any) error) (any, error) {
+	trace := rpctrace.From(parent)
+	if trace != nil {
+		defer trace.End(trace.Start(), "peer_wait", 0)
+	}
 	// Losing hedged attempts are cancelled as soon as one attempt succeeds.
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -940,12 +1005,13 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, want
 	tried := map[string]bool{}
 	var order []*peer // launch order of the current round
 	launched := 0
-	launch := func() bool {
+	launch := func(hedged bool) bool {
 		for _, c := range n.candidates(snapProto) {
 			if !tried[c.id] {
 				tried[c.id] = true
 				launched++
 				order = append(order, c)
+				observed := trace.PeerStart(kind, c.id, hedged)
 				go func(pp *peer) {
 					// A bug in a response check must fail this peer's
 					// attempt, not the whole process.
@@ -956,7 +1022,7 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, want
 							results <- result{pp, nil, fmt.Errorf("peer %s: request panicked: %v", shortID(pp.id), r)}
 						}
 					}()
-					v, err := n.attempt(ctx, kind, pp, snapProto, want, timeout, send, check)
+					v, err := n.attempt(ctx, kind, pp, snapProto, want, timeout, send, check, observed)
 					results <- result{pp, v, err}
 				}(c)
 				return true
@@ -964,7 +1030,7 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, want
 		}
 		return false
 	}
-	for wait := 0; !launch(); wait++ {
+	for wait := 0; !launch(false); wait++ {
 		if wait >= 3 {
 			return nil, ErrNoPeers
 		}
@@ -994,7 +1060,7 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, want
 				return r.v, nil
 			}
 			lastErr = r.err
-			if launched < attempts && launch() {
+			if launched < attempts && launch(false) {
 				outstanding++
 			} else if outstanding == 0 && !retried {
 				// Every candidate failed, typically because peers have not
@@ -1008,12 +1074,12 @@ func (n *Node) request(parent context.Context, kind string, snapProto bool, want
 				clear(tried)
 				order = order[:0]
 				launched = 0
-				if launch() {
+				if launch(false) {
 					outstanding++
 				}
 			}
 		case <-timer.C:
-			if launched < attempts && launch() {
+			if launched < attempts && launch(true) {
 				outstanding++
 			}
 			timer.Reset(hedge)

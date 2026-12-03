@@ -31,6 +31,7 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/chain"
 	"github.com/pulsechainlite/pulselite/internal/metrics"
 	"github.com/pulsechainlite/pulselite/internal/proof"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 )
 
 // ErrTooManyRounds is returned when a run keeps discovering new state.
@@ -247,11 +248,12 @@ type Reader struct {
 
 	// In blocking mode a miss is fetched (and verified) inline instead of
 	// being deferred to the next round; used for the long tail of discovery.
-	blocking bool
-	ctx      context.Context
-	at       BlockRef
-	inline   int
-	post     *PostState
+	blocking   bool
+	ctx        context.Context
+	at         BlockRef
+	inline     int
+	traceRound int
+	post       *PostState
 
 	mu        sync.Mutex
 	accTrie   *trie.StateTrie
@@ -295,13 +297,19 @@ func (r *Reader) resetRound() {
 // Root returns the state root this reader serves.
 func (r *Reader) Root() common.Hash { return r.root }
 
+// TraceRound identifies this discovery round within its RPC callback.
+func (r *Reader) TraceRound() int { return r.traceRound }
+
 func isMissing(err error) bool {
 	var mn *trie.MissingNodeError
 	return errors.As(err, &mn)
 }
 
 func (r *Reader) accountLocked(addr common.Address) (*types.StateAccount, bool, error) {
-	if acc, ok := r.accounts[addr]; ok {
+	trace := rpctrace.From(r.ctx)
+	acc, ok := r.accounts[addr]
+	trace.Read("account_memo", ok)
+	if ok {
 		return acc, true, nil
 	}
 	if r.unknown[addr] {
@@ -312,6 +320,7 @@ func (r *Reader) accountLocked(addr common.Address) (*types.StateAccount, bool, 
 		r.accTrie, r.accErr = trie.NewStateTrie(trie.StateTrieID(r.root), r.tdb)
 	}
 	if r.accErr != nil {
+		trace.Read("account_trie", false)
 		if isMissing(r.accErr) {
 			r.accErr = nil // root node may arrive in a later round; retry opening next time
 			if r.fetchInline(func(m *Misses) { m.addAccount(addr, nil) }) {
@@ -328,10 +337,13 @@ func (r *Reader) accountLocked(addr common.Address) (*types.StateAccount, bool, 
 		return nil, false, r.accErr
 	}
 	acc, err := r.accTrie.GetAccount(addr)
+	trace.Read("account_trie", err == nil)
 	if err != nil {
 		if isMissing(err) {
 			if r.fetchInline(func(m *Misses) { m.addAccount(addr, nil) }) {
-				if acc, err = r.accTrie.GetAccount(addr); err == nil {
+				acc, err = r.accTrie.GetAccount(addr)
+				trace.Read("account_trie", err == nil)
+				if err == nil {
 					r.accounts[addr] = acc
 					return acc, true, nil
 				}
@@ -355,7 +367,9 @@ func (r *Reader) fetchInline(add func(m *Misses)) bool {
 	tmp := r.src.newReader(r.root)
 	add(tmp.misses)
 	tmp.owners = r.owners
-	if _, err := r.src.fetch(r.ctx, r.root, r.at, tmp); err != nil {
+	_, err := r.src.fetch(r.ctx, r.root, r.at, tmp)
+	rpctrace.From(r.ctx).Inline(r.traceRound, err == nil)
+	if err != nil {
 		log.Debug("Inline fetch failed", "err", err)
 		return false
 	}
@@ -370,7 +384,9 @@ func (r *Reader) ResolveHeader(hash common.Hash, number uint64) *types.Header {
 	if ch == nil {
 		return nil
 	}
-	if h := ch.Header(hash); h != nil {
+	h := ch.Header(hash)
+	rpctrace.From(r.ctx).Read("ancestor_header", h != nil)
+	if h != nil {
 		return h
 	}
 	r.mu.Lock()
@@ -416,9 +432,12 @@ func (r *Reader) Storage(addr common.Address, slot common.Hash) (common.Hash, er
 	if acc == nil || acc.Root == types.EmptyRootHash {
 		return common.Hash{}, nil
 	}
+	trace := rpctrace.From(r.ctx)
 	val, err := r.storageLocked(addr, acc, slot)
+	trace.Read("storage_trie", err == nil)
 	if isMissing(err) && r.fetchInline(func(m *Misses) { m.addSlot(addr, slot, nil) }) {
 		val, err = r.storageLocked(addr, acc, slot)
+		trace.Read("storage_trie", err == nil)
 	}
 	if err != nil {
 		if isMissing(err) {
@@ -452,14 +471,19 @@ func (r *Reader) Code(addr common.Address, codeHash common.Hash) ([]byte, error)
 	if codeHash == types.EmptyCodeHash || codeHash == (common.Hash{}) {
 		return nil, nil
 	}
-	if code := rawdb.ReadCode(r.src.kv, codeHash); len(code) > 0 {
+	code := rawdb.ReadCode(r.src.kv, codeHash)
+	trace := rpctrace.From(r.ctx)
+	trace.Read("code", len(code) > 0)
+	if len(code) > 0 {
 		return code, nil
 	}
 	r.mu.Lock()
 	ok := r.fetchInline(func(m *Misses) { m.addCode(addr, codeHash) })
 	r.mu.Unlock()
 	if ok {
-		if code := rawdb.ReadCode(r.src.kv, codeHash); len(code) > 0 {
+		code = rawdb.ReadCode(r.src.kv, codeHash)
+		trace.Read("code", len(code) > 0)
+		if len(code) > 0 {
 			return code, nil
 		}
 	}
@@ -514,6 +538,7 @@ func (s *Source) Run(ctx context.Context, root common.Hash, at BlockRef, maxRoun
 // siblings (block validation).
 func (s *Source) RunWithPost(ctx context.Context, root common.Hash, at BlockRef, post *PostState, maxRounds int, fn RunFunc) (RunStats, error) {
 	var stats RunStats
+	trace := rpctrace.From(ctx)
 	prevMisses := -1
 	// One reader serves all rounds: verified lookups (accounts, opened
 	// storage tries) carry over; only the per-round miss state is reset.
@@ -522,6 +547,7 @@ func (s *Source) RunWithPost(ctx context.Context, root common.Hash, at BlockRef,
 		stats.Rounds = round
 		r.resetRound()
 		r.ctx, r.at, r.post = ctx, at, post
+		r.traceRound = trace.NewRound()
 		// Bulk speculative discovery first; switch to inline fetching for the
 		// long tail (few misses left, or several rounds already spent).
 		r.blocking = round > 1 && (prevMisses <= 2 || round >= maxRounds-4)
@@ -625,6 +651,7 @@ func (s *Source) PrefetchAccounts(ctx context.Context, root common.Hash, at Bloc
 
 // fetch resolves all misses of r and inserts verified data into the cache.
 func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Reader) (int, error) {
+	trace := rpctrace.From(ctx)
 	m := r.misses
 	m.mu.Lock()
 	// Deep misses (below locally cached upper trie levels) are fetched node
@@ -697,7 +724,11 @@ func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Re
 			continue
 		}
 		if pb, ok := s.backend.(PathNodeBackend); ok {
-			if blob, err := pb.TrieNode(ctx, at, sb.owner, sb.path); err == nil && crypto.Keccak256Hash(blob) == sb.hash {
+			blob, err := pb.TrieNode(ctx, at, sb.owner, sb.path)
+			start := trace.Start()
+			valid := err == nil && crypto.Keccak256Hash(blob) == sb.hash
+			trace.End(start, "verify", 0)
+			if valid {
 				rawdb.WriteLegacyTrieNode(s.kv, sb.hash, blob)
 				metrics.SiblingSearches.Inc()
 				continue
@@ -750,7 +781,10 @@ func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Re
 		}
 		batch := s.kv.NewBatch()
 		for h, blob := range nodes {
-			if crypto.Keccak256Hash(blob) == h {
+			start := trace.Start()
+			valid := crypto.Keccak256Hash(blob) == h
+			trace.End(start, "verify", 0)
+			if valid {
 				rawdb.WriteLegacyTrieNode(batch, h, blob)
 			}
 		}
@@ -811,7 +845,9 @@ func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Re
 		}
 		batch := s.kv.NewBatch()
 		for i, res := range results {
+			start := trace.Start()
 			v, err := proof.VerifyAccount(root, reqs[i].Address, res)
+			trace.End(start, "verify", 0)
 			if err != nil {
 				metrics.ProofFail.Inc()
 				return fetched, fmt.Errorf("proof for %x rejected: %w", reqs[i].Address, err)
@@ -846,7 +882,10 @@ func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Re
 			return fetched, fmt.Errorf("fetch code: %w", err)
 		}
 		for i, code := range blobs {
-			if err := proof.VerifyCode(creqs[i].Hash, code); err != nil {
+			start := trace.Start()
+			err := proof.VerifyCode(creqs[i].Hash, code)
+			trace.End(start, "verify", 0)
+			if err != nil {
 				metrics.CodeFail.Inc()
 				return fetched, fmt.Errorf("code for %x rejected: %w", creqs[i].Address, err)
 			}
@@ -861,7 +900,10 @@ func (s *Source) fetch(ctx context.Context, root common.Hash, at BlockRef, r *Re
 			return fetched, fmt.Errorf("fetch headers: %w", err)
 		}
 		for i, h := range hs {
-			if h.Hash() != headers[i] {
+			start := trace.Start()
+			valid := h.Hash() == headers[i]
+			trace.End(start, "verify", 0)
+			if !valid {
 				metrics.HeaderFail.Inc()
 				return fetched, fmt.Errorf("header %x rejected: hash mismatch", headers[i])
 			}

@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/litepulse-bench"]
+resolver = "3"

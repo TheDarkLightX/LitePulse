@@ -29,6 +29,7 @@ import (
 	"github.com/pulsechainlite/pulselite/internal/exec"
 	"github.com/pulsechainlite/pulselite/internal/metrics"
 	"github.com/pulsechainlite/pulselite/internal/proof"
+	"github.com/pulsechainlite/pulselite/internal/rpctrace"
 )
 
 // ClientVersion is reported by web3_clientVersion; cmd/pulselite sets the
@@ -76,10 +77,21 @@ func NewEthAPI(b *Backend) *EthAPI { return &EthAPI{b: b} }
 func (api *EthAPI) cfgChainID() *big.Int { return api.b.Exec.Config().ChainID }
 
 // ChainId implements eth_chainId.
-func (api *EthAPI) ChainId() *hexutil.Big { return (*hexutil.Big)(api.cfgChainID()) }
+func (api *EthAPI) ChainId(ctx context.Context) *hexutil.Big {
+	_, trace := rpctrace.Enter(ctx, "eth_chainId")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return (*hexutil.Big)(api.cfgChainID())
+}
 
 // BlockNumber implements eth_blockNumber.
-func (api *EthAPI) BlockNumber() (hexutil.Uint64, error) {
+func (api *EthAPI) BlockNumber(ctx context.Context) (hexutil.Uint64, error) {
+	_, trace := rpctrace.Enter(ctx, "eth_blockNumber")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	h := api.b.Chain.Latest()
 	if h == nil {
 		return 0, errNoHead
@@ -90,7 +102,12 @@ func (api *EthAPI) BlockNumber() (hexutil.Uint64, error) {
 var errNoHead = errors.New("no head yet: waiting for the consensus client")
 
 // Syncing implements eth_syncing.
-func (api *EthAPI) Syncing() (any, error) {
+func (api *EthAPI) Syncing(ctx context.Context) (any, error) {
+	_, trace := rpctrace.Enter(ctx, "eth_syncing")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	head := api.b.Chain.Latest()
 	if head == nil {
 		return map[string]hexutil.Uint64{"startingBlock": 0, "currentBlock": 0, "highestBlock": 0}, nil
@@ -109,13 +126,31 @@ func (api *EthAPI) Syncing() (any, error) {
 const syncingLag = 3
 
 // Accounts implements eth_accounts.
-func (api *EthAPI) Accounts() []common.Address { return []common.Address{} }
+func (api *EthAPI) Accounts(ctx context.Context) []common.Address {
+	_, trace := rpctrace.Enter(ctx, "eth_accounts")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return []common.Address{}
+}
 
 // Mining implements eth_mining.
-func (api *EthAPI) Mining() bool { return false }
+func (api *EthAPI) Mining(ctx context.Context) bool {
+	_, trace := rpctrace.Enter(ctx, "eth_mining")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return false
+}
 
 // Hashrate implements eth_hashrate.
-func (api *EthAPI) Hashrate() hexutil.Uint64 { return 0 }
+func (api *EthAPI) Hashrate(ctx context.Context) hexutil.Uint64 {
+	_, trace := rpctrace.Enter(ctx, "eth_hashrate")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return 0
+}
 
 func (api *EthAPI) headerByNumber(n rpc.BlockNumber) (*types.Header, error) {
 	c := api.b.Chain
@@ -208,6 +243,10 @@ func (api *EthAPI) readState(ctx context.Context, bnh rpc.BlockNumberOrHash, fn 
 
 // GetBalance implements eth_getBalance.
 func (api *EthAPI) GetBalance(ctx context.Context, addr common.Address, bnh rpc.BlockNumberOrHash) (*hexutil.Big, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getBalance")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	var bal *big.Int
 	err := api.readState(ctx, bnh, func(s *state.StateDB) error {
 		bal = s.GetBalance(addr).ToBig()
@@ -218,6 +257,10 @@ func (api *EthAPI) GetBalance(ctx context.Context, addr common.Address, bnh rpc.
 
 // GetTransactionCount implements eth_getTransactionCount.
 func (api *EthAPI) GetTransactionCount(ctx context.Context, addr common.Address, bnh rpc.BlockNumberOrHash) (*hexutil.Uint64, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getTransactionCount")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	var nonce uint64
 	err := api.readState(ctx, bnh, func(s *state.StateDB) error {
 		nonce = s.GetNonce(addr)
@@ -232,6 +275,10 @@ func (api *EthAPI) GetTransactionCount(ctx context.Context, addr common.Address,
 
 // GetCode implements eth_getCode.
 func (api *EthAPI) GetCode(ctx context.Context, addr common.Address, bnh rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getCode")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	var code []byte
 	err := api.readState(ctx, bnh, func(s *state.StateDB) error {
 		code = s.GetCode(addr)
@@ -242,6 +289,10 @@ func (api *EthAPI) GetCode(ctx context.Context, addr common.Address, bnh rpc.Blo
 
 // GetStorageAt implements eth_getStorageAt.
 func (api *EthAPI) GetStorageAt(ctx context.Context, addr common.Address, key string, bnh rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getStorageAt")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	slot, err := proof.ParseStorageKey(key)
 	if err != nil {
 		return nil, err
@@ -368,6 +419,10 @@ func noOverrides(raw *json.RawMessage) error {
 
 // Call implements eth_call.
 func (api *EthAPI) Call(ctx context.Context, args TransactionArgs, bnh *rpc.BlockNumberOrHash, overrides *json.RawMessage, blockOverrides *json.RawMessage) (hexutil.Bytes, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_call")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	if err := noOverrides(overrides); err != nil {
 		return nil, err
 	}
@@ -401,6 +456,10 @@ func (api *EthAPI) Call(ctx context.Context, args TransactionArgs, bnh *rpc.Bloc
 
 // EstimateGas implements eth_estimateGas.
 func (api *EthAPI) EstimateGas(ctx context.Context, args TransactionArgs, bnh *rpc.BlockNumberOrHash, overrides *json.RawMessage) (hexutil.Uint64, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_estimateGas")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	if err := noOverrides(overrides); err != nil {
 		return 0, err
 	}
@@ -431,6 +490,10 @@ func (api *EthAPI) EstimateGas(ctx context.Context, args TransactionArgs, bnh *r
 
 // GetBlockByNumber implements eth_getBlockByNumber.
 func (api *EthAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (any, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getBlockByNumber")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	h, err := api.headerByNumber(number)
 	if err != nil {
 		return nil, err
@@ -448,7 +511,7 @@ func (api *EthAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber,
 		}
 		return nil, nil
 	}
-	if fullTx && api.b.Chain.Body(h.Hash()) == nil && api.b.FetchBody != nil {
+	if fullTx && !api.hasBody(ctx, h.Hash()) && api.b.FetchBody != nil {
 		if err := api.b.FetchBody(ctx, h.Hash()); err != nil {
 			return nil, err
 		}
@@ -458,6 +521,10 @@ func (api *EthAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber,
 
 // GetBlockByHash implements eth_getBlockByHash.
 func (api *EthAPI) GetBlockByHash(ctx context.Context, hash common.Hash, fullTx bool) (any, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getBlockByHash")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	h := api.b.Chain.Header(hash)
 	if h == nil && api.b.Engine && api.b.History != nil {
 		// Self-verifying lookup by hash, then marshal locally so the consensus
@@ -472,7 +539,7 @@ func (api *EthAPI) GetBlockByHash(ctx context.Context, hash common.Hash, fullTx 
 	if h == nil {
 		return nil, nil
 	}
-	if fullTx && api.b.Chain.Body(hash) == nil && api.b.FetchBody != nil {
+	if fullTx && !api.hasBody(ctx, hash) && api.b.FetchBody != nil {
 		if err := api.b.FetchBody(ctx, hash); err != nil {
 			return nil, err
 		}
@@ -480,12 +547,23 @@ func (api *EthAPI) GetBlockByHash(ctx context.Context, hash common.Hash, fullTx 
 	return api.blockJSON(h, fullTx), nil
 }
 
+func (api *EthAPI) hasBody(ctx context.Context, hash common.Hash) bool {
+	ok := api.b.Chain.Body(hash) != nil
+	rpctrace.From(ctx).Read("body", ok)
+	return ok
+}
+
 func (api *EthAPI) blockJSON(h *types.Header, fullTx bool) map[string]any {
 	return marshalBlock(h, api.b.Chain.Body(h.Hash()), fullTx, api.b.Exec.Config())
 }
 
 // GetBlockTransactionCountByNumber implements eth_getBlockTransactionCountByNumber.
-func (api *EthAPI) GetBlockTransactionCountByNumber(number rpc.BlockNumber) (*hexutil.Uint, error) {
+func (api *EthAPI) GetBlockTransactionCountByNumber(ctx context.Context, number rpc.BlockNumber) (*hexutil.Uint, error) {
+	_, trace := rpctrace.Enter(ctx, "eth_getBlockTransactionCountByNumber")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	h, err := api.headerByNumber(number)
 	if err != nil || h == nil {
 		return nil, err
@@ -494,7 +572,12 @@ func (api *EthAPI) GetBlockTransactionCountByNumber(number rpc.BlockNumber) (*he
 }
 
 // GetBlockTransactionCountByHash implements eth_getBlockTransactionCountByHash.
-func (api *EthAPI) GetBlockTransactionCountByHash(hash common.Hash) *hexutil.Uint {
+func (api *EthAPI) GetBlockTransactionCountByHash(ctx context.Context, hash common.Hash) *hexutil.Uint {
+	_, trace := rpctrace.Enter(ctx, "eth_getBlockTransactionCountByHash")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	return api.txCount(hash)
 }
 
@@ -508,10 +591,22 @@ func (api *EthAPI) txCount(hash common.Hash) *hexutil.Uint {
 }
 
 // GetUncleCountByBlockNumber implements eth_getUncleCountByBlockNumber.
-func (api *EthAPI) GetUncleCountByBlockNumber(rpc.BlockNumber) hexutil.Uint { return 0 }
+func (api *EthAPI) GetUncleCountByBlockNumber(ctx context.Context, _ rpc.BlockNumber) hexutil.Uint {
+	_, trace := rpctrace.Enter(ctx, "eth_getUncleCountByBlockNumber")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return 0
+}
 
 // GetUncleCountByBlockHash implements eth_getUncleCountByBlockHash.
-func (api *EthAPI) GetUncleCountByBlockHash(common.Hash) hexutil.Uint { return 0 }
+func (api *EthAPI) GetUncleCountByBlockHash(ctx context.Context, _ common.Hash) hexutil.Uint {
+	_, trace := rpctrace.Enter(ctx, "eth_getUncleCountByBlockHash")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return 0
+}
 
 func (api *EthAPI) txAt(hash common.Hash, index int) *RPCTransaction {
 	h := api.b.Chain.Header(hash)
@@ -523,7 +618,12 @@ func (api *EthAPI) txAt(hash common.Hash, index int) *RPCTransaction {
 }
 
 // GetTransactionByHash implements eth_getTransactionByHash.
-func (api *EthAPI) GetTransactionByHash(hash common.Hash) *RPCTransaction {
+func (api *EthAPI) GetTransactionByHash(ctx context.Context, hash common.Hash) *RPCTransaction {
+	_, trace := rpctrace.Enter(ctx, "eth_getTransactionByHash")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	loc, ok := api.b.Chain.TxLookup(hash)
 	if !ok {
 		return nil
@@ -532,12 +632,22 @@ func (api *EthAPI) GetTransactionByHash(hash common.Hash) *RPCTransaction {
 }
 
 // GetTransactionByBlockHashAndIndex implements eth_getTransactionByBlockHashAndIndex.
-func (api *EthAPI) GetTransactionByBlockHashAndIndex(hash common.Hash, index hexutil.Uint) *RPCTransaction {
+func (api *EthAPI) GetTransactionByBlockHashAndIndex(ctx context.Context, hash common.Hash, index hexutil.Uint) *RPCTransaction {
+	_, trace := rpctrace.Enter(ctx, "eth_getTransactionByBlockHashAndIndex")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	return api.txAt(hash, int(index))
 }
 
 // GetTransactionByBlockNumberAndIndex implements eth_getTransactionByBlockNumberAndIndex.
-func (api *EthAPI) GetTransactionByBlockNumberAndIndex(number rpc.BlockNumber, index hexutil.Uint) (*RPCTransaction, error) {
+func (api *EthAPI) GetTransactionByBlockNumberAndIndex(ctx context.Context, number rpc.BlockNumber, index hexutil.Uint) (*RPCTransaction, error) {
+	_, trace := rpctrace.Enter(ctx, "eth_getTransactionByBlockNumberAndIndex")
+	if trace != nil {
+		defer trace.Leave()
+	}
+
 	h, err := api.headerByNumber(number)
 	if err != nil || h == nil {
 		return nil, err
@@ -546,7 +656,9 @@ func (api *EthAPI) GetTransactionByBlockNumberAndIndex(number rpc.BlockNumber, i
 }
 
 func (api *EthAPI) receipts(ctx context.Context, hash common.Hash) (types.Receipts, error) {
-	if r := api.b.Chain.Receipts(hash); r != nil {
+	r := api.b.Chain.Receipts(hash)
+	rpctrace.From(ctx).Read("receipts", r != nil)
+	if r != nil {
 		return r, nil
 	}
 	if api.b.FetchReceipts == nil {
@@ -557,7 +669,12 @@ func (api *EthAPI) receipts(ctx context.Context, hash common.Hash) (types.Receip
 
 // GetTransactionReceipt implements eth_getTransactionReceipt.
 func (api *EthAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) (map[string]any, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getTransactionReceipt")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	loc, ok := api.b.Chain.TxLookup(hash)
+	trace.Read("transaction_index", ok)
 	if !ok {
 		return nil, nil
 	}
@@ -576,6 +693,10 @@ func (api *EthAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) 
 
 // GetBlockReceipts implements eth_getBlockReceipts.
 func (api *EthAPI) GetBlockReceipts(ctx context.Context, bnh rpc.BlockNumberOrHash) ([]map[string]any, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getBlockReceipts")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	h, err := api.resolve(bnh)
 	if err != nil {
 		return nil, err
@@ -600,6 +721,10 @@ func (api *EthAPI) GetBlockReceipts(ctx context.Context, bnh rpc.BlockNumberOrHa
 // checked against verified head state and broadcast to devp2p peers (the
 // lite node keeps no mempool of its own).
 func (api *EthAPI) SendRawTransaction(ctx context.Context, input hexutil.Bytes) (common.Hash, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_sendRawTransaction")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(input); err != nil {
 		return common.Hash{}, err
@@ -640,6 +765,10 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, input hexutil.Bytes) 
 
 // GasPrice implements eth_gasPrice (tip suggestion + head base fee).
 func (api *EthAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_gasPrice")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	head := api.b.Chain.Head()
 	if head == nil {
 		return nil, errNoHead
@@ -653,6 +782,10 @@ func (api *EthAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
 
 // MaxPriorityFeePerGas implements eth_maxPriorityFeePerGas.
 func (api *EthAPI) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.Big, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_maxPriorityFeePerGas")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	return (*hexutil.Big)(api.suggestTip()), nil
 }
 
@@ -706,6 +839,10 @@ const maxFeeHistoryPercentiles = 100
 
 // FeeHistory implements eth_feeHistory over the block window.
 func (api *EthAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDecimal64, lastBlock rpc.BlockNumber, percentiles []float64) (*feeHistoryResult, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_feeHistory")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	last, err := api.headerByNumber(lastBlock)
 	if err != nil {
 		return nil, err
@@ -911,6 +1048,10 @@ const maxLogs = 10000
 
 // GetLogs implements eth_getLogs for blocks inside the logs window.
 func (api *EthAPI) GetLogs(ctx context.Context, q FilterQuery) (any, error) {
+	ctx, trace := rpctrace.Enter(ctx, "eth_getLogs")
+	if trace != nil {
+		defer trace.Leave()
+	}
 	addrs, err := parseAddresses(q.Address)
 	if err != nil {
 		return nil, err
@@ -1012,9 +1153,11 @@ type MinimalEthAPI struct{ full *EthAPI }
 // NewMinimalEthAPI wraps the full API exposing only status methods.
 func NewMinimalEthAPI(full *EthAPI) *MinimalEthAPI { return &MinimalEthAPI{full: full} }
 
-func (m *MinimalEthAPI) ChainId() *hexutil.Big                { return m.full.ChainId() }
-func (m *MinimalEthAPI) BlockNumber() (hexutil.Uint64, error) { return m.full.BlockNumber() }
-func (m *MinimalEthAPI) Syncing() (any, error)                { return m.full.Syncing() }
+func (m *MinimalEthAPI) ChainId(ctx context.Context) *hexutil.Big { return m.full.ChainId(ctx) }
+func (m *MinimalEthAPI) BlockNumber(ctx context.Context) (hexutil.Uint64, error) {
+	return m.full.BlockNumber(ctx)
+}
+func (m *MinimalEthAPI) Syncing(ctx context.Context) (any, error) { return m.full.Syncing(ctx) }
 
 // NetAPI implements the net namespace.
 type NetAPI struct{ chainID uint64 }
@@ -1022,15 +1165,45 @@ type NetAPI struct{ chainID uint64 }
 // NewNetAPI creates the net namespace handler.
 func NewNetAPI(chainID uint64) *NetAPI { return &NetAPI{chainID: chainID} }
 
-func (n *NetAPI) Version() string         { return fmt.Sprint(n.chainID) }
-func (n *NetAPI) Listening() bool         { return true }
-func (n *NetAPI) PeerCount() hexutil.Uint { return 0 }
+func (n *NetAPI) Version(ctx context.Context) string {
+	_, trace := rpctrace.Enter(ctx, "net_version")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return fmt.Sprint(n.chainID)
+}
+func (n *NetAPI) Listening(ctx context.Context) bool {
+	_, trace := rpctrace.Enter(ctx, "net_listening")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return true
+}
+func (n *NetAPI) PeerCount(ctx context.Context) hexutil.Uint {
+	_, trace := rpctrace.Enter(ctx, "net_peerCount")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return 0
+}
 
 // Web3API implements the web3 namespace.
 type Web3API struct{}
 
-func (Web3API) ClientVersion() string                  { return ClientVersion }
-func (Web3API) Sha3(input hexutil.Bytes) hexutil.Bytes { return crypto.Keccak256(input) }
+func (Web3API) ClientVersion(ctx context.Context) string {
+	_, trace := rpctrace.Enter(ctx, "web3_clientVersion")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return ClientVersion
+}
+func (Web3API) Sha3(ctx context.Context, input hexutil.Bytes) hexutil.Bytes {
+	_, trace := rpctrace.Enter(ctx, "web3_sha3")
+	if trace != nil {
+		defer trace.Leave()
+	}
+	return crypto.Keccak256(input)
+}
 
 // IsNotInWindow reports whether err is a window error.
 func IsNotInWindow(err error) bool {
