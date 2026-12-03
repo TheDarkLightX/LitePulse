@@ -22,7 +22,7 @@ use litepulse_wire::{
     messages::{Eth, Hash, Snap},
     session::{
         self, EthVersion, Exchange, MAX_OUTBOUND, NODE_TIMEOUT, RANGE_TIMEOUT, RequestTiming,
-        Session, SnapExchange,
+        Session, SnapExchange, TransactionPacket,
     },
 };
 use rand_core::{OsRng, RngCore};
@@ -30,6 +30,7 @@ use rand_core::{OsRng, RngCore};
 use crate::{
     disk,
     schedule::{Delays, attempt_deadline},
+    submit::AdmittedTransaction,
 };
 
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
@@ -37,6 +38,8 @@ const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
+// pulselite/internal/p2pnet/node.go:1243–1255 caps successful writes at eight.
+const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
 const MAX_REMEMBERED_PEERS: usize = 16;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
@@ -146,6 +149,36 @@ impl fmt::Display for PersistenceError {
 }
 
 impl std::error::Error for PersistenceError {}
+
+#[derive(Debug)]
+pub enum BroadcastError {
+    Closed,
+    Deadline,
+    Unavailable,
+    NoPeers,
+    Wire(session::Error),
+}
+
+impl fmt::Display for BroadcastError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("peer pool closed"),
+            Self::Deadline => f.write_str("transaction broadcast deadline elapsed"),
+            Self::Unavailable => f.write_str("peer pool state unavailable"),
+            Self::NoPeers => f.write_str("no p2p peers to broadcast to"),
+            Self::Wire(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BroadcastError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for PersistenceError {
     fn from(error: io::Error) -> Self {
@@ -397,6 +430,89 @@ impl PeerPool {
         })
     }
 
+    /// Publish an admitted transaction to connected, idle ETH sessions.
+    /// The returned count is the number of complete frame writes.
+    pub(crate) fn broadcast(
+        &self,
+        transaction: &AdmittedTransaction<'_>,
+        deadline: Instant,
+    ) -> Result<usize, BroadcastError> {
+        let open = self
+            .control
+            .read()
+            .map_err(|_| BroadcastError::Unavailable)?;
+        if open.shutdown.is_some() {
+            return Err(BroadcastError::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(BroadcastError::Deadline);
+        }
+        let mut eligible = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            if let Ok(slot) = peer.slot.try_lock()
+                && slot.session.is_some()
+            {
+                eligible.push((slot.eth_delays.preference(), peer));
+            }
+        }
+        drop(open);
+        if eligible.is_empty() {
+            return Err(BroadcastError::NoPeers);
+        }
+        eligible.sort_by_key(|(delay, _)| *delay);
+        let count = u32::try_from(eligible.len()).map_err(|_| BroadcastError::Unavailable)?;
+        let packet =
+            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Wire)?;
+        relay_transaction(
+            eligible.into_iter().zip((1..=count).rev()),
+            |((_, peer), remaining)| self.write_transaction(peer, &packet, deadline, remaining),
+        )
+    }
+
+    fn write_transaction(
+        &self,
+        peer: &Peer,
+        packet: &TransactionPacket,
+        deadline: Instant,
+        remaining: u32,
+    ) -> Result<bool, BroadcastError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(BroadcastError::Deadline);
+        }
+        let control = self
+            .control
+            .read()
+            .map_err(|_| BroadcastError::Unavailable)?;
+        if control.shutdown.is_some() {
+            return Err(BroadcastError::Closed);
+        }
+        let Ok(mut slot) = peer.slot.try_lock() else {
+            return Ok(false);
+        };
+        drop(control);
+        let Some(session) = slot.session.as_mut() else {
+            return Ok(false);
+        };
+        let until = attempt_deadline(now, deadline, remaining);
+        let sent = session.send_transaction(packet, until).is_ok();
+        if !sent {
+            // A partial frame leaves the encrypted egress unusable.
+            drop(slot.take_session());
+            peer.connected.store(false, Ordering::Relaxed);
+        }
+        if let Ok(control) = self.control.read() {
+            if let Some(shutdown) = control.shutdown {
+                drop(control);
+                close(peer, &mut slot, shutdown);
+            } else {
+                // Release the slot before handing shutdown the control lock.
+                drop(slot);
+            }
+        }
+        Ok(sent)
+    }
+
     /// Send one ETH request to each needed candidate. Only a caller-verified
     /// answer contributes a delay sample. The first query probes the fixed
     /// candidates once so subsequent requests can start with a measured peer.
@@ -624,6 +740,28 @@ impl PeerPool {
             }
         }
         if busy { Err(PoolError::Busy) } else { Ok(()) }
+    }
+}
+
+fn relay_transaction<T>(
+    peers: impl IntoIterator<Item = T>,
+    mut publish: impl FnMut(T) -> Result<bool, BroadcastError>,
+) -> Result<usize, BroadcastError> {
+    let mut sent = 0;
+    for peer in peers {
+        match publish(peer) {
+            Ok(true) => sent += 1,
+            Ok(false) => {}
+            Err(error) => return if sent == 0 { Err(error) } else { Ok(sent) },
+        }
+        if sent == MAX_TRANSACTION_RECIPIENTS {
+            return Ok(sent);
+        }
+    }
+    if sent == 0 {
+        Err(BroadcastError::NoPeers)
+    } else {
+        Ok(sent)
     }
 }
 
@@ -991,6 +1129,40 @@ mod tests {
     use k256::elliptic_curve::sec1::ToEncodedPoint;
     use litepulse_wire::{MessageSize, session::Response};
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn transaction_broadcast_caps_successes_and_skips_failed_writes() {
+        let mut attempted = Vec::new();
+        let candidates = 0..=(2 * MAX_TRANSACTION_RECIPIENTS);
+        let sent = relay_transaction(candidates, |peer| {
+            attempted.push(peer);
+            Ok(peer % 2 == 1)
+        })
+        .unwrap();
+        assert_eq!(sent, MAX_TRANSACTION_RECIPIENTS);
+        assert_eq!(
+            attempted,
+            (0..2 * MAX_TRANSACTION_RECIPIENTS).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            relay_transaction([0, 1], |_| Ok(false)),
+            Err(BroadcastError::NoPeers)
+        ));
+    }
+
+    #[test]
+    fn transaction_broadcast_preserves_partial_success_on_shutdown() {
+        let sent = relay_transaction(
+            [Ok(false), Ok(true), Err(BroadcastError::Closed)],
+            |outcome| outcome,
+        )
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert!(matches!(
+            relay_transaction([Err(BroadcastError::Deadline)], |outcome| outcome),
+            Err(BroadcastError::Deadline)
+        ));
+    }
 
     struct TempDir(PathBuf);
 

@@ -11,6 +11,7 @@ use crate::{
     head::{BlockSelector, HeaderWindow, ResolveError},
     per_head::{Context, History},
     serve::{Request, Response},
+    submit,
 };
 pub use envelope::BATCH_LIMIT;
 pub(crate) use envelope::PARSE_ERROR_RESPONSE;
@@ -91,6 +92,10 @@ impl Rpc {
                 state(context.map(|ctx| ctx.window), method, params)
                     .map(Value::String)
                     .map_err(|cause| RpcError::new(cause.code(), cause.to_string()))
+            }
+            "eth_sendRawTransaction" => {
+                state_request = true;
+                submit_raw(context.map(|ctx| ctx.window), params)
             }
             _ => self
                 .history
@@ -174,6 +179,26 @@ fn state(
     // The baseline kernel exposes no issuer from a checked header. The
     // state Reader accepts a kernel-issued root when that bridge is available.
     Err(StateError::RootUnavailable)
+}
+
+fn submit_raw(
+    head: Option<&RwLock<HeaderWindow>>,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let refusal = |error: submit::Error| RpcError::new(error.code(), error.to_string());
+    let raw = submit::parse_params(params).map_err(refusal)?;
+    let envelope = submit::Envelope::decode(&raw).map_err(refusal)?;
+    let _header = head
+        .ok_or(StateError::Resolve(ResolveError::NoHead))
+        .and_then(|head| {
+            head.read()
+                .map_err(|_| StateError::WindowUnavailable)?
+                .resolve(BlockSelector::Latest)
+                .map_err(StateError::Resolve)
+        })
+        .map_err(|cause| RpcError::new(cause.code(), cause.to_string()))?;
+    let _checked = envelope.check_signature().map_err(refusal)?;
+    Err(refusal(submit::Error::RootUnavailable))
 }
 
 fn state_params(
@@ -260,6 +285,78 @@ pub(crate) fn block_number(token: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn transaction_rpc_separates_invalid_params_from_invalid_envelopes() {
+        for (params, code) in [
+            (json!([]), -32602),
+            (json!([null]), -32602),
+            (json!(["abcd"]), -32602),
+            (json!(["0x1"]), -32602),
+            (json!(["0x", "latest"]), -32602),
+            (json!(["0x"]), -32000),
+            (json!(["0xc0"]), -32000),
+        ] {
+            let response = reply(Request {
+                method: "POST",
+                target: "/",
+                body: &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "method": "eth_sendRawTransaction", "params": params,
+                }))
+                .unwrap(),
+                authorization: None,
+            })
+            .unwrap();
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"]["code"], code, "{params}");
+            assert!(body.get("result").is_none());
+        }
+    }
+
+    #[test]
+    fn valid_signed_transaction_refuses_before_broadcast_without_authority() {
+        use revm::primitives::U256;
+
+        use crate::{
+            exec::PULSE_CHAIN_ID,
+            head::fixture_window,
+            submit::fixtures::{FixtureDomain, signed_fixture},
+        };
+
+        let window = RwLock::new(fixture_window());
+        for (domain, chain) in [
+            (FixtureDomain::Legacy(None), true),
+            (FixtureDomain::AccessList(PULSE_CHAIN_ID), true),
+            (FixtureDomain::Dynamic(1), false),
+        ] {
+            let raw = signed_fixture(domain, true, 0, 21_000, U256::ONE, U256::ZERO);
+            let params = [format!("0x{}", hex::encode(raw))];
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "eth_sendRawTransaction", "params": params,
+            }))
+            .unwrap();
+            let response = reply_with_head(
+                Request {
+                    method: "POST",
+                    target: "/",
+                    body: &body,
+                    authorization: None,
+                },
+                Some(&window),
+            )
+            .unwrap();
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"]["code"], -32000);
+            let message = body["error"]["message"].as_str().unwrap();
+            if chain {
+                assert_eq!(message, "verified state root unavailable");
+            } else {
+                assert!(message.contains("chain id"), "{message}");
+            }
+        }
+    }
 
     #[test]
     fn state_requests_refuse_without_a_head_or_root() {

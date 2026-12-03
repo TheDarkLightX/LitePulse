@@ -162,6 +162,14 @@ pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, H
     )?))
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_window() -> HeaderWindow {
+    let (claim, wire) = tests::fixture([0; 32], 1, 0);
+    let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+    window.observe_head(&claim, &wire).unwrap();
+    window
+}
+
 fn uint_field(mut fields: rlp::Items<'_>, position: usize) -> Result<u64, HeaderError> {
     let bytes = fields
         .nth(position)
@@ -517,7 +525,7 @@ impl HeaderWindow {
 mod tests {
     use super::*;
 
-    fn fixture(parent_hash: Digest, number: u64, branch: u8) -> (HeadClaim, Vec<u8>) {
+    pub(super) fn fixture(parent_hash: Digest, number: u64, branch: u8) -> (HeadClaim, Vec<u8>) {
         let state_root = [branch; 32];
         let number_bytes = number.to_be_bytes();
         let first = number_bytes

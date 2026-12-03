@@ -14,6 +14,7 @@ pub mod receipts;
 pub mod runtime;
 pub mod serve;
 pub mod status;
+pub mod submit;
 pub mod transaction;
 
 mod rpc;
