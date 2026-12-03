@@ -73,3 +73,16 @@ head controls are separate from timed phase rows.
 
 All samples are read-only. The workload does not submit transactions,
 request archive data, or alter service peer limits.
+
+Set `PULSELITE_TRACE` to a local trace file on the Go measurement arm
+to record its completed peer exchanges and payload sizes. For an
+isolated Go arm, supply `--p2p.fixed-peers`, a private data directory
+and JWT path, and the same loopback Beacon URL as the candidate. Use
+the listener addresses printed at startup. Keep the sampler process
+separate when measuring first requests on either arm.
+
+Candidate rows can include peer waves, exchanges, payload sizes,
+RLPx frame sizes and the verified state block pin. A wave can cover
+more than one exchange. Compare the two services' payload byte counts
+at the RLP boundary. Keep frame counts and diagnostic unpinned fee
+rows with the raw observations.

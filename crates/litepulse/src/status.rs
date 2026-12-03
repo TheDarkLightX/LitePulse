@@ -2,10 +2,12 @@
 
 use std::{
     fmt::Write as _,
+    num::NonZeroUsize,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use litepulse_verify::{state::Address, trie::Digest};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -13,15 +15,17 @@ use crate::{
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::PeerStatus,
+    peers::{PeerStatus, WaveCounts},
+    read::Reader,
 };
 
 // Incumbent readiness cadence and thresholds, pulselite/internal/status/status.go:34–46,187–212.
 pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
+pub const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
 const RECENT_BLOCKS: usize = 12;
 const MAX_HEAD_AGE: i64 = 90;
 const MAX_HEAD_LAG: u64 = 3;
+const MAX_PROBE_LAG: u64 = 6;
 const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
 const HEAD_STALL: i64 = 5 * 60;
 const CONSENSUS_DOWN: Duration = Duration::from_secs(3 * 60);
@@ -29,6 +33,11 @@ const SYNC_STALL: Duration = Duration::from_secs(5 * 60);
 // The incumbent treats at most two slots of consensus sync distance as caught up.
 const MAX_SYNC_DISTANCE: u64 = 2;
 const WEI_PER_GWEI: f64 = 1_000_000_000.0;
+// The incumbent's WPLS readiness account, pulselite/internal/status/status.go:30–32.
+const STATE_PROBE_ACCOUNT: Address = [
+    0xa1, 0x07, 0x7a, 0x29, 0x4d, 0xde, 0x1b, 0x09, 0xbb, 0x07, 0x88, 0x44, 0xdf, 0x40, 0x75, 0x8a,
+    0x5d, 0x0f, 0x9a, 0x27,
+];
 
 /// Observations owned by the disk monitor, cache and history layers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,6 +50,29 @@ pub struct Usage {
     pub transactions: Option<usize>,
     pub head_transactions: Option<usize>,
     pub gas_price_gwei: Option<f64>,
+    pub(crate) history_prefetch: Option<HistoryPrefetch>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryPrefetch {
+    pub(crate) number: u64,
+    pub(crate) hash: Digest,
+    pub(crate) counts: WaveCounts,
+}
+
+impl HistoryPrefetch {
+    fn json(self) -> Value {
+        json!({
+            "blockNumber": self.number,
+            "blockHash": format!("0x{}", hex::encode(self.hash)),
+            "requests": self.counts.messages_sent,
+            "exchanges": self.counts.messages_completed,
+            "payloadSent": self.counts.payload_bytes_sent,
+            "payloadReceived": self.counts.payload_bytes_received,
+            "frameSent": self.counts.bytes_sent,
+            "frameReceived": self.counts.bytes_received,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,10 +107,42 @@ struct RpcTimes {
     duration: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct StateProbe {
+    block: u64,
+    hash: Digest,
+    at: u64,
+    latency: Duration,
+    ok: bool,
+}
+
+impl StateProbe {
+    fn is_current(self, window: &HeaderWindow) -> bool {
+        self.ok
+            && window.resolve(BlockSelector::Latest).is_ok_and(|head| {
+                head.number()
+                    .checked_sub(self.block)
+                    .is_some_and(|age| age <= MAX_PROBE_LAG.min(window.config().state))
+            })
+            && window
+                .resolve(BlockSelector::Number(self.block))
+                .is_ok_and(|header| header.hash() == self.hash)
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "block": self.block, "ok": self.ok, "at": self.at,
+            "latencyMs": self.latency.as_secs_f64() * 1000.0,
+            "error": (!self.ok).then_some("verified account read failed"),
+        })
+    }
+}
+
 pub struct Status {
     start: Instant,
     beacon: Mutex<BeaconObservation>,
     rpc: Mutex<RpcTimes>,
+    probe: Mutex<Option<StateProbe>>,
 }
 
 impl Default for Status {
@@ -93,6 +157,7 @@ impl Status {
             start: Instant::now(),
             beacon: Mutex::new(BeaconObservation::default()),
             rpc: Mutex::new(RpcTimes::default()),
+            probe: Mutex::new(None),
         }
     }
 
@@ -150,11 +215,44 @@ impl Status {
         }
     }
 
+    /// Check one account through the proof reader on each observed head.
+    pub fn poll_state(&self, follower: &Follower) {
+        let last = self.probe.lock().ok().and_then(|probe| *probe);
+        let Ok(window) = follower.window().read() else {
+            return;
+        };
+        let Ok((header, root)) = window.resolve_state(BlockSelector::Latest) else {
+            return;
+        };
+        drop(window);
+        if last.is_some_and(|probe| probe.hash == header.hash()) {
+            return;
+        }
+        let start = Instant::now();
+        // A one-entry fresh reader exercises the peer for the single probe key.
+        let ok = Reader::new(NonZeroUsize::MIN)
+            .account(
+                follower.peers(),
+                &root,
+                STATE_PROBE_ACCOUNT,
+                start + STATUS_POLL_BUDGET,
+                &mut WaveCounts::default(),
+            )
+            .is_ok();
+        if let Ok(mut probe) = self.probe.lock() {
+            *probe = Some(StateProbe {
+                block: header.number(),
+                hash: header.hash(),
+                at: unix_now(),
+                latency: start.elapsed(),
+                ok,
+            });
+        }
+    }
+
     pub fn snapshot(&self, follower: Option<&Follower>, usage: Usage) -> Snapshot {
         let now = Instant::now();
-        let unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs());
+        let unix = unix_now();
         let uptime = now.saturating_duration_since(self.start);
         let consensus = self.beacon.lock().map_or_else(
             |_| Consensus::default(),
@@ -176,10 +274,14 @@ impl Status {
                 }
             },
         );
-        let chain = follower
+        let probe = self.probe.lock().ok().and_then(|probe| *probe);
+        let (chain, current_probe) = follower
             .and_then(|follower| follower.window().read().ok())
-            .map_or_else(ChainStatus::default, |window| {
-                ChainStatus::read(&window, unix, usage.head_transactions)
+            .map_or_else(Default::default, |window| {
+                (
+                    ChainStatus::read(&window, unix, usage.head_transactions),
+                    probe.filter(|probe| probe.is_current(&window)),
+                )
             });
         let peers = follower.and_then(|follower| follower.peers().status().ok());
         let network_head = consensus
@@ -193,6 +295,7 @@ impl Status {
             network_head,
             peers.as_ref(),
             uptime,
+            current_probe,
         );
         let rpc = self.rpc.lock().ok().map(|times| *times);
         Snapshot {
@@ -204,8 +307,15 @@ impl Status {
             rpc,
             uptime,
             usage,
+            probe,
         }
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 #[derive(Default)]
@@ -358,6 +468,7 @@ fn evaluate(
     network_head: u64,
     peers: Option<&PeerStatus>,
     uptime: Duration,
+    probe: Option<StateProbe>,
 ) -> Readiness {
     use CheckState::{Fail, Ok, Pending};
     let grace = uptime < STARTUP_GRACE;
@@ -465,8 +576,17 @@ fn evaluate(
     let state = Check {
         id: "state",
         label: "Verified state reads working",
-        state: Fail,
-        detail: NO_STATE_PROBE.to_owned(),
+        state: if probe.is_some() { Ok } else { Fail },
+        detail: probe.map_or_else(
+            || NO_STATE_PROBE.to_owned(),
+            |probe| {
+                format!(
+                    "read at #{} verified in {:.0} ms",
+                    probe.block,
+                    probe.latency.as_secs_f64() * 1000.0
+                )
+            },
+        ),
         failure: "verified state reads unavailable",
     };
     let checks = [consensus, head, peers, state];
@@ -475,14 +595,22 @@ fn evaluate(
         .filter(|check| check.state == Fail)
         .map(|check| check.failure)
         .collect();
+    let (state, summary) = if checks.iter().all(|check| check.state == Ok) {
+        ("ready", "Ready: serving verified state.".to_owned())
+    } else if failures.is_empty() {
+        ("syncing", "Waiting for readiness checks.".to_owned())
+    } else {
+        ("degraded", format!("Not working: {}.", failures.join(", ")))
+    };
     Readiness {
-        state: "degraded",
-        summary: format!("Not working: {}.", failures.join(", ")),
+        state,
+        summary,
         checks,
     }
 }
 
 pub struct Snapshot {
+    probe: Option<StateProbe>,
     chain: ChainStatus,
     consensus: Consensus,
     network_head: u64,
@@ -567,8 +695,12 @@ impl Snapshot {
             ("recentBlocks".into(), json!(self.chain.recent.iter().map(Block::json).collect::<Vec<_>>())),
             ("gas".into(), json!({"baseFeeGwei": head.and_then(|head| head.base_fee_gwei), "gasPriceGwei": self.usage.gas_price_gwei})),
             ("consensus".into(), consensus),
-            ("stateProbe".into(), json!({"block": null, "ok": false, "latencyMs": null, "at": null, "error": NO_STATE_PROBE})),
+            ("stateProbe".into(), self.probe.map_or_else(
+                || json!({"block": null, "ok": false, "latencyMs": null, "at": null, "error": NO_STATE_PROBE}),
+                StateProbe::json,
+            )),
             ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
+            ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
             ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
             ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
@@ -798,6 +930,7 @@ mod tests {
             head.number + MAX_HEAD_LAG,
             Some(&peers),
             STARTUP_GRACE,
+            None,
         );
         assert_eq!(
             ready.checks.map(|check| check.state),
@@ -816,8 +949,52 @@ mod tests {
     }
 
     #[test]
+    fn readiness_accepts_a_success_only_for_the_canonical_block() {
+        let window = crate::head::fixture_window();
+        let tip = window.resolve(BlockSelector::Latest).unwrap();
+        let probe = StateProbe {
+            block: tip.number(),
+            hash: tip.hash(),
+            at: 1,
+            latency: Duration::ZERO,
+            ok: true,
+        };
+        assert!(probe.is_current(&window));
+        assert!(!StateProbe { ok: false, ..probe }.is_current(&window));
+        assert!(
+            !StateProbe {
+                hash: [0; 32],
+                ..probe
+            }
+            .is_current(&window)
+        );
+        let head = block(MAX_HEAD_AGE);
+        let peers = PeerStatus {
+            configured: 1,
+            eth: 1,
+            snap: 1,
+            closed: false,
+        };
+        let ready = evaluate(
+            &synced(),
+            Some(&head),
+            head.number,
+            Some(&peers),
+            STARTUP_GRACE,
+            Some(probe),
+        );
+        assert_eq!(ready.state, "ready");
+        assert!(
+            ready
+                .checks
+                .iter()
+                .all(|check| check.state == CheckState::Ok)
+        );
+    }
+
+    #[test]
     fn differentiates_startup_syncing_and_stalled_sources() {
-        let cold = evaluate(&Consensus::default(), None, 0, None, Duration::ZERO);
+        let cold = evaluate(&Consensus::default(), None, 0, None, Duration::ZERO, None);
         assert_eq!(
             cold.checks.map(|check| check.state),
             [
@@ -832,7 +1009,7 @@ mod tests {
             down: CONSENSUS_DOWN,
             ..Consensus::default()
         };
-        let failed = evaluate(&down, None, 0, None, STARTUP_GRACE);
+        let failed = evaluate(&down, None, 0, None, STARTUP_GRACE, None);
         assert_eq!(
             failed.checks.map(|check| check.state),
             [
@@ -845,7 +1022,14 @@ mod tests {
 
         let consensus = synced();
         let old = block(HEAD_STALL + 1);
-        let failed = evaluate(&consensus, Some(&old), old.number, None, STARTUP_GRACE);
+        let failed = evaluate(
+            &consensus,
+            Some(&old),
+            old.number,
+            None,
+            STARTUP_GRACE,
+            None,
+        );
         assert_eq!(
             failed.checks.map(|check| check.state),
             [
@@ -856,7 +1040,14 @@ mod tests {
             ]
         );
         let near = block(MAX_HEAD_AGE + 1);
-        let catching_up = evaluate(&consensus, Some(&near), near.number, None, STARTUP_GRACE);
+        let catching_up = evaluate(
+            &consensus,
+            Some(&near),
+            near.number,
+            None,
+            STARTUP_GRACE,
+            None,
+        );
         assert_eq!(
             catching_up.checks.map(|check| check.state),
             [
@@ -870,7 +1061,7 @@ mod tests {
         let mut stalled = synced();
         stalled.sample.as_mut().unwrap().is_syncing = true;
         stalled.stalled = SYNC_STALL;
-        let failure = evaluate(&stalled, None, 0, None, STARTUP_GRACE);
+        let failure = evaluate(&stalled, None, 0, None, STARTUP_GRACE, None);
         assert_eq!(
             failure.checks.map(|check| check.state),
             [

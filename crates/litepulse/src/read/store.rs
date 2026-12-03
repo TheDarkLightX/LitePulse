@@ -1,4 +1,4 @@
-//! Root snapshots of verified accounts and storage words.
+//! Root snapshots of verified accounts and storage words, plus retained bytecode.
 //!
 //! A handler cannot turn a peer reply into a token that the store will admit.
 //!
@@ -16,6 +16,8 @@ use litepulse_verify::{
     state::{Account, Address, Word},
     trie::Digest,
 };
+
+use super::CheckedCode;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Key {
@@ -50,14 +52,52 @@ impl std::error::Error for StoreError {}
 /// independently resolved request root, including for a request for the latest head.
 pub(super) struct Store {
     arena: Arena<Key, Value>,
+    code: Option<CodeCache<Verified<Vec<u8>>>>,
+}
+
+struct CodeCache<T> {
+    values: HashMap<Digest, Arc<T>>,
+    limit: NonZeroUsize,
+    bytes: usize,
+}
+
+impl<T> CodeCache<T> {
+    fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            values: HashMap::new(),
+            limit,
+            bytes: 0,
+        }
+    }
+
+    fn retain(&mut self, hash: Digest, payload: usize, value: &Arc<T>) {
+        if self.values.contains_key(&hash) {
+            return;
+        }
+        // Charge one map key, shared handle, and owned token alongside the payload.
+        let Some(total) = self
+            .bytes
+            .checked_add(size_of::<(Digest, Arc<T>)>())
+            .and_then(|total| total.checked_add(size_of::<T>()))
+            .and_then(|total| total.checked_add(payload))
+        else {
+            return;
+        };
+        if total > self.limit.get() || self.values.try_reserve(1).is_err() {
+            return;
+        }
+        self.values.insert(hash, Arc::clone(value));
+        self.bytes = total;
+    }
 }
 
 impl Store {
     /// The caller chooses a limit on live cached values. A request that holds an
     /// `Arc` keeps its value alive across eviction until the request releases it.
-    pub(super) fn new(max_entries: NonZeroUsize) -> Self {
+    pub(super) fn new(max_entries: NonZeroUsize, code_bytes: Option<NonZeroUsize>) -> Self {
         Self {
             arena: Arena::new(max_entries),
+            code: code_bytes.map(CodeCache::new),
         }
     }
 
@@ -117,9 +157,29 @@ impl Store {
         Some(Arc::clone(value))
     }
 
-    /// Choose a stable prediction from an account at another retained root. The
-    /// reader verifies returned code against the account at the requested root.
-    pub(super) fn prior_code_hash(&self, root: Digest, address: Address) -> Option<Digest> {
+    /// Retrieve a token by the code hash of the current verified account.
+    /// The reader checks whether the token carries the requested state root.
+    pub(super) fn code(&self, hash: Digest) -> Option<Arc<Verified<Vec<u8>>>> {
+        self.code.as_ref()?.values.get(&hash).cloned()
+    }
+
+    /// Share the checked token with the store when its budget admits it.
+    pub(super) fn retain_code(&mut self, code: CheckedCode) -> Arc<Verified<Vec<u8>>> {
+        let CheckedCode { hash, token } = code;
+        let token = Arc::new(token);
+        if let Some(cache) = &mut self.code {
+            cache.retain(hash, token.value().len(), &token);
+        }
+        token
+    }
+
+    /// Choose a stable prediction from another retained root. Skip the wire
+    /// request when the predicted bytes are already held by content hash.
+    pub(super) fn uncached_prior_code_hash(
+        &self,
+        root: Digest,
+        address: Address,
+    ) -> Option<Digest> {
         self.arena
             .snapshots
             .iter()
@@ -132,6 +192,11 @@ impl Store {
             })
             .min_by_key(|(prior, _)| *prior)
             .map(|(_, code_hash)| code_hash)
+            .filter(|hash| {
+                self.code
+                    .as_ref()
+                    .is_none_or(|cache| !cache.values.contains_key(hash))
+            })
     }
 
     pub(super) fn evict(&mut self, root: Digest) -> usize {
@@ -256,6 +321,30 @@ mod tests {
     // nonempty cache and a capacity refusal.
     const LIMIT: usize = 3;
     const MAX_LENGTH: usize = 5;
+
+    #[test]
+    fn code_retention_charges_the_key_handle_token_and_bytes_once() {
+        let bytes = Arc::new(vec![0x60_u8, 0x00]);
+        let hash = [1; 32];
+        let charge =
+            size_of::<Digest>() + size_of::<Arc<Vec<u8>>>() + size_of::<Vec<u8>>() + bytes.len();
+        let mut undersized = CodeCache::new(NonZeroUsize::new(charge - 1).unwrap());
+        undersized.retain(hash, bytes.len(), &bytes);
+        assert!(undersized.values.is_empty());
+
+        let mut cache = CodeCache::new(NonZeroUsize::new(charge).unwrap());
+        cache.retain(hash, bytes.len(), &bytes);
+        cache.retain(hash, bytes.len(), &Arc::new(bytes.as_ref().clone()));
+        cache.retain([2; 32], bytes.len(), &bytes);
+        assert!(Arc::ptr_eq(cache.values.get(&hash).unwrap(), &bytes));
+        assert!(!cache.values.contains_key(&[2; 32]));
+        assert_eq!(cache.bytes, charge);
+
+        let mut overflow = CodeCache::new(NonZeroUsize::MAX);
+        overflow.retain(hash, usize::MAX, &bytes);
+        assert!(overflow.values.is_empty());
+        assert_eq!(overflow.bytes, 0);
+    }
 
     // A synthetic token for the private arena. The production adapter derives the
     // same root argument from Verified::root() and stores the whole kernel token.

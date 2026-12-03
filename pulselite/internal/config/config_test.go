@@ -15,6 +15,27 @@ func TestDefaultModeIsRPC(t *testing.T) {
 	}
 }
 
+func TestFixedPeerProfileRestrictsListenersAndSources(t *testing.T) {
+	t.Setenv("PULSELITE_UPSTREAM", "")
+	t.Setenv("PULSELITE_P2P_BOOTNODES", "")
+	args := []string{
+		"--mode=rpc", "--p2p.fixed-peers=peers.txt", "--datadir=/private/run", "--authrpc.jwtsecret=/private/jwt",
+		"--beacon=http://127.0.0.1:3500", "--rpc.addr=0.0.0.0", "--metrics.addr=:6060",
+	}
+	cfg, err := Parse(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.P2PFixedPeers != "peers.txt" || cfg.RPCAddr != "127.0.0.1" || cfg.AuthAddr != "127.0.0.1" || cfg.RPCPort != 0 || cfg.AuthPort != 0 || cfg.MetricsAdr != "127.0.0.1:0" {
+		t.Fatalf("fixed-peer profile addresses: %+v", cfg)
+	}
+	for _, override := range []string{"--upstream=http://127.0.0.1:8545", "--p2p.bootnodes=unexpected", "--beacon=http://consensus:3500"} {
+		if _, err := Parse(append(args, override)); err == nil {
+			t.Fatalf("fixed-peer profile accepted %q", override)
+		}
+	}
+}
+
 func TestSizeDefaultsFollowMode(t *testing.T) {
 	rpc, err := Parse(nil)
 	if err != nil {

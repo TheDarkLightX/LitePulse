@@ -272,6 +272,17 @@ def resources(directory):
     return output
 
 
+def comparable_pair(upstream, candidate):
+    """Require the driver's shared request and successful conformance verdict."""
+    if upstream is None or candidate is None:
+        return False
+    if any(row["outcome"] != "ok" or not row["compare"] for row in (upstream, candidate)):
+        return False
+    return (upstream["params_sha256"] == candidate["params_sha256"]
+            and (upstream["comparison"].get("candidate") == "equal"
+                 or candidate["comparison"].get("upstream") == "equal"))
+
+
 def live(args):
     groups = defaultdict(new_group)
     comparison = defaultdict(Counter)
@@ -292,6 +303,7 @@ def live(args):
         for case in plan["requests"]:
             cid = case["case_id"]
             key = (case["phase"], case["scenario"], case["method"])
+            matched_pair = comparable_pair(index.get(("upstream", cid)), index.get(("candidate", cid)))
             for role in roles:
                 group = groups[(role, *key)]
                 row = index.pop((role, cid), None)
@@ -316,7 +328,7 @@ def live(args):
                         raise ValueError(f"backwards driver clock in {directory}: {cid}")
                     group["latency"][outcome].append(duration)
                 if role in PRIMARY:
-                    ratio_groups[key].append((role, cid, (directory, duration) if outcome == "ok" else None))
+                    ratio_groups[key].append((role, cid, (directory, duration) if matched_pair else None))
                 for paired_role, result in row["comparison"].items():
                     pair = "/".join(sorted((role, paired_role)))
                     comparison[(*key, pair)][result] += 1

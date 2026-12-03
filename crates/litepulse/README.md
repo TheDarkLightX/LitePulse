@@ -14,7 +14,10 @@ cargo run --locked -p litepulse -- \
   --beacon http://127.0.0.1:3500 \
   --beacon.max-response-bytes "$BEACON_MAX_RESPONSE_BYTES" \
   --peers /path/to/serving-peers.txt \
-  --datadir /path/to/litepulse-data
+  --datadir /path/to/litepulse-data \
+  --state.cache-entries "$STATE_CACHE_ENTRIES" \
+  --state.code-cache-bytes "$STATE_CODE_CACHE_BYTES" \
+  --exec.read-set-bytes "$EXEC_READ_SET_BYTES"
 ```
 
 LitePulse follows the execution hash announced by the configured Beacon URL.
@@ -29,11 +32,35 @@ directory already has remembered peers.
 The binary prints the bound address and the block hash of each accepted
 head. It checks block bodies and receipts against those headers and serves
 recent block, transaction, receipt, log, and fee queries from verified data.
-State reads and calls refuse until the verification kernel can issue roots
-from the checked headers. The proof reader accepts kernel-issued roots and
-keeps verified accounts and slots scoped by root. Raw transaction publication
-requires a checked sender under an issued root and refuses until that bridge
-is available. The service has no local transaction pool.
+At startup and after a new head it fills recent canonical bodies and receipts
+within the logs window. The background pass uses up to 64 history messages
+per head and reports its payload and frame bytes in `/api/status`.
+The service provides proof-backed `eth_getBalance`,
+`eth_getTransactionCount`, `eth_getStorageAt` and `eth_getCode` at the
+latest block or a linked block inside the state window. The configured
+consensus ingress owns the kernel's authority to name execution headers.
+Ancestor roots are derived through the kernel's checked parent links.
+Supply a positive `--state.cache-entries` limit for retained account and
+storage entries and `--state.code-cache-bytes` for retained code and its
+index entries. `eth_call` and `eth_estimateGas` run Shanghai execution
+against verified state. The service groups missing reads and remembers
+completed read sets within the caller's `--exec.read-set-bytes` budget.
+`eth_sendRawTransaction` checks the signature, chain ID, nonce and
+maximum transaction cost against the sender's verified account at the
+current head. Transaction propagation is disabled.
+
+State responses report SNAP waves, completed exchanges and bytes in
+`x-litepulse-*` headers. A wave can send several requests. Payload bytes
+count uncompressed RLP data, while frame bytes include RLPx framing.
+Responses pinned to one state block include its hash and number. Call
+responses also report execution passes and logical discovery waves,
+including cache-only waves.
+
+An explicit `--features alloc-profile` build reports allocations and
+requested bytes as `count/bytes` in `x-litepulse-alloc-*` headers. The
+counts cover JSON decoding and encoding, method dispatch, and ordinary
+response telemetry on the handler thread. HTTP framing and the
+allocation report's own headers are outside this scope.
 
 To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
 and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret
@@ -46,8 +73,8 @@ to the same latest head. Validator execution and deposit history are pending.
 `GET /ready` returns the status of each readiness check and responds
 with 503 while a check is pending or failing. `GET /api/status` gives the
 operational snapshot. `GET /metrics` exposes Prometheus text metrics on
-the same listener. The verified state check stays failed until the root
-issuer is connected.
+the same listener. The state check requires a verified WPLS account proof
+from a recent canonical head.
 
 The default execution-directory ceiling is 3 GiB. The execution directory
 plus directories listed in `--disk.watch` have an 8 GB ceiling. Use

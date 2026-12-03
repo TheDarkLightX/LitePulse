@@ -4,6 +4,7 @@
 mod direct_fixture;
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex, RwLock},
@@ -20,22 +21,26 @@ use serde_json::{Value, json};
 use crate::{
     exec::PULSE_CHAIN_ID,
     fees::{self, FeeBlock, FeeHeader, FeeHistoryBlock, RewardCurve, TxPrice},
-    follow::Follower,
+    follow::{Follower, POLL_INTERVAL},
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
     history::{self, HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError},
+    peers::{PeerPool, PoolError, WaveCounts},
     read::Keccak,
     receipts,
     rpc::{block_number, block_selector, fixed_hex},
-    status::Usage,
+    status::{HistoryPrefetch, Usage},
     transaction::{Transaction, TxError},
 };
 
 // The incumbent adds five seconds to its 20-second RPC EVM deadline for
 // public requests (pulselite/cmd/pulselite/main.go:319–320).
-const RPC_DEADLINE: Duration = Duration::from_secs(25);
+pub(crate) const RPC_DEADLINE: Duration = Duration::from_secs(25);
 // Incumbent GetLogs response cap from internal/rpcapi/eth.go:1047.
 const LOG_LIMIT: usize = 10_000;
+// The incumbent's follower allows 64 body and receipt fetches per pass
+// (pulselite/internal/follow/follower.go:97). Count request writes, including
+// failed exchanges, against the same limit on a new head.
+const HISTORY_REQUESTS_PER_HEAD: usize = 64;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -128,6 +133,8 @@ struct PreparedReceipts {
 struct Cache {
     blocks: HashMap<Digest, Arc<Block>>,
     tip: Option<(Digest, U256)>,
+    prefetch_head: Option<Digest>,
+    prefetch: Option<HistoryPrefetch>,
 }
 
 #[derive(Default)]
@@ -139,6 +146,13 @@ pub(crate) struct History {
 pub(crate) struct Context<'a> {
     pub(crate) window: &'a RwLock<HeaderWindow>,
     pub(crate) peers: Option<&'a PeerPool>,
+    meter: Option<Meter<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Meter<'a> {
+    counts: &'a Cell<WaveCounts>,
+    limit: Option<usize>,
 }
 
 impl<'a> Context<'a> {
@@ -146,7 +160,52 @@ impl<'a> Context<'a> {
         Self {
             window: follower.window(),
             peers: Some(follower.peers()),
+            meter: None,
         }
+    }
+
+    pub(crate) fn from_window(window: &'a RwLock<HeaderWindow>) -> Self {
+        Self {
+            window,
+            peers: None,
+            meter: None,
+        }
+    }
+
+    pub(crate) fn measured<'b>(
+        self,
+        counts: &'b Cell<WaveCounts>,
+        limit: Option<usize>,
+    ) -> Context<'b>
+    where
+        'a: 'b,
+    {
+        Context {
+            window: self.window,
+            peers: self.peers,
+            meter: Some(Meter { counts, limit }),
+        }
+    }
+
+    fn fetch<T>(
+        self,
+        load: impl FnOnce(&PeerPool, usize, &mut WaveCounts) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let peers = self.peers.ok_or(Error::Unavailable)?;
+        let mut counts = self
+            .meter
+            .map_or_else(WaveCounts::default, |meter| meter.counts.get());
+        let attempts = self
+            .meter
+            .and_then(|meter| meter.limit)
+            .map_or(usize::MAX, |limit| {
+                limit.saturating_sub(counts.messages_sent)
+            });
+        let result = load(peers, attempts, &mut counts);
+        if let Some(meter) = self.meter {
+            meter.counts.set(counts);
+        }
+        result
     }
 
     fn lookup(self, selector: BlockSelector) -> Result<Arc<Header>, Error> {
@@ -200,6 +259,7 @@ impl History {
                 .ok()
         });
         if let Ok(cache) = self.cache.lock() {
+            usage.history_prefetch = cache.prefetch;
             usage.transactions = Some(cache.blocks.values().fold(0_usize, |total, block| {
                 total.saturating_add(block.hashes.len())
             }));
@@ -221,23 +281,62 @@ impl History {
     }
 
     pub(crate) fn prepare(&self, follower: &Follower) {
-        let ctx = Context::from_follower(follower);
+        let counts = Cell::new(WaveCounts::default());
+        let ctx =
+            Context::from_follower(follower).measured(&counts, Some(HISTORY_REQUESTS_PER_HEAD));
         let Ok(head) = ctx.lookup(BlockSelector::Latest) else {
             return;
         };
-        let Ok(deadline) = deadline() else { return };
-        if let Ok(body) = self.body(ctx, &head, deadline) {
-            let _ = self.receipts(ctx, &body, deadline);
+        let Ok(floor) = ctx.body_floor() else { return };
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        if cache.prefetch_head == Some(head.hash()) {
+            return;
         }
-        if let Ok(headers) = ctx.ancestors(&head, fees::TIP_LOOKBACK as u64) {
+        cache.prefetch_head = Some(head.hash());
+        cache
+            .blocks
+            .retain(|_, block| block.body.header().number() >= floor);
+        drop(cache);
+
+        // Give the follower back its next head poll even when historical
+        // catch-up meets slow peers.
+        let deadline = Instant::now() + POLL_INTERVAL;
+        let count = head.number().saturating_sub(floor).saturating_add(1);
+        if let Ok(headers) = ctx.ancestors(&head, count) {
             for header in headers {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline
+                    || counts.get().messages_sent >= HISTORY_REQUESTS_PER_HEAD
+                {
                     break;
                 }
-                let _ = self.body(ctx, &header, deadline);
+                let body = match self.body(ctx, &header, deadline) {
+                    Ok(body) => body,
+                    Err(Error::Body(PoolError::Busy | PoolError::Closed)) => break,
+                    Err(_) => continue,
+                };
+                if counts.get().messages_sent >= HISTORY_REQUESTS_PER_HEAD {
+                    break;
+                }
+                if matches!(
+                    self.receipts(ctx, &body, deadline),
+                    Err(Error::Receipt(PoolError::Busy | PoolError::Closed))
+                ) {
+                    break;
+                }
             }
         }
         let _ = self.tip(ctx, &head);
+        if let Ok(mut cache) = self.cache.lock()
+            && cache.prefetch_head == Some(head.hash())
+        {
+            cache.prefetch = Some(HistoryPrefetch {
+                number: head.number(),
+                hash: head.hash(),
+                counts: counts.get(),
+            });
+        }
     }
 
     pub(crate) fn answer(
@@ -580,12 +679,10 @@ impl History {
         if let Some(block) = self.cached(&header.hash())? {
             return Ok(block);
         }
-        let body = history::fetch_body(
-            ctx.peers.ok_or(Error::Unavailable)?,
-            Arc::clone(header),
-            deadline,
-        )
-        .map_err(Error::Body)?;
+        let body = ctx.fetch(|peers, attempts, counts| {
+            history::fetch_body_observed(peers, Arc::clone(header), deadline, attempts, counts)
+                .map_err(Error::Body)
+        })?;
         let block = Arc::new(Block::prepare(body)?);
         let mut cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
         cache
@@ -614,8 +711,10 @@ impl History {
             )
             .map_err(|_| Error::Unavailable)?
         } else {
-            receipts::fetch(ctx.peers.ok_or(Error::Unavailable)?, &block.body, deadline)
-                .map_err(Error::Receipt)?
+            ctx.fetch(|peers, attempts, counts| {
+                receipts::fetch_observed(peers, &block.body, deadline, attempts, counts)
+                    .map_err(Error::Receipt)
+            })?
         };
         let curve = RewardCurve::from_block(FeeBlock {
             header: fee_header(block.body.header())?,

@@ -150,6 +150,43 @@ impl DeadlineStream {
             .filter(|d| !d.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "phase deadline"))
     }
+
+    fn peek_frame(&self, until: Instant, wait: bool) -> io::Result<bool> {
+        let mut first = [0; 1];
+        loop {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            if wait {
+                self.socket.set_read_timeout(Some(remaining))?;
+            }
+            match self.socket.peek(&mut first) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn peek_ready(&mut self, until: Instant) -> io::Result<bool> {
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        self.socket.set_nonblocking(true)?;
+        let ready = self.peek_frame(until, false);
+        self.socket.set_nonblocking(false)?;
+        ready
+    }
 }
 
 impl Read for DeadlineStream {
@@ -742,35 +779,31 @@ impl Session {
     /// the encrypted ingress state. A partial authenticated frame still uses
     /// the same terminal read-failure rule as a request.
     pub fn poll_peer(&mut self, until: Instant) -> Result<bool, Error> {
-        let stream = self.link.io_mut();
-        stream.until = until;
-        let mut first = [0; 1];
-        loop {
-            let remaining = match stream.time_left() {
-                Ok(remaining) => remaining,
-                Err(_) => return Ok(false),
-            };
-            stream.socket.set_read_timeout(Some(remaining))?;
-            match stream.socket.peek(&mut first) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                Ok(_) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error.into()),
-            }
+        if !self.link.io().peek_frame(until, true)? {
+            return Ok(false);
         }
-        let incoming = self
-            .link
-            .read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?;
+        let incoming = self.read_peer_frame(until)?;
         self.handle_incoming(&incoming)?;
         Ok(true)
+    }
+
+    /// Service one queued inbound frame, answering base protocol control messages.
+    /// A quiet socket returns false immediately. Once a frame starts, normal
+    /// blocking reads and writes use `until` and any error ends the session.
+    pub fn poll_peer_if_ready(&mut self, until: Instant) -> Result<bool, Error> {
+        if !self.link.io_mut().peek_ready(until)? || Instant::now() >= until {
+            return Ok(false);
+        }
+        let incoming = self.read_peer_frame(until)?;
+        handle_control(&mut self.link, &incoming)?;
+        Ok(true)
+    }
+
+    fn read_peer_frame(&mut self, until: Instant) -> Result<Message, Error> {
+        self.link.io_mut().until = until;
+        Ok(self
+            .link
+            .read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?)
     }
 
     fn handle_incoming(&mut self, incoming: &Message) -> Result<Option<(u64, bool)>, Error> {
@@ -991,6 +1024,39 @@ fn budget(start: Instant, duration: Duration, stop: Instant) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+    #[test]
+    fn ready_peek_preserves_bytes_and_distinguishes_quiet_from_eof() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut remote, _) = listener.accept().unwrap();
+        let until = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut stream = DeadlineStream {
+            socket,
+            until,
+            counter: None,
+        };
+
+        assert!(!stream.peek_ready(until).unwrap());
+        remote.write_all(&[0x42]).unwrap();
+        assert!(stream.peek_frame(until, true).unwrap());
+        assert!(stream.peek_ready(until).unwrap());
+        let mut byte = [0; 1];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0x42]);
+        assert!(!stream.peek_ready(until).unwrap());
+
+        remote.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(
+            stream.peek_frame(until, true).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            stream.peek_ready(until).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn expired_connect_reports_tcp_failure_and_resets_previous_capture() {

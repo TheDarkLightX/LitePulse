@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{
     head::Header,
     history::{HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError},
+    peers::{PeerPool, PoolError, WaveCounts},
     read::Keccak,
     transaction::{Transaction, TxError},
 };
@@ -192,21 +192,43 @@ pub fn fetch(
     body: &VerifiedBody,
     deadline: Instant,
 ) -> Result<VerifiedReceipts, PoolError<Error>> {
+    fetch_observed(
+        peers,
+        body,
+        deadline,
+        usize::MAX,
+        &mut WaveCounts::default(),
+    )
+}
+
+pub fn fetch_observed(
+    peers: &PeerPool,
+    body: &VerifiedBody,
+    deadline: Instant,
+    max_attempts: usize,
+    counts: &mut WaveCounts,
+) -> Result<VerifiedReceipts, PoolError<Error>> {
     let request = Eth::GetReceipts {
         id: 0,
         hashes: vec![body.header().hash()],
     };
-    peers.eth(&request, deadline, |version, bytes| {
-        let Eth::Receipts { receipts, .. } =
-            Eth::decode(version.number(), RECEIPTS_MESSAGE, bytes).map_err(Error::Packet)?
-        else {
-            return Err(Error::Shape);
-        };
-        let [wire] = receipts.as_slice() else {
-            return Err(Error::Shape);
-        };
-        VerifiedReceipts::check(body, version, wire.raw())
-    })
+    peers.eth_observed(
+        &request,
+        deadline,
+        max_attempts,
+        counts,
+        |version, bytes| {
+            let Eth::Receipts { receipts, .. } =
+                Eth::decode(version.number(), RECEIPTS_MESSAGE, bytes).map_err(Error::Packet)?
+            else {
+                return Err(Error::Shape);
+            };
+            let [wire] = receipts.as_slice() else {
+                return Err(Error::Shape);
+            };
+            VerifiedReceipts::check(body, version, wire.raw())
+        },
+    )
 }
 
 fn normalize(version: EthVersion, item: Item<'_>) -> Result<(Receipt, Vec<u8>), Error> {

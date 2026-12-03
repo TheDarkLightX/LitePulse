@@ -12,6 +12,8 @@ use std::{
     time::Instant,
 };
 
+use litepulse_verify::consensus::HeadAuthority;
+
 use litepulse::{
     Rpc,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
@@ -20,15 +22,18 @@ use litepulse::{
     head::{Beacon, HeaderWindow, WindowConfig},
     jwt::JwtSecret,
     peers::PeerPool,
+    read::Keccak,
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
-    status::{STATUS_POLL_INTERVAL, Status},
+    status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
 };
 
 const USAGE: &str = "usage: litepulse --listen <IP:PORT> \
     [--beacon <URL> --beacon.max-response-bytes <BYTES> --peers <FILE> --datadir <DIRECTORY>] \
     [--headers.window <BLOCKS>] [--logs.window <BLOCKS>] \
     [--blocks.window <BLOCKS>] [--state.window <BLOCKS>] \
+    [--state.cache-entries <COUNT> --state.code-cache-bytes <BYTES>] \
+    [--exec.read-set-bytes <BYTES>] \
     [--disk.limit <SIZE>] [--disk.total-limit <SIZE>] [--disk.watch <DIRECTORIES>] \
     [--authrpc.listen <IP:PORT> --authrpc.jwtsecret <FILE>]";
 
@@ -36,6 +41,7 @@ struct Settings {
     address: SocketAddr,
     source: Option<Source>,
     engine: Option<(SocketAddr, JwtSecret)>,
+    state_cache: Option<(NonZeroUsize, NonZeroUsize, NonZeroUsize)>,
 }
 
 struct Source {
@@ -44,7 +50,7 @@ struct Source {
     disk_limit: u64,
 }
 
-fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
+fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let mut address = None;
     let mut beacon = None;
@@ -54,6 +60,9 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
     let mut windows = WindowConfig::default();
+    let mut state_entries = None;
+    let mut code_bytes = None;
+    let mut read_set_bytes = None;
     let mut disk_limits = DiskLimits::default();
     let mut watched = Vec::new();
     while let Some(flag) = args.next() {
@@ -77,6 +86,9 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
                     "--logs.window" => windows.logs = value.parse()?,
                     "--blocks.window" => windows.blocks = value.parse()?,
                     "--state.window" => windows.state = value.parse()?,
+                    "--state.cache-entries" => state_entries = Some(value.parse()?),
+                    "--state.code-cache-bytes" => code_bytes = Some(value.parse()?),
+                    "--exec.read-set-bytes" => read_set_bytes = Some(value.parse()?),
                     "--disk.limit" => disk_limits.execution = disk_size(value)?,
                     "--disk.total-limit" => disk_limits.total = disk_size(value)?,
                     "--disk.watch" => watched.extend(
@@ -97,11 +109,21 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
         (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?)),
         _ => return Err(USAGE.into()),
     };
+    let state_cache = match (state_entries, code_bytes, read_set_bytes) {
+        (Some(entries), Some(bytes), Some(read_sets)) => Some((entries, bytes, read_sets)),
+        (None, None, None) if beacon.is_none() => None,
+        _ => {
+            return Err(
+                "set --state.cache-entries, --state.code-cache-bytes and --exec.read-set-bytes"
+                    .into(),
+            );
+        }
+    };
     let source = match (beacon, response_bytes, peers, datadir) {
         (None, None, None, None) => None,
         (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
             let beacon = Beacon::new(&beacon, response_bytes)?;
-            let window = HeaderWindow::new(windows)?;
+            let window = HeaderWindow::with_authority(windows, authority)?;
             let disk_limit = disk_limits.execution;
             let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
             std::fs::create_dir_all(&datadir)?;
@@ -123,6 +145,7 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
         address,
         source,
         engine,
+        state_cache,
     }))
 }
 
@@ -173,7 +196,19 @@ impl Operations {
                     .map_err(|_| io::Error::other("disk observations unavailable"))? = Some(usage);
                 last_disk = Instant::now();
             }
+            // The status cadence also services idle devp2p control frames.
+            // go-pulse p2p/peer.go:48 pings after 15 seconds and
+            // p2p/server.go:57 requires a frame within 30 seconds.
+            if let Err(error) = source
+                .follower
+                .peers()
+                .poll_idle(Instant::now() + STATUS_POLL_BUDGET)
+                && !shutdown.is_stopping()
+            {
+                eprintln!("LitePulse peer maintenance: {error}");
+            }
             self.status.poll_beacon(source.follower.beacon());
+            self.status.poll_state(&source.follower);
             shutdown.wait_timeout(STATUS_POLL_INTERVAL);
         }
         Ok(())
@@ -281,7 +316,8 @@ fn report_drain(listener: &str, drain: Drain) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let Some(settings) = settings()? else {
+    let authority = HeadAuthority::take(Keccak).ok_or("consensus authority already acquired")?;
+    let Some(settings) = settings(authority)? else {
         println!("{USAGE}");
         return Ok(());
     };
@@ -294,7 +330,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     let shutdown = server.shutdown_handle();
     let _signals = shutdown.install_signals()?;
-    let rpc = Arc::new(Rpc::default());
+    let rpc = Arc::new(match settings.state_cache {
+        Some((entries, code_bytes, read_sets)) => Rpc::with_state(entries, code_bytes, read_sets)?,
+        None => Rpc::default(),
+    });
     let source = settings.source.map(Arc::new);
     let usage = source
         .as_ref()

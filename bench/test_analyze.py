@@ -26,6 +26,17 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(result["closure_ns"], 0)
         self.assertEqual(result["clipped_spans"], 0)
 
+    def test_paired_timings_require_the_same_successful_compared_request(self):
+        upstream = {"outcome": "ok", "compare": True, "params_sha256": "pinned", "comparison": {}}
+        candidate = {**upstream, "comparison": {"upstream": "equal"}}
+        self.assertTrue(analyze.comparable_pair(upstream, candidate))
+        self.assertTrue(analyze.comparable_pair(
+            {**upstream, "comparison": {"candidate": "equal"}}, upstream))
+        self.assertFalse(analyze.comparable_pair(upstream, None))
+        for patch in ({"outcome": "rpc_error"}, {"compare": False}, {"params_sha256": "other"},
+                      {"comparison": {"upstream": "different"}}, {"comparison": {}}):
+            self.assertFalse(analyze.comparable_pair(upstream, {**candidate, **patch}))
+
     def test_rank_and_tail_requirement(self):
         self.assertEqual(analyze.quantiles([4, 1, 2, 3]),
                          {"p50": 2, "p90": 4, "p99": 4, "n": 4, "max": 4})

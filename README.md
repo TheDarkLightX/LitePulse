@@ -27,20 +27,21 @@ it.**
 Two things live in this repository:
 
 1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with request tracing
-   added for measurements (off unless enabled) and additional tests. To run it, see
+   and a fixed-peer profile added for measurements (both off unless enabled) and additional tests. To run it, see
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
 2. **A Rust implementation in `crates/` is under construction.** The aim is the same service, with the same
    answers and the same verification, in a much smaller program that is at least twice as fast, measured
    against the Go service on one machine with the same peers. **No speed claim is made yet.** The Rust service
-   starts, follows the head named by the consensus client, and answers block, transaction, receipt, log and
-   fee queries from data it has checked. It refuses balances, storage, code, calls, gas estimates and sending
-   transactions until its state reads are connected to the verification kernel, so it cannot replace the Go
-   service yet. What is here so far:
+   follows the head named by the consensus client and answers from data it has checked: balances, nonces,
+   storage, code, contract calls and gas estimates at recent blocks, and block, transaction, receipt, log and
+   fee queries. It checks a transaction you submit against the sender's verified account but does not relay
+   it yet, and it needs a file of serving peers because its own peer finding is not connected yet. So it
+   cannot replace the Go service yet. What is here so far:
 
 | Crate | What it is |
 |---|---|
 | [`litepulse-verify`](crates/litepulse-verify) | The verification kernel: RLP, hex-prefix paths, Merkle-Patricia proofs, accounts, storage, code, headers and body commitments. Safe Rust, `no_std`, no runtime dependencies. A value checked against a trusted root is carried in a type that code outside the crate cannot construct. |
-| [`litepulse`](crates/litepulse) | The service. It follows the head through the consensus client's Beacon REST interface, checks headers, block bodies and receipts against it, and serves JSON-RPC over HTTP, with readiness, status and metrics endpoints. State reads refuse for now, as described above. |
+| [`litepulse`](crates/litepulse) | The service. It follows the head through the consensus client's Beacon REST interface, checks headers, block bodies and receipts against it, and serves JSON-RPC over HTTP, with readiness, status and metrics endpoints. Balances, storage, code, calls and gas estimates are answered from state the kernel has checked. |
 | [`litepulse-peers`](crates/litepulse-peers) | Finds and keeps peers that serve state: discovery, a pool of dial slots, a probe whose answer the kernel checks, and peers remembered between starts. |
 | [`litepulse-wire`](crates/litepulse-wire) | A minimal outbound devp2p client: RLPx, `eth/68` and `eth/69`, `snap/1`, discovery v4 and node records. |
 | [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
@@ -513,6 +514,7 @@ All flags have `PULSELITE_*` environment equivalents (see `deploy/.env`).
 | `--experimental.validator` | `false` | required for `validator` / `full` |
 | `--rpc.port` / `--rpc.corsdomain` / `--rpc.vhosts` | 8545 / `*` / `*` | public RPC (host binding: `RPC_BIND` in `.env`) |
 | `--p2p.port` / `--p2p.maxpeers` / `--p2p.nat` / `--p2p.bootnodes` | 30303 / 50 / any / PulseChain bootnodes | devp2p |
+| `--p2p.fixed-peers` | unset | RPC isolation profile with one numeric enode per line, a loopback Beacon URL, explicit data and JWT paths, and ephemeral loopback listeners. Disables peer discovery, inbound devp2p and transaction propagation. |
 | `--upstream` | *(empty)* | opt-in RPC endpoints instead of p2p |
 | `--logs.window` / `--headers.window` / `--blocks.window` | 1024 / 8192 / 128 | bodies+receipts / headers / side-chain retention |
 | `--cache.max-bytes` / `--disk.limit` / `--disk.total-limit` | rpc: `1GiB` / `3GiB` / `8GB`; validator/full: `4GiB` / `10GiB` / `25GB` | cache cap; hard limits (execution / execution+consensus), exceeding them exits non-zero. Empty env values use the mode default |

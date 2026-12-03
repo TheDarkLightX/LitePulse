@@ -7,7 +7,11 @@ license = "Apache-2.0"
 description = "Proof-verifying PulseChain JSON-RPC light client"
 publish = false
 
+[features]
+alloc-profile = ["dep:allocation-counter"]
+
 [dependencies]
+allocation-counter = { version = "=0.8.1", optional = true }
 base64 = "=0.22.1"
 hex = "0.4"
 hmac = "=0.12.1"
