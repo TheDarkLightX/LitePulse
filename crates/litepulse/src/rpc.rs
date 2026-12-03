@@ -60,6 +60,13 @@ impl Rpc {
         self.history.operational_usage(follower)
     }
 
+    pub fn status_usage(&self, follower: Option<&Follower>) -> crate::status::Usage {
+        let mut usage = self.operational_usage(follower);
+        usage.history_coverage =
+            follower.and_then(|follower| self.history.history_coverage(follower));
+        usage
+    }
+
     pub fn reply(
         &self,
         request: Request<'_>,

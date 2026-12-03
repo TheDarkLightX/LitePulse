@@ -32,9 +32,15 @@ directory already has remembered peers.
 The binary prints the bound address and the block hash of each accepted
 head. It checks block bodies and receipts against those headers and serves
 recent block, transaction, receipt, log, and fee queries from verified data.
+The window keeps transaction envelopes with their checked sender, hash and
+fee inputs. Packed receipt and log records share a contiguous buffer per
+block. The service builds the requested JSON only when the data is read.
 At startup and after a new head it fills recent canonical bodies and receipts
 within the logs window. The background pass uses up to 64 history messages
 per head and reports its payload and frame bytes in `/api/status`.
+The status report also counts canonical headers, bodies and receipts in
+the configured history window at its displayed head. `historyCoverage`
+is null when that observation is unavailable.
 The service provides proof-backed `eth_getBalance`,
 `eth_getTransactionCount`, `eth_getStorageAt` and `eth_getCode` at the
 latest block or a linked block inside the state window. The configured

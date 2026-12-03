@@ -219,7 +219,7 @@ fn quantity(value: impl fmt::LowerHex) -> Value {
     Value::String(format!("0x{value:x}"))
 }
 
-fn data(bytes: impl AsRef<[u8]>) -> Value {
+pub(crate) fn data(bytes: impl AsRef<[u8]>) -> Value {
     Value::String(format!("0x{}", hex::encode(bytes)))
 }
 
@@ -313,24 +313,38 @@ impl VerifiedBody {
     }
 
     pub fn block_json(&self, full: bool) -> Result<Value, Error> {
+        self.render_block(|base_fee| {
+            self.transactions
+                .iter()
+                .enumerate()
+                .map(|(index, envelope)| {
+                    if full {
+                        Ok(Transaction::decode(envelope)?.mined_json(MinedLocation {
+                            block_hash: self.header.hash(),
+                            block_number: self.header.number(),
+                            transaction_index: u64::try_from(index)
+                                .map_err(|_| Error::SizeOverflow)?,
+                            base_fee,
+                        })?)
+                    } else {
+                        Ok(data(Keccak.hash(envelope)))
+                    }
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn render_block(
+        &self,
+        transactions: impl FnOnce(Option<U256>) -> Result<Vec<Value>, Error>,
+    ) -> Result<Value, Error> {
         let head = HeaderFields::decode(&self.header)?;
         let mut output = head.json_fields();
-        let mut transactions = Vec::new();
-        for (index, envelope) in self.transactions.iter().enumerate() {
-            let transaction = if full {
-                Transaction::decode(envelope)?.mined_json(MinedLocation {
-                    block_hash: self.header.hash(),
-                    block_number: self.header.number(),
-                    transaction_index: u64::try_from(index).map_err(|_| Error::SizeOverflow)?,
-                    base_fee: head.base_fee(),
-                })?
-            } else {
-                data(Keccak.hash(envelope))
-            };
-            transactions.push(transaction);
-        }
         output.insert("size".to_owned(), quantity(self.block_size));
-        output.insert("transactions".to_owned(), Value::Array(transactions));
+        output.insert(
+            "transactions".to_owned(),
+            Value::Array(transactions(head.base_fee())?),
+        );
         if let Some(withdrawals) = &self.withdrawals {
             output.insert(
                 "withdrawals".to_owned(),

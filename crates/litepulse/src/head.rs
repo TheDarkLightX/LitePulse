@@ -427,6 +427,10 @@ impl HeaderWindow {
         self.config
     }
 
+    pub(crate) fn canonical_hashes_from(&self, floor: u64) -> impl Iterator<Item = &Digest> {
+        self.canonical.range(floor..).map(|(_, hash)| hash)
+    }
+
     /// Publish a consensus-named head. Earlier canonical headers beyond a gap
     /// become eligible only by hash until the parent links are verified.
     pub(crate) fn observe_head(

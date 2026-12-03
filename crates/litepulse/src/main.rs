@@ -225,7 +225,11 @@ impl Operations {
         if matches!(request.method, "GET" | "HEAD")
             && matches!(path, "/ready" | "/api/status" | "/metrics")
         {
-            let mut usage = rpc.operational_usage(follower);
+            let mut usage = if path == "/api/status" {
+                rpc.status_usage(follower)
+            } else {
+                rpc.operational_usage(follower)
+            };
             if let Some(disk) = self.usage.read().ok().and_then(|usage| *usage) {
                 usage.execution_bytes = Some(disk.execution);
                 usage.watched_bytes = Some(disk.watched);
