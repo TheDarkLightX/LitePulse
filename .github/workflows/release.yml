@@ -33,9 +33,11 @@ jobs:
           rustup target add "${{ matrix.target }}"
       - name: Build
         run: cargo build --locked --release -p litepulse --target "${{ matrix.target }}"
-      - name: Check that the binary is static and starts
+      - name: Strip, then check that the binary is static and starts
         run: |
           binary="target/${{ matrix.target }}/release/litepulse"
+          # Each runner builds for its own architecture, so its own strip applies.
+          strip "$binary"
           file "$binary"
           file "$binary" | grep -E -q 'statically linked|static-pie linked'
           "$binary" --help > /dev/null
