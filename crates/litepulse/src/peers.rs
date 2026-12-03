@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, RwLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
@@ -34,6 +34,9 @@ use crate::{
 };
 
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+// go-pulse p2p/dial.go:43 retains dial history for 35 s, beyond the
+// inbound throttle in p2p/server.go:53.
+const PEER_REDIAL_DELAY: Duration = Duration::from_secs(35);
 // go-pulse SNAP handler softResponseLimit and maxCodeLookups. The wire
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -112,7 +115,7 @@ impl<E> fmt::Display for PoolError<E> {
         match self {
             Self::NoHead => f.write_str("no consensus head for the peer handshake"),
             Self::Closed => f.write_str("peer pool closed"),
-            Self::Busy => f.write_str("eligible peer sessions are busy"),
+            Self::Busy => f.write_str("no eligible idle peer slots"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
             Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
@@ -270,15 +273,18 @@ struct Enode {
 #[derive(Default)]
 struct Slot {
     session: Option<Session>,
+    redial_at: Option<Instant>,
     eth_delays: Delays,
     snap_delays: Delays,
 }
 
 impl Slot {
-    fn take_session(&mut self) -> Option<Session> {
-        self.eth_delays = Delays::default();
-        self.snap_delays = Delays::default();
-        self.session.take()
+    fn can_exchange(&self, now: Instant) -> bool {
+        self.redial_at.is_none_or(|at| now >= at)
+    }
+
+    fn defer_redial(&mut self, now: Instant) {
+        self.redial_at = Some(now + PEER_REDIAL_DELAY);
     }
 }
 
@@ -310,6 +316,35 @@ struct Peer {
     address: Enode,
     slot: Mutex<Slot>,
     connected: AtomicBool,
+}
+
+impl Peer {
+    fn take_session(&self, slot: &mut Slot) -> Option<Session> {
+        self.connected.store(false, Ordering::Relaxed);
+        slot.eth_delays = Delays::default();
+        slot.snap_delays = Delays::default();
+        slot.session.take()
+    }
+
+    fn defer_redial(&self, slot: &mut Slot, event: &str, detail: fmt::Arguments<'_>) {
+        let at = unix_millis();
+        slot.defer_redial(Instant::now());
+        self.observe(event, at, detail);
+    }
+
+    fn observe(&self, event: &str, at: u128, detail: fmt::Arguments<'_>) {
+        let id = hex::encode(node_id(&self.address.key));
+        let _ = writeln!(
+            io::stderr().lock(),
+            "LitePulse peer event={event} peer_id={id} unix_ms={at} {detail}"
+        );
+    }
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis())
 }
 
 #[derive(Default)]
@@ -495,12 +530,19 @@ impl PeerPool {
             return Ok(false);
         };
         let until = attempt_deadline(now, deadline, remaining);
-        let sent = session.send_transaction(packet, until).is_ok();
-        if !sent {
-            // A partial frame leaves the encrypted egress unusable.
-            drop(slot.take_session());
-            peer.connected.store(false, Ordering::Relaxed);
-        }
+        let sent = match session.send_transaction(packet, until) {
+            Ok(_) => true,
+            Err(error) => {
+                // A partial frame leaves the encrypted egress unusable.
+                drop(peer.take_session(&mut slot));
+                peer.defer_redial(
+                    &mut slot,
+                    "end",
+                    format_args!("reason=transaction_write error={error:?}"),
+                );
+                false
+            }
+        };
         if let Ok(control) = self.control.read() {
             if let Some(shutdown) = control.shutdown {
                 drop(control);
@@ -613,8 +655,10 @@ impl PeerPool {
         let mut eligible = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
             match peer.slot.try_lock() {
-                Ok(slot) => eligible.push((protocol.score(&slot), peer)),
-                Err(TryLockError::WouldBlock) => {}
+                Ok(slot) if slot.can_exchange(Instant::now()) => {
+                    eligible.push((protocol.score(&slot), peer));
+                }
+                Ok(_) | Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
@@ -629,8 +673,7 @@ impl PeerPool {
         let mut failures = Vec::new();
         let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
         for ((_, peer), untried) in eligible.into_iter().zip((1..=count).rev()) {
-            let now = Instant::now();
-            if now >= deadline {
+            if Instant::now() >= deadline {
                 break;
             }
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
@@ -641,6 +684,13 @@ impl PeerPool {
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !slot.can_exchange(now) {
+                continue;
+            }
             let until = attempt_deadline(now, deadline, untried);
             let answer = self.attempt(peer, &mut slot, head, protocol, until, &mut exchange);
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
@@ -686,7 +736,8 @@ impl PeerPool {
         exchange: &mut impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<T, AttemptError<E>> {
         if slot.session.is_none() {
-            let session = Session::connect(
+            let dial_started = unix_millis();
+            let connected = Session::connect(
                 peer.address.endpoint,
                 &self.secret,
                 &peer.address.key,
@@ -694,13 +745,34 @@ impl PeerPool {
                 head,
                 deadline,
                 &mut Exchange::default(),
-            )
-            .map_err(AttemptError::Wire)?;
-            if !session.supports_snap() {
+            );
+            let session = match connected {
+                Ok(session) => session,
+                Err(error) => {
+                    peer.defer_redial(
+                        slot,
+                        "dial_failed",
+                        format_args!("dial_started_unix_ms={dial_started} reason={error:?}"),
+                    );
+                    return Err(AttemptError::Wire(error));
+                }
+            };
+            let supports_snap = session.supports_snap();
+            peer.observe(
+                "open",
+                unix_millis(),
+                format_args!(
+                    "dial_started_unix_ms={dial_started} eth={} snap={supports_snap}",
+                    session.eth_version().number()
+                ),
+            );
+            if !supports_snap {
                 let _ = session.close(deadline);
+                peer.defer_redial(slot, "end", format_args!("reason=no_snap"));
                 return Err(AttemptError::Wire(session::Error::NoSnap));
             }
             slot.session = Some(session);
+            slot.redial_at = None;
             peer.connected.store(true, Ordering::Relaxed);
         }
 
@@ -715,10 +787,15 @@ impl PeerPool {
                 protocol.delays(slot).0.record(elapsed);
                 Ok(value)
             }
-            Err(AttemptError::Empty) => Err(AttemptError::Empty),
             Err(error) => {
-                drop(slot.take_session());
-                peer.connected.store(false, Ordering::Relaxed);
+                let reason = match &error {
+                    AttemptError::Empty => return Err(error),
+                    AttemptError::Wire(wire) => format!("exchange_wire error={wire:?}"),
+                    AttemptError::MissingReply(id) => format!("missing_reply request_id={id}"),
+                    AttemptError::Invalid(_) => String::from("verification_failed"),
+                };
+                drop(peer.take_session(slot));
+                peer.defer_redial(slot, "end", format_args!("reason={reason}"));
                 Err(error)
             }
         }
@@ -842,9 +919,13 @@ fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>,
 }
 
 fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
-    peer.connected.store(false, Ordering::Relaxed);
-    if let Some(session) = slot.take_session() {
-        let _ = session.close(deadline);
+    if let Some(session) = peer.take_session(slot) {
+        let close_error = session.close(deadline).err();
+        peer.defer_redial(
+            slot,
+            "end",
+            format_args!("reason=shutdown close_error={close_error:?}"),
+        );
     }
 }
 
@@ -1129,6 +1210,24 @@ mod tests {
     use k256::elliptic_curve::sec1::ToEncodedPoint;
     use litepulse_wire::{MessageSize, session::Response};
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn peer_redial_cooldown_expires_at_thirty_five_seconds() {
+        let start = Instant::now();
+        let cooldown = Duration::from_secs(35);
+        let mut slot = Slot::default();
+        assert!(slot.can_exchange(start));
+
+        slot.defer_redial(start);
+        assert!(!slot.can_exchange(start));
+        assert!(!slot.can_exchange(start + cooldown - Duration::from_nanos(1)));
+        let first_retry = start + cooldown;
+        assert!(slot.can_exchange(first_retry));
+
+        slot.defer_redial(first_retry);
+        assert!(!slot.can_exchange(first_retry));
+        assert!(slot.can_exchange(first_retry + cooldown));
+    }
 
     #[test]
     fn transaction_broadcast_caps_successes_and_skips_failed_writes() {
