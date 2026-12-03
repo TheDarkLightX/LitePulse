@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use litepulse_wire::session::RANGE_TIMEOUT;
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct Delays {
     observed: Option<(Duration, Duration)>,
@@ -24,13 +22,18 @@ impl Delays {
         }
     }
 
-    pub(super) fn response_deadline(self, now: Instant, deadline: Instant) -> Instant {
+    pub(super) fn response_deadline(
+        self,
+        now: Instant,
+        deadline: Instant,
+        bootstrap_timeout: Duration,
+    ) -> Instant {
         // M16 used the wire range timeout to classify a silent peer with one
         // request. M18 observed a second round trip for larger answers. Allow
         // one additional observed interval after the slowest successful answer.
         let budget = match self.observed {
             Some((_, slowest)) => slowest.saturating_add(slowest),
-            None => RANGE_TIMEOUT,
+            None => bootstrap_timeout,
         };
         now.checked_add(budget)
             .map_or(deadline, |until| until.min(deadline))
@@ -49,6 +52,7 @@ pub(super) fn attempt_deadline(now: Instant, deadline: Instant, untried: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litepulse_wire::session::{NODE_TIMEOUT, RANGE_TIMEOUT};
 
     #[test]
     fn ranks_by_fastest_sample_and_budgets_for_another_trip() {
@@ -57,12 +61,23 @@ mod tests {
         let near = Duration::from_millis(40);
         let far = Duration::from_millis(100);
         let mut delays = Delays::default();
-        assert_eq!(delays.response_deadline(now, end), end);
+        assert_eq!(delays.response_deadline(now, end, RANGE_TIMEOUT), end);
+        let extended = now + RANGE_TIMEOUT + NODE_TIMEOUT;
+        assert_eq!(
+            delays.response_deadline(now, extended, NODE_TIMEOUT),
+            now + NODE_TIMEOUT
+        );
         delays.record(far);
         delays.record(near);
         assert_eq!(delays.preference(), (false, near));
-        assert_eq!(delays.response_deadline(now, end), now + far + far);
-        assert_eq!(delays.response_deadline(now, now + near), now + near);
+        assert_eq!(
+            delays.response_deadline(now, end, RANGE_TIMEOUT),
+            now + far + far
+        );
+        assert_eq!(
+            delays.response_deadline(now, now + near, RANGE_TIMEOUT),
+            now + near
+        );
     }
 
     #[test]

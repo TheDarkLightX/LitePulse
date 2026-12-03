@@ -3,19 +3,14 @@
 pub mod follow;
 pub mod head;
 pub mod peers;
+pub mod read;
 pub mod serve;
 
 mod rpc;
 mod schedule;
 
-pub use rpc::reply;
+pub use rpc::{reply, reply_with_head};
 
-mod read {
-    //! Single-key state proofs and read waves.
-}
-mod store {
-    //! Verified values indexed by root.
-}
 mod discover {
     //! Verified read sets for repeated calls.
 }

@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let listener = TcpListener::bind(settings.address)?;
-    let _follower = if let Some(follower) = settings.follower {
+    let follower = if let Some(follower) = settings.follower {
         let follower = Arc::new(follower);
         let task = Arc::clone(&follower);
         thread::Builder::new()
@@ -100,7 +100,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     eprintln!("LitePulse listening on {}", listener.local_addr()?);
     for stream in listener.incoming() {
         if let Err(error) = stream.map_err(|error| error.into()).and_then(|stream| {
-            litepulse::serve::connection(stream, |request| Ok(litepulse::reply(request)?))
+            litepulse::serve::connection(stream, |request| {
+                Ok(litepulse::reply_with_head(
+                    request,
+                    follower.as_ref().map(|follower| follower.window()),
+                )?)
+            })
         }) {
             eprintln!("LitePulse HTTP connection: {error}");
         }

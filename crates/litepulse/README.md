@@ -25,5 +25,7 @@ and `--state.window` flags. The Beacon-only follower has no safe pointer.
 The data directory holds this client's devp2p key.
 
 The binary prints the bound address and the block hash of each accepted
-head. JSON-RPC method dispatch, kernel root issuance, state reads, EVM
-execution and Engine API support are pending.
+head. State RPC decodes address, slot and block selectors and refuses until
+the verification kernel can issue roots from those headers. The proof reader
+accepts kernel-issued roots and keeps verified accounts and slots scoped by
+root. EVM execution and Engine API support are pending.

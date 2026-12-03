@@ -11,21 +11,28 @@ use std::{
         Mutex, RwLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use k256::{PublicKey, SecretKey};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
-    messages::{Eth, Hash},
-    session::{self, EthVersion, Exchange, MAX_OUTBOUND, RequestTiming, Session},
+    messages::{Eth, Hash, Snap},
+    session::{
+        self, EthVersion, Exchange, MAX_OUTBOUND, NODE_TIMEOUT, RANGE_TIMEOUT, RequestTiming,
+        Session, SnapExchange,
+    },
 };
 use rand_core::{OsRng, RngCore};
 
 use crate::schedule::{Delays, attempt_deadline};
 
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+// go-pulse SNAP handler softResponseLimit and maxCodeLookups. The wire
+// client separately checks the negotiated 10 MiB message ceiling.
+const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
+const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -65,6 +72,7 @@ pub enum PoolError<E> {
     Busy,
     Poisoned,
     InvalidRequest,
+    InvalidSnap(SnapRefusal),
     Deadline(Vec<Attempt<E>>),
     Exhausted(Vec<Attempt<E>>),
 }
@@ -77,6 +85,7 @@ impl<E> fmt::Display for PoolError<E> {
             Self::Busy => f.write_str("eligible peer sessions are busy"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
+            Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
             Self::Deadline(attempts) => {
                 write!(f, "peer deadline elapsed after {} attempts", attempts.len())
             }
@@ -101,7 +110,55 @@ pub struct Attempt<E> {
 pub enum AttemptError<E> {
     Wire(session::Error),
     Empty,
+    MissingReply(u64),
     Invalid(E),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapRefusal {
+    Empty,
+    UnsupportedRequest(u64),
+    DuplicateId(u64),
+    NotSingleKey(u64),
+    CodeLookupLimit(u64),
+    ResponseBudget(u64),
+}
+
+/// Request-scoped SNAP telemetry, including failed attempts. A wave starts
+/// when an authenticated session attempts the batch. Message and byte counts
+/// cover fully observed frames, including replies later refused by validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WaveCounts {
+    pub waves: usize,
+    pub messages_sent: usize,
+    pub messages_completed: usize,
+    /// RLPx frame bytes, including framing, padding and tags.
+    pub bytes_sent: usize,
+    pub bytes_received: usize,
+    /// Uncompressed RLP payload bytes, comparable with the incumbent trace.
+    pub payload_bytes_sent: usize,
+    pub payload_bytes_received: usize,
+}
+
+impl WaveCounts {
+    fn record_wave(&mut self, entries: &[SnapExchange<'_>]) {
+        self.waves = self.waves.saturating_add(1);
+        for entry in entries {
+            if let Some(sent) = entry.timing.sent {
+                self.messages_sent = self.messages_sent.saturating_add(1);
+                self.bytes_sent = self.bytes_sent.saturating_add(sent.wire);
+                self.payload_bytes_sent = self.payload_bytes_sent.saturating_add(sent.raw);
+            }
+            if let Some(received) = entry.timing.received {
+                self.bytes_received = self.bytes_received.saturating_add(received.wire);
+                self.payload_bytes_received =
+                    self.payload_bytes_received.saturating_add(received.raw);
+            }
+            if entry.response.is_some() {
+                self.messages_completed = self.messages_completed.saturating_add(1);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -120,13 +177,39 @@ struct Enode {
 #[derive(Default)]
 struct Slot {
     session: Option<Session>,
-    delays: Delays,
+    eth_delays: Delays,
+    snap_delays: Delays,
 }
 
 impl Slot {
     fn take_session(&mut self) -> Option<Session> {
-        self.delays = Delays::default();
+        self.eth_delays = Delays::default();
+        self.snap_delays = Delays::default();
         self.session.take()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Eth,
+    Snap { bootstrap_timeout: Duration },
+}
+
+impl Protocol {
+    fn score(self, slot: &Slot) -> ((bool, Duration), (bool, Duration)) {
+        let eth = slot.eth_delays.preference();
+        match self {
+            Self::Eth => (eth, eth),
+            // An ETH sample breaks ties until this connection verifies a wave.
+            Self::Snap { .. } => (slot.snap_delays.preference(), eth),
+        }
+    }
+
+    fn delays(self, slot: &mut Slot) -> (&mut Delays, Duration) {
+        match self {
+            Self::Eth => (&mut slot.eth_delays, RANGE_TIMEOUT),
+            Self::Snap { bootstrap_timeout } => (&mut slot.snap_delays, bootstrap_timeout),
+        }
     }
 }
 
@@ -229,6 +312,54 @@ impl PeerPool {
         ) {
             return Err(PoolError::InvalidRequest);
         }
+        self.exchange(Protocol::Eth, deadline, |session, until| {
+            let version = session.eth_version();
+            let mut timing = RequestTiming::default();
+            let response = session
+                .request_eth(request, until, &mut timing)
+                .map_err(AttemptError::Wire)?;
+            if response.empty {
+                return Err(AttemptError::Empty);
+            }
+            let value = verify(version, &response.payload).map_err(AttemptError::Invalid)?;
+            Ok((value, timing.elapsed))
+        })
+    }
+
+    /// Exchange one dependency-free wave on one session per attempt. The
+    /// verifier sees fully decoded replies in request order, including empty
+    /// ranges, and decides whether their proofs justify the requested reads.
+    pub fn snap<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
+        self.exchange(
+            Protocol::Snap { bootstrap_timeout },
+            deadline,
+            |session, until| {
+                let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
+                let started = Instant::now();
+                let exchanged = session.exchange_snap_batch(&mut entries, until);
+                let elapsed = started.elapsed();
+                counts.record_wave(&entries);
+                exchanged.map_err(AttemptError::Wire)?;
+                let replies = snap_replies(&entries)?;
+                let value = verify(&replies).map_err(AttemptError::Invalid)?;
+                Ok((value, elapsed))
+            },
+        )
+    }
+
+    fn exchange<T, E>(
+        &self,
+        protocol: Protocol,
+        deadline: Instant,
+        mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
+    ) -> Result<T, PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
         if Instant::now() >= deadline {
@@ -237,7 +368,7 @@ impl PeerPool {
         let mut eligible = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
             match peer.slot.try_lock() {
-                Ok(slot) => eligible.push((slot.delays.preference(), peer)),
+                Ok(slot) => eligible.push((protocol.score(&slot), peer)),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
@@ -247,7 +378,8 @@ impl PeerPool {
         if eligible.is_empty() {
             return Err(PoolError::Busy);
         }
-        let bootstrap = !self.bootstrapped.swap(true, Ordering::Relaxed);
+        let bootstrap =
+            matches!(protocol, Protocol::Eth) && !self.bootstrapped.swap(true, Ordering::Relaxed);
         let mut verified = None;
         let mut failures = Vec::new();
         let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
@@ -265,7 +397,7 @@ impl PeerPool {
             };
             drop(control);
             let until = attempt_deadline(now, deadline, untried);
-            let answer = self.request(peer, &mut slot, head, request, until, &mut verify);
+            let answer = self.attempt(peer, &mut slot, head, protocol, until, &mut exchange);
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
             if let Some(shutdown) = control.shutdown {
                 drop(control);
@@ -299,14 +431,14 @@ impl PeerPool {
         }
     }
 
-    fn request<T, E>(
+    fn attempt<T, E>(
         &self,
         peer: &Peer,
         slot: &mut Slot,
         head: Head,
-        request: &Eth<'_>,
+        protocol: Protocol,
         deadline: Instant,
-        verify: &mut impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+        exchange: &mut impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<T, AttemptError<E>> {
         if slot.session.is_none() {
             let session = Session::connect(
@@ -327,30 +459,22 @@ impl PeerPool {
             peer.connected.store(true, Ordering::Relaxed);
         }
 
-        let until = slot.delays.response_deadline(Instant::now(), deadline);
+        let (delays, bootstrap_timeout) = protocol.delays(slot);
+        let until = delays.response_deadline(Instant::now(), deadline, bootstrap_timeout);
         let session = slot
             .session
             .as_mut()
             .ok_or_else(|| AttemptError::Wire(session::Error::Disconnected(None)))?;
-        let version = session.eth_version();
-        let mut timing = RequestTiming::default();
-        match session.request_eth(request, until, &mut timing) {
-            Ok(response) if response.empty => Err(AttemptError::Empty),
-            Ok(response) => match verify(version, &response.payload) {
-                Ok(value) => {
-                    slot.delays.record(timing.elapsed);
-                    Ok(value)
-                }
-                Err(error) => {
-                    drop(slot.take_session());
-                    peer.connected.store(false, Ordering::Relaxed);
-                    Err(AttemptError::Invalid(error))
-                }
-            },
+        match exchange(session, until) {
+            Ok((value, elapsed)) => {
+                protocol.delays(slot).0.record(elapsed);
+                Ok(value)
+            }
+            Err(AttemptError::Empty) => Err(AttemptError::Empty),
             Err(error) => {
                 drop(slot.take_session());
                 peer.connected.store(false, Ordering::Relaxed);
-                Err(AttemptError::Wire(error))
+                Err(error)
             }
         }
     }
@@ -381,6 +505,73 @@ impl Control {
         }
         self.head.ok_or(PoolError::NoHead)
     }
+}
+
+fn check_snap_requests(requests: &[Snap<'_>]) -> Result<Duration, SnapRefusal> {
+    if requests.is_empty() {
+        return Err(SnapRefusal::Empty);
+    }
+    let mut ids = HashSet::new();
+    let mut timeout = RANGE_TIMEOUT;
+    for request in requests {
+        let id = request.request_id();
+        if !ids.insert(id) {
+            return Err(SnapRefusal::DuplicateId(id));
+        }
+        let bytes = match request {
+            Snap::GetAccountRange {
+                origin,
+                limit,
+                bytes,
+                ..
+            } => {
+                if origin != limit {
+                    return Err(SnapRefusal::NotSingleKey(id));
+                }
+                *bytes
+            }
+            Snap::GetStorageRanges {
+                accounts,
+                origin,
+                limit,
+                bytes,
+                ..
+            } => {
+                if accounts.len() != 1 || origin.len() != size_of::<Hash>() || origin != limit {
+                    return Err(SnapRefusal::NotSingleKey(id));
+                }
+                *bytes
+            }
+            Snap::GetByteCodes { hashes, bytes, .. } => {
+                if !(1..=SNAP_CODE_LOOKUP_LIMIT).contains(&hashes.len()) {
+                    return Err(SnapRefusal::CodeLookupLimit(id));
+                }
+                timeout = timeout.max(NODE_TIMEOUT);
+                *bytes
+            }
+            _ => return Err(SnapRefusal::UnsupportedRequest(request.code())),
+        };
+        if !(1..=SNAP_RESPONSE_LIMIT).contains(&bytes) {
+            return Err(SnapRefusal::ResponseBudget(id));
+        }
+    }
+    Ok(timeout)
+}
+
+fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>, AttemptError<E>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let response = entry
+                .response
+                .as_ref()
+                .ok_or_else(|| AttemptError::MissingReply(entry.request.request_id()))?;
+            // The session matched the negotiated code and request ID before storing
+            // the response. The SNAP response code follows its request code.
+            Snap::decode(entry.request.code() + 1, &response.payload)
+                .map_err(|error| AttemptError::Wire(error.into()))
+        })
+        .collect()
 }
 
 fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
@@ -493,6 +684,7 @@ fn load_or_create_key(path: &Path) -> Result<SecretKey, ConfigError> {
 mod tests {
     use super::*;
     use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use litepulse_wire::{MessageSize, session::Response};
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
     struct TempDir(PathBuf);
@@ -598,5 +790,111 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first, read_key(&path).unwrap().public_key());
         assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn snap_profile_checks_response_budget_and_code_count_before_dialing() {
+        let key = [0; size_of::<Hash>()];
+        let account = Snap::GetAccountRange {
+            id: 1,
+            root: key,
+            origin: key,
+            limit: key,
+            bytes: 1, // The singleton range still includes its proof.
+        };
+        let codes = |count, bytes| Snap::GetByteCodes {
+            id: 2,
+            hashes: vec![key; count],
+            bytes,
+        };
+        assert_eq!(
+            check_snap_requests(std::slice::from_ref(&account)),
+            Ok(RANGE_TIMEOUT)
+        );
+        assert_eq!(
+            check_snap_requests(&[
+                account.clone(),
+                codes(SNAP_CODE_LOOKUP_LIMIT, SNAP_RESPONSE_LIMIT)
+            ]),
+            Ok(NODE_TIMEOUT),
+        );
+        assert_eq!(
+            check_snap_requests(&[account.clone(), account]),
+            Err(SnapRefusal::DuplicateId(1)),
+        );
+        assert_eq!(
+            check_snap_requests(&[codes(SNAP_CODE_LOOKUP_LIMIT + 1, SNAP_RESPONSE_LIMIT)]),
+            Err(SnapRefusal::CodeLookupLimit(2)),
+        );
+        assert_eq!(
+            check_snap_requests(&[codes(1, SNAP_RESPONSE_LIMIT + 1)]),
+            Err(SnapRefusal::ResponseBudget(2)),
+        );
+    }
+
+    #[test]
+    fn partial_wave_counts_frames_and_empty_ranges_remain_available_to_verify() {
+        let key = [0; size_of::<Hash>()];
+        let mut entries = [
+            SnapExchange::new(Snap::GetAccountRange {
+                id: 1,
+                root: key,
+                origin: key,
+                limit: key,
+                bytes: 1,
+            }),
+            SnapExchange::new(Snap::GetStorageRanges {
+                id: 2,
+                root: key,
+                accounts: vec![key],
+                origin: &key,
+                limit: &key,
+                bytes: 1,
+            }),
+        ];
+        let frame = MessageSize {
+            raw: 4,
+            compressed: 5,
+            wire: 64,
+        };
+        for entry in &mut entries {
+            entry.timing.sent = Some(frame);
+        }
+        let storage = Snap::StorageRanges {
+            id: 2,
+            slots: Vec::new(),
+            proof: Vec::new(),
+        };
+        entries[1].response = Some(Response {
+            payload: storage.encode(),
+            empty: true,
+        });
+        entries[1].timing.received = Some(frame);
+        let mut counts = WaveCounts::default();
+        counts.record_wave(&entries);
+        assert_eq!(counts.waves, 1);
+        assert_eq!(counts.messages_sent, 2);
+        assert_eq!(counts.messages_completed, 1);
+        assert_eq!(counts.bytes_sent, 2 * frame.wire);
+        assert_eq!(counts.bytes_received, frame.wire);
+        assert_eq!(counts.payload_bytes_received, frame.raw);
+        assert!(matches!(
+            snap_replies::<Infallible>(&entries),
+            Err(AttemptError::MissingReply(1))
+        ));
+
+        let account = Snap::AccountRange {
+            id: 1,
+            accounts: Vec::new(),
+            proof: Vec::new(),
+        };
+        entries[0].response = Some(Response {
+            payload: account.encode(),
+            empty: true,
+        });
+        assert_eq!(
+            snap_replies::<Infallible>(&entries).unwrap(),
+            vec![account, storage]
+        );
     }
 }
