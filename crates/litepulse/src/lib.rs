@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod call;
+pub mod dashboard;
 pub mod discover;
 pub mod disk;
 pub mod engine;

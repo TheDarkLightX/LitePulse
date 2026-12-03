@@ -1,0 +1,168 @@
+//! The status page: one static document that reads `/api/status` from the origin that served it.
+//!
+//! The page is compiled into the binary and loads nothing from another origin. Its content security
+//! policy admits exactly the page's own script (by hash), its own styles, its inline icon and requests
+//! to the same origin.
+
+use std::sync::OnceLock;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+
+use crate::serve::Response;
+
+const PAGE: &[u8] = include_bytes!("../assets/dashboard.html");
+const SCRIPT_OPEN: &[u8] = b"<script>";
+const SCRIPT_CLOSE: &[u8] = b"</script>";
+
+/// Whether a request is for the status page.
+///
+/// `/dashboard` always is. `/` is when the client lists `text/html` in `Accept`, as a browser's
+/// navigation does; any other `GET /` keeps its JSON-RPC meaning. Upstream's Go service routes the
+/// page the same way.
+pub fn wants(method: &str, path: &str, accepts_html: bool) -> bool {
+    matches!(method, "GET" | "HEAD") && (path == "/dashboard" || (path == "/" && accepts_html))
+}
+
+/// The page with the headers that confine it.
+pub fn response() -> Response {
+    Response {
+        status: "200 OK",
+        body: PAGE.to_vec(),
+        headers: vec![
+            ("Content-Type", "text/html; charset=utf-8".into()),
+            ("Content-Security-Policy", policy().into()),
+            ("X-Content-Type-Options", "nosniff".into()),
+            ("Referrer-Policy", "no-referrer".into()),
+            // The page is replaced with the binary; a kept copy could outlive an upgrade.
+            ("Cache-Control", "no-store".into()),
+        ],
+    }
+}
+
+fn policy() -> &'static str {
+    static POLICY: OnceLock<String> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let script = script(PAGE).expect("the status page holds exactly one script element");
+        format!(
+            "default-src 'none'; script-src 'sha256-{}'; style-src 'unsafe-inline'; img-src data:; \
+             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            STANDARD.encode(Sha256::digest(script))
+        )
+    })
+}
+
+/// The text of the page's script element, when the page holds exactly one.
+fn script(page: &[u8]) -> Option<&[u8]> {
+    let open = find(page, SCRIPT_OPEN)?;
+    let start = open + SCRIPT_OPEN.len();
+    let end = start + find(&page[start..], SCRIPT_CLOSE)?;
+    let after = &page[end + SCRIPT_CLOSE.len()..];
+    (find(after, b"<script").is_none() && find(&page[..open], b"<script").is_none())
+        .then_some(&page[start..end])
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header<'a>(response: &'a Response, name: &str) -> &'a str {
+        response
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .unwrap()
+    }
+
+    #[test]
+    fn routes_the_page_like_upstream() {
+        assert!(wants("GET", "/dashboard", false));
+        assert!(wants("HEAD", "/dashboard", false));
+        assert!(wants("GET", "/", true));
+        assert!(!wants("GET", "/", false));
+        assert!(!wants("POST", "/", true));
+        assert!(!wants("POST", "/dashboard", true));
+        assert!(!wants("GET", "/api/status", true));
+    }
+
+    #[test]
+    fn the_page_names_no_other_origin() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        for scheme in ["http://", "https://", "ws://", "wss://"] {
+            assert!(!page.contains(scheme), "the page names {scheme}");
+        }
+        for loader in [
+            " src=", "@import", "url(", "<iframe", "<object", "<embed", "<form",
+        ] {
+            assert!(!page.contains(loader), "the page uses {loader}");
+        }
+        // Its one link is the inline icon.
+        assert_eq!(page.matches(" href=").count(), 1);
+        assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml;base64,"));
+        assert!(page.contains("fetch(\"api/status\""));
+    }
+
+    #[test]
+    fn status_text_is_never_inserted_as_markup() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        ] {
+            assert!(!page.contains(sink), "the page uses {sink}");
+        }
+    }
+
+    #[test]
+    fn the_policy_admits_this_script_and_no_other() {
+        let body = script(PAGE).unwrap();
+        let expected = format!(
+            "script-src 'sha256-{}';",
+            STANDARD.encode(Sha256::digest(body))
+        );
+        assert!(policy().contains(&expected));
+        assert!(policy().starts_with("default-src 'none';"));
+        assert!(policy().contains("connect-src 'self';"));
+        assert!(!policy().contains("script-src 'unsafe-inline'"));
+        assert!(!policy().contains('*'));
+        // No element carries an inline handler, which the hash would not admit.
+        let page = std::str::from_utf8(PAGE).unwrap();
+        for handler in [" onclick=", " onload=", " onerror=", "javascript:"] {
+            assert!(!page.contains(handler), "the page uses {handler}");
+        }
+    }
+
+    #[test]
+    fn a_second_script_element_is_refused() {
+        assert_eq!(script(b"<p><script>a</script></p>"), Some(b"a".as_slice()));
+        assert_eq!(script(b"<script>a</script><script>b</script>"), None);
+        assert_eq!(script(b"<script src=x></script><script>b</script>"), None);
+        assert_eq!(script(b"<script>a"), None);
+        assert_eq!(script(b"<p>no script</p>"), None);
+    }
+
+    #[test]
+    fn the_response_confines_the_page() {
+        let response = response();
+        assert_eq!(response.status, "200 OK");
+        assert_eq!(response.body, PAGE);
+        assert_eq!(
+            header(&response, "content-type"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+        assert_eq!(header(&response, "referrer-policy"), "no-referrer");
+        assert_eq!(header(&response, "cache-control"), "no-store");
+        assert_eq!(header(&response, "content-security-policy"), policy());
+    }
+}
