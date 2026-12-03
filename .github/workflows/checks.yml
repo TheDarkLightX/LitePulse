@@ -1,0 +1,97 @@
+# Checks run on every push to main and on every pull request.
+# Each third-party action is pinned to the commit of the release named beside it.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Debug information is not needed to run the tests and triples the build's size.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  rust:
+    name: Rust (format, lint, tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install || rustup show
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  go:
+    name: Go service (build and tests, vendored modules only)
+    runs-on: ubuntu-24.04
+    env:
+      # The Go service builds from pulselite/vendor alone: no module is downloaded.
+      GOFLAGS: -mod=vendor
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The Go release line of pulselite/Dockerfile.
+          go-version: "1.24"
+          cache: false
+      - name: Build
+        working-directory: pulselite
+        run: go build -o "$RUNNER_TEMP/pulselite" ./cmd/pulselite
+      - name: Tests
+        working-directory: pulselite
+        run: go test ./...
+
+  comparison-tools:
+    name: Comparison tools (Python tests with all three binaries)
+    runs-on: ubuntu-24.04
+    env:
+      GOFLAGS: -mod=vendor
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install || rustup show
+      - name: Build the Go service
+        working-directory: pulselite
+        run: go build -o "$RUNNER_TEMP/pulselite" ./cmd/pulselite
+      - name: Build the Rust service and the paired driver
+        run: cargo build --locked -p litepulse -p litepulse-bench
+      - name: Python tests
+        run: |
+          export LITEPULSE_GO_BINARY="$RUNNER_TEMP/pulselite"
+          export LITEPULSE_RUST_BINARY="$PWD/target/debug/litepulse"
+          export LITEPULSE_BENCH_BINARY="$PWD/target/debug/litepulse-bench"
+          python3.12 -m unittest discover -s bench -v
+          python3.12 crates/litepulse-bench/tests/loopback.py "$LITEPULSE_BENCH_BINARY"
+
+  image:
+    name: Go service container image (the quick start's build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image as deploy/docker-compose.yml does
+        run: docker build --file pulselite/Dockerfile --tag pulselite:check .
