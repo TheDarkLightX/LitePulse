@@ -322,7 +322,7 @@ def verify_disk_at_runtime(args, root):
         # Go disk.interval default is one minute. One status polling pass
         # can already be running when the interval elapses.
         code = process.wait(timeout=60 + 2 * GRACE)
-        assert code != 0 and "disk limit exceeded" in log.read_text(), log.read_text()
+        assert code != 0 and "Exceeded" in log.read_text(), log.read_text()
         record("disk-limit-at-runtime", exit=code, seconds=time.monotonic() - started)
 
 

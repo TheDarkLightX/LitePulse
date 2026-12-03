@@ -308,10 +308,7 @@ impl Slot {
 #[derive(Clone, Copy)]
 enum Protocol {
     Eth,
-    Snap {
-        bootstrap_timeout: Duration,
-        grouped: bool,
-    },
+    Snap { timeout: Duration },
 }
 
 impl Protocol {
@@ -327,9 +324,7 @@ impl Protocol {
     fn delays(self, slot: &mut Slot) -> (&mut Delays, Duration) {
         match self {
             Self::Eth => (&mut slot.eth_delays, RANGE_TIMEOUT),
-            Self::Snap {
-                bootstrap_timeout, ..
-            } => (&mut slot.snap_delays, bootstrap_timeout),
+            Self::Snap { timeout } => (&mut slot.snap_delays, timeout),
         }
     }
 }
@@ -926,12 +921,9 @@ impl PeerPool {
         counts: &mut WaveCounts,
         mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
-        let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
+        let timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
         self.exchange(
-            Protocol::Snap {
-                bootstrap_timeout,
-                grouped: requests.len() > 1,
-            },
+            Protocol::Snap { timeout },
             deadline,
             MAX_OUTBOUND,
             |session, until| {
@@ -1100,15 +1092,11 @@ impl PeerPool {
             peer.connected.store(true, Ordering::Relaxed);
         }
 
-        let (delays, bootstrap_timeout) = protocol.delays(slot);
+        let (_, protocol_timeout) = protocol.delays(slot);
+        // A past round trip ranks peers. A later exchange still receives the
+        // wire budget within its share of the caller's remaining deadline.
         let now = Instant::now();
-        let until = if matches!(protocol, Protocol::Snap { grouped: true, .. }) {
-            // Multiple responses can span several transport round trips.
-            // Use the serving operation's timeout within the attempt budget.
-            (now + bootstrap_timeout).min(deadline)
-        } else {
-            delays.response_deadline(now, deadline, bootstrap_timeout)
-        };
+        let until = (now + protocol_timeout).min(deadline);
         let session = slot
             .session
             .as_mut()
