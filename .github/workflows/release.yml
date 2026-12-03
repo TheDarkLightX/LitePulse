@@ -1,0 +1,80 @@
+# Builds static Linux binaries of the Rust service.
+# A pull request that changes this file builds and checks them without publishing anything.
+# A tag that starts with "v" also attaches them to a draft release, which a maintainer
+# reviews and publishes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Static binary (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain pinned in rust-toolchain.toml and the static target
+        run: |
+          rustup toolchain install || rustup show
+          rustup target add "${{ matrix.target }}"
+      - name: Build
+        run: cargo build --locked --release -p litepulse --target "${{ matrix.target }}"
+      - name: Strip, then check that the binary is static and starts
+        run: |
+          binary="target/${{ matrix.target }}/release/litepulse"
+          # Each runner builds for its own architecture, so its own strip applies.
+          strip "$binary"
+          file "$binary"
+          file "$binary" | grep -E -q 'statically linked|static-pie linked'
+          "$binary" --help > /dev/null
+      - name: Package
+        id: package
+        run: |
+          name="litepulse-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/litepulse" LICENSE.txt "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          ls -l "$name/litepulse"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.name }}.tar.gz
+            ${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create the draft with the binaries and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "LitePulse $GITHUB_REF_NAME" --generate-notes
