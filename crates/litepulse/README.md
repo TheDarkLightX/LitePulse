@@ -29,12 +29,20 @@ directory already has remembered peers.
 The binary prints the bound address and the block hash of each accepted
 head. It checks block bodies and receipts against those headers and serves
 recent block, transaction, receipt, log, and fee queries from verified data.
-The default build refuses state reads and calls. The experimental
-`provisional-head` Cargo feature connects the checked canonical header
-window to the kernel's root issuer for a live readiness probe. This build
-identifies itself at startup and in `/api/status`. The service's head
-module is responsible for authenticating claims under the experimental
-interface. The service has no local transaction pool.
+The default build refuses state reads and calls. Build with
+`--features provisional-head` to enable proof-backed `eth_getBalance`,
+`eth_getTransactionCount`, `eth_getStorageAt` and `eth_getCode` at the
+latest block or a linked block inside the state window. Supply
+`--state.cache-entries` for retained account and storage entries and
+`--state.code-cache-bytes` for retained code and its index entries.
+The experimental build identifies itself at startup and in `/api/status`.
+Its head module authenticates the claims supplied to the kernel's root
+issuer. The service has no local transaction pool.
+
+State responses report SNAP waves, completed exchanges and bytes in
+`x-litepulse-*` headers. A wave can send several requests. Payload bytes
+count uncompressed RLP data, while frame bytes include RLPx framing.
+Responses pinned to one state block include its hash and number.
 
 To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
 and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret

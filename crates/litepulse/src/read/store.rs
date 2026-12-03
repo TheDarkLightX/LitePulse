@@ -1,4 +1,4 @@
-//! Root snapshots of verified accounts and storage words.
+//! Root snapshots of verified accounts and storage words, plus retained bytecode.
 //!
 //! A handler cannot turn a peer reply into a token that the store will admit.
 //!
@@ -50,14 +50,29 @@ impl std::error::Error for StoreError {}
 /// independently resolved request root, including for a request for the latest head.
 pub(super) struct Store {
     arena: Arena<Key, Value>,
+    code: Option<CodeCache>,
 }
+
+struct CodeCache {
+    values: HashMap<Digest, Arc<[u8]>>,
+    limit: NonZeroUsize,
+    bytes: usize,
+}
+
+// Charge one map key and shared slice handle alongside each bytecode payload.
+const CODE_ENTRY_BYTES: usize = size_of::<(Digest, Arc<[u8]>)>();
 
 impl Store {
     /// The caller chooses a limit on live cached values. A request that holds an
     /// `Arc` keeps its value alive across eviction until the request releases it.
-    pub(super) fn new(max_entries: NonZeroUsize) -> Self {
+    pub(super) fn new(max_entries: NonZeroUsize, code_bytes: Option<NonZeroUsize>) -> Self {
         Self {
             arena: Arena::new(max_entries),
+            code: code_bytes.map(|limit| CodeCache {
+                values: HashMap::new(),
+                limit,
+                bytes: 0,
+            }),
         }
     }
 
@@ -117,9 +132,42 @@ impl Store {
         Some(Arc::clone(value))
     }
 
-    /// Choose a stable prediction from an account at another retained root. The
-    /// reader verifies returned code against the account at the requested root.
-    pub(super) fn prior_code_hash(&self, root: Digest, address: Address) -> Option<Digest> {
+    /// Retrieve bytes by the code hash of the current verified account. The
+    /// reader still checks the bytes against that account before serving them.
+    pub(super) fn code(&self, hash: Digest) -> Option<Arc<[u8]>> {
+        self.code.as_ref()?.values.get(&hash).cloned()
+    }
+
+    /// Retain bytes already checked by the reader, if the budget admits them.
+    /// Refusing retention leaves the request's checked borrow available.
+    pub(super) fn retain_code(&mut self, hash: Digest, bytes: &Arc<[u8]>) {
+        let Some(cache) = self.code.as_mut() else {
+            return;
+        };
+        if cache.values.contains_key(&hash) {
+            return;
+        }
+        let Some(total) = cache
+            .bytes
+            .checked_add(CODE_ENTRY_BYTES)
+            .and_then(|total| total.checked_add(bytes.len()))
+        else {
+            return;
+        };
+        if total > cache.limit.get() || cache.values.try_reserve(1).is_err() {
+            return;
+        }
+        cache.values.insert(hash, Arc::clone(bytes));
+        cache.bytes = total;
+    }
+
+    /// Choose a stable prediction from another retained root. Skip the wire
+    /// request when the predicted bytes are already held by content hash.
+    pub(super) fn uncached_prior_code_hash(
+        &self,
+        root: Digest,
+        address: Address,
+    ) -> Option<Digest> {
         self.arena
             .snapshots
             .iter()
@@ -132,6 +180,11 @@ impl Store {
             })
             .min_by_key(|(prior, _)| *prior)
             .map(|(_, code_hash)| code_hash)
+            .filter(|hash| {
+                self.code
+                    .as_ref()
+                    .is_none_or(|cache| !cache.values.contains_key(hash))
+            })
     }
 
     pub(super) fn evict(&mut self, root: Digest) -> usize {
@@ -256,6 +309,34 @@ mod tests {
     // nonempty cache and a capacity refusal.
     const LIMIT: usize = 3;
     const MAX_LENGTH: usize = 5;
+
+    #[test]
+    fn code_retention_charges_the_key_handle_and_bytes_once() {
+        let bytes: Arc<[u8]> = Arc::from([0x60, 0x00]);
+        let hash = [1; 32];
+        let charge = CODE_ENTRY_BYTES + bytes.len();
+        let mut undersized = Store::new(NonZeroUsize::MIN, NonZeroUsize::new(charge - 1));
+        undersized.retain_code(hash, &bytes);
+        assert!(undersized.code(hash).is_none());
+
+        let mut store = Store::new(NonZeroUsize::MIN, NonZeroUsize::new(charge));
+        store.retain_code(hash, &bytes);
+        store.retain_code(hash, &Arc::from(bytes.as_ref()));
+        store.retain_code([2; 32], &bytes);
+        assert!(Arc::ptr_eq(&store.code(hash).unwrap(), &bytes));
+        assert!(store.code([2; 32]).is_none());
+        assert_eq!(store.code.as_ref().unwrap().bytes, charge);
+
+        let [first, second] = ROOTS;
+        store.new_head(first);
+        store.new_head(second);
+        store.evict(first);
+        assert!(Arc::ptr_eq(&store.code(hash).unwrap(), &bytes));
+
+        let mut disabled = Store::new(NonZeroUsize::MIN, None);
+        disabled.retain_code(hash, &bytes);
+        assert!(disabled.code(hash).is_none());
+    }
 
     // A synthetic token for the private arena. The production adapter derives the
     // same root argument from Verified::root() and stores the whole kernel token.

@@ -163,9 +163,18 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Retain root-scoped account and storage values up to the requested entry count.
     pub fn new(max_values: NonZeroUsize) -> Self {
         Self {
-            cache: Mutex::new(Store::new(max_values)),
+            cache: Mutex::new(Store::new(max_values, None)),
+        }
+    }
+
+    /// Also retain code by hash, charging each payload and its map entry to
+    /// a logical byte budget selected by the caller.
+    pub fn with_code_cache(max_values: NonZeroUsize, max_code_bytes: NonZeroUsize) -> Self {
+        Self {
+            cache: Mutex::new(Store::new(max_values, Some(max_code_bytes))),
         }
     }
 
@@ -280,8 +289,8 @@ impl Reader {
         Ok(value)
     }
 
-    /// Borrow a checked code value for immediate use. The kernel currently
-    /// issues borrowed code and the other checked values can live in the cache.
+    /// Borrow a checked code value for immediate use. Retained code is checked
+    /// again against the account at the requested root before each use.
     pub fn with_code<T>(
         &self,
         peers: &PeerPool,
@@ -291,7 +300,6 @@ impl Reader {
         counts: &mut WaveCounts,
         consume: impl FnOnce(Code<'_>) -> T,
     ) -> Result<T, Error> {
-        let empty = Keccak.hash(&[]);
         let (account, predicted_bytes) =
             if let Some(account) = self.cached_account(root, address)? {
                 (account, None)
@@ -300,8 +308,8 @@ impl Reader {
                     .cache
                     .lock()
                     .map_err(|_| Error::CacheUnavailable)?
-                    .prior_code_hash(root.digest(), address)
-                    .filter(|hash| *hash != empty);
+                    .uncached_prior_code_hash(root.digest(), address)
+                    .filter(|hash| *hash != Keccak.hash(&[]));
                 let mut requests = vec![account_request(root, address)];
                 if let Some(hash) = prediction {
                     // Wave-local IDs distinguish these two concurrently sent messages.
@@ -314,17 +322,14 @@ impl Reader {
                         _ => return Err(ReplyError::Shape),
                     };
                     let account = proof::account(root, &address, reply)?;
-                    let bytes = match (account.value(), prediction, code) {
-                        (Some(value), Some(hash), Some(code)) if value.code_hash == hash => {
-                            code_bytes(code)?
-                                .map(|bytes| {
-                                    proof::code(root, &account, bytes)?;
-                                    Ok::<_, ReplyError>(bytes.to_vec())
-                                })
-                                .transpose()?
-                        }
-                        _ => None,
-                    };
+                    let bytes =
+                        match predicted_code_bytes(account.value().as_ref(), prediction, code)? {
+                            Some(bytes) => {
+                                proof::code(root, &account, bytes)?;
+                                Some(Arc::<[u8]>::from(bytes))
+                            }
+                            None => None,
+                        };
                     Ok((account, bytes))
                 })?;
                 (self.remember_account(address, account)?, bytes)
@@ -332,24 +337,36 @@ impl Reader {
         let Some(fields) = account.value() else {
             return Ok(consume(Code(CodeValue::Absent(&account))));
         };
+        let hash = fields.code_hash;
+        let cached = self
+            .cache
+            .lock()
+            .map_err(|_| Error::CacheUnavailable)?
+            .code(hash);
+        let held = cached
+            .as_deref()
+            .or_else(|| (hash == Keccak.hash(&[])).then_some(&[][..]));
+        if let Some(bytes) = held {
+            let code = proof::code(root, &account, bytes)?;
+            return Ok(consume(Code(CodeValue::Present(code))));
+        }
+
         let bytes = match predicted_bytes {
             Some(bytes) => bytes,
-            None if fields.code_hash == empty => Vec::new(),
-            None => peers.snap(
-                &[code_request(fields.code_hash, 0)],
-                deadline,
-                counts,
-                |replies| {
-                    let [reply] = replies else {
-                        return Err(ReplyError::Shape);
-                    };
-                    let bytes = code_bytes(reply)?.ok_or(ReplyError::MissingCode)?;
-                    proof::code(root, &account, bytes)?;
-                    Ok(bytes.to_vec())
-                },
-            )?,
+            None => peers.snap(&[code_request(hash, 0)], deadline, counts, |replies| {
+                let [reply] = replies else {
+                    return Err(ReplyError::Shape);
+                };
+                let bytes = code_bytes(reply)?.ok_or(ReplyError::MissingCode)?;
+                proof::code(root, &account, bytes)?;
+                Ok(Arc::from(bytes))
+            })?,
         };
         let code = proof::code(root, &account, &bytes)?;
+        self.cache
+            .lock()
+            .map_err(|_| Error::CacheUnavailable)?
+            .retain_code(hash, &bytes);
         Ok(consume(Code(CodeValue::Present(code))))
     }
 
@@ -410,6 +427,17 @@ fn code_request(hash: Digest, id: u64) -> Snap<'static> {
     }
 }
 
+fn predicted_code_bytes<'a>(
+    current: Option<&Account>,
+    prediction: Option<Digest>,
+    reply: Option<&Snap<'a>>,
+) -> Result<Option<&'a [u8]>, ReplyError> {
+    match (current, prediction, reply) {
+        (Some(account), Some(hash), Some(reply)) if account.code_hash == hash => code_bytes(reply),
+        _ => Ok(None),
+    }
+}
+
 fn code_bytes<'a>(reply: &Snap<'a>) -> Result<Option<&'a [u8]>, ReplyError> {
     match reply {
         Snap::ByteCodes { codes, .. } => match codes.as_slice() {
@@ -418,5 +446,42 @@ fn code_bytes<'a>(reply: &Snap<'a>) -> Result<Option<&'a [u8]>, ReplyError> {
             _ => Err(ReplyError::Shape),
         },
         _ => Err(ReplyError::Shape),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predicted_code_is_used_only_for_the_current_accounts_hash() {
+        let previous = [0x60, 0x00];
+        let prediction = Some(Keccak.hash(&previous));
+        let changed = Account {
+            nonce: 0,
+            balance: Word::default(),
+            storage_root: Keccak.hash(EMPTY_TRIE),
+            code_hash: Keccak.hash(&[0x60, 0x01]),
+        };
+        let unchanged = Account {
+            code_hash: prediction.unwrap(),
+            ..changed
+        };
+        let reply = Snap::ByteCodes {
+            id: 1,
+            codes: vec![previous.as_slice()],
+        };
+        assert_eq!(
+            predicted_code_bytes(Some(&changed), prediction, Some(&reply)).unwrap(),
+            None
+        );
+        assert_eq!(
+            predicted_code_bytes(None, prediction, Some(&reply)).unwrap(),
+            None
+        );
+        assert_eq!(
+            predicted_code_bytes(Some(&unchanged), prediction, Some(&reply)).unwrap(),
+            Some(previous.as_slice())
+        );
     }
 }

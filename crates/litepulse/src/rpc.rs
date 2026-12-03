@@ -1,15 +1,20 @@
 pub(crate) mod envelope;
 
-use std::{fmt, sync::RwLock};
+use std::{fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
-use litepulse_verify::state::{Address, Word, parse_storage_key};
+use litepulse_verify::{
+    state::{Address, Word, parse_storage_key},
+    trie::Digest,
+};
 use serde_json::Value;
 
 use crate::{
     call::{self, DEFAULT_GAS_CAP},
     follow::Follower,
     head::{BlockSelector, HeaderWindow, ResolveError},
-    per_head::{Context, History},
+    peers::WaveCounts,
+    per_head::{Context, History, RPC_DEADLINE},
+    read::{self, Reader, StateValue},
     serve::{Request, Response},
     submit,
 };
@@ -20,9 +25,17 @@ use envelope::RpcError;
 #[derive(Default)]
 pub struct Rpc {
     history: History,
+    state: Option<Reader>,
 }
 
 impl Rpc {
+    pub fn with_state(max_entries: NonZeroUsize, code_bytes: NonZeroUsize) -> Self {
+        Self {
+            state: Some(Reader::with_code_cache(max_entries, code_bytes)),
+            ..Self::default()
+        }
+    }
+
     pub fn prepare(&self, follower: &Follower) {
         self.history.prepare(follower);
     }
@@ -45,8 +58,12 @@ impl Rpc {
         method: &str,
         params: Option<&Value>,
     ) -> Result<Value, RpcError> {
-        self.dispatch_in(follower.map(Context::from_follower), method, params)
-            .1
+        self.dispatch_in(
+            follower.map(Context::from_follower),
+            method,
+            params,
+            &mut StateTrace::default(),
+        )
     }
 }
 
@@ -84,21 +101,12 @@ impl Rpc {
                 headers: Vec::new(),
             });
         }
-        let mut state_request = false;
+        let mut trace = StateTrace::default();
         let body = envelope::encode(request.body, |method, params| {
-            let (uses_state, result) = self.dispatch_in(context, method, params);
-            state_request |= uses_state;
-            result
+            self.dispatch_in(context, method, params, &mut trace)
         })?;
         let mut response = Response::json(body);
-        if state_request {
-            // Requests currently refuse before the state transport. The reader's
-            // WaveCounts supplies the same fields once the root issuer is wired.
-            response.headers.extend([
-                ("x-litepulse-round-trips", "0".to_owned()),
-                ("x-litepulse-peer-exchanges", "0".to_owned()),
-            ]);
-        }
+        trace.add_headers(&mut response);
         Ok(response)
     }
 
@@ -107,27 +115,137 @@ impl Rpc {
         context: Option<Context<'_>>,
         method: &str,
         params: Option<&Value>,
-    ) -> (bool, Result<Value, RpcError>) {
+        trace: &mut StateTrace,
+    ) -> Result<Value, RpcError> {
+        let error = |cause: StateError| RpcError::new(cause.code(), cause.to_string());
         match method {
-            "eth_getBalance"
-            | "eth_getTransactionCount"
-            | "eth_getCode"
-            | "eth_getStorageAt"
-            | "eth_call"
-            | "eth_estimateGas" => (
-                true,
-                state(context.map(|ctx| ctx.window), method, params)
+            "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
+                trace.used = true;
+                self.read_state(context, method, params, trace)
                     .map(Value::String)
-                    .map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+                    .map_err(error)
+            }
+            "eth_call" | "eth_estimateGas" => {
+                trace.used = true;
+                call_unavailable(context, method, params).map_err(error)
+            }
+            "eth_sendRawTransaction" => {
+                trace.used = true;
+                submit_raw(context.map(|ctx| ctx.window), params)
+            }
+            _ => self.history.answer(context, method, params).map_or_else(
+                || Err(RpcError::method_not_found(method)),
+                |answer| answer.map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
             ),
-            "eth_sendRawTransaction" => (true, submit_raw(context.map(|ctx| ctx.window), params)),
-            _ => (
-                false,
-                self.history.answer(context, method, params).map_or_else(
-                    || Err(RpcError::method_not_found(method)),
-                    |answer| answer.map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+        }
+    }
+
+    fn read_state(
+        &self,
+        ctx: Option<Context<'_>>,
+        method: &str,
+        params: Option<&Value>,
+        trace: &mut StateTrace,
+    ) -> Result<String, StateError> {
+        let (address, slot, selector) =
+            state_params(method, params).ok_or(StateError::InvalidParams)?;
+        let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
+        let (header, root) = ctx
+            .window
+            .read()
+            .map_err(|_| StateError::WindowUnavailable)?
+            .resolve_state(selector)
+            .map_err(StateError::Resolve)?;
+        trace.pin(header.number(), header.hash());
+        let reader = self.state.as_ref().ok_or(StateError::ReaderUnavailable)?;
+        let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
+        let deadline = Instant::now() + RPC_DEADLINE;
+        let counts = &mut trace.counts;
+        match slot {
+            Some(slot) => reader
+                .storage(peers, &root, address, slot, deadline, counts)
+                .map(|word| StateValue::Storage(&word).quantity_or_data()),
+            None if method == "eth_getCode" => {
+                reader.with_code(peers, &root, address, deadline, counts, |code| {
+                    StateValue::Code(code).quantity_or_data()
+                })
+            }
+            None => reader
+                .account(peers, &root, address, deadline, counts)
+                .map(|account| {
+                    if method == "eth_getBalance" {
+                        StateValue::Balance(&account)
+                    } else {
+                        StateValue::Nonce(&account)
+                    }
+                    .quantity_or_data()
+                }),
+        }
+        .map_err(StateError::Read)
+    }
+}
+
+#[derive(Default)]
+struct StateTrace {
+    used: bool,
+    counts: WaveCounts,
+    block: TraceBlock,
+}
+
+#[derive(Default)]
+enum TraceBlock {
+    #[default]
+    None,
+    One(u64, Digest),
+    Multiple,
+}
+
+impl StateTrace {
+    fn pin(&mut self, number: u64, hash: Digest) {
+        match self.block {
+            TraceBlock::None => self.block = TraceBlock::One(number, hash),
+            TraceBlock::One(prior, digest) if prior == number && digest == hash => {}
+            _ => self.block = TraceBlock::Multiple,
+        }
+    }
+
+    fn add_headers(self, response: &mut Response) {
+        if !self.used {
+            return;
+        }
+        let counts = self.counts;
+        response.headers.extend([
+            ("x-litepulse-round-trips", counts.waves.to_string()),
+            (
+                "x-litepulse-peer-exchanges",
+                counts.messages_completed.to_string(),
+            ),
+            (
+                "x-litepulse-peer-messages-sent",
+                counts.messages_sent.to_string(),
+            ),
+            (
+                "x-litepulse-peer-payload-sent",
+                counts.payload_bytes_sent.to_string(),
+            ),
+            (
+                "x-litepulse-peer-payload-received",
+                counts.payload_bytes_received.to_string(),
+            ),
+            ("x-litepulse-peer-frame-sent", counts.bytes_sent.to_string()),
+            (
+                "x-litepulse-peer-frame-received",
+                counts.bytes_received.to_string(),
+            ),
+        ]);
+        if let TraceBlock::One(number, hash) = self.block {
+            response.headers.extend([
+                ("x-litepulse-state-block-number", format!("0x{number:x}")),
+                (
+                    "x-litepulse-state-block-hash",
+                    format!("0x{}", hex::encode(hash)),
                 ),
-            ),
+            ]);
         }
     }
 }
@@ -139,6 +257,8 @@ enum StateError {
     Resolve(ResolveError),
     WindowUnavailable,
     RootUnavailable,
+    ReaderUnavailable,
+    Read(read::Error),
 }
 
 impl StateError {
@@ -147,7 +267,10 @@ impl StateError {
             Self::InvalidParams => -32602,
             Self::Call(error) => error.code(),
             Self::Resolve(error) => error.code(),
-            Self::WindowUnavailable | Self::RootUnavailable => -32000,
+            Self::WindowUnavailable
+            | Self::RootUnavailable
+            | Self::ReaderUnavailable
+            | Self::Read(_) => -32000,
         }
     }
 }
@@ -160,40 +283,29 @@ impl fmt::Display for StateError {
             Self::Resolve(error) => error.fmt(formatter),
             Self::WindowUnavailable => formatter.write_str("header window unavailable"),
             Self::RootUnavailable => formatter.write_str("verified state root unavailable"),
+            Self::ReaderUnavailable => formatter.write_str("verified state reader unavailable"),
+            Self::Read(error) => error.fmt(formatter),
         }
     }
 }
 
-fn state(
-    head: Option<&RwLock<HeaderWindow>>,
+fn call_unavailable(
+    ctx: Option<Context<'_>>,
     method: &str,
     params: Option<&Value>,
-) -> Result<String, StateError> {
-    let selector = match method {
-        "eth_call" | "eth_estimateGas" => {
-            let method = if method == "eth_call" {
-                call::Method::Call
-            } else {
-                call::Method::Estimate
-            };
-            call::parse(method, params, DEFAULT_GAS_CAP)
-                .map_err(StateError::Call)?
-                .selector
-        }
-        _ => {
-            state_params(method, params)
-                .ok_or(StateError::InvalidParams)?
-                .2
-        }
+) -> Result<Value, StateError> {
+    let method = if method == "eth_call" {
+        call::Method::Call
+    } else {
+        call::Method::Estimate
     };
-    let head = head.ok_or(StateError::Resolve(ResolveError::NoHead))?;
-    let _pinned = head
+    let request = call::parse(method, params, DEFAULT_GAS_CAP).map_err(StateError::Call)?;
+    let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
+    ctx.window
         .read()
         .map_err(|_| StateError::WindowUnavailable)?
-        .resolve(selector)
+        .resolve(request.selector)
         .map_err(StateError::Resolve)?;
-    // The baseline kernel exposes no issuer from a checked header. The
-    // state Reader accepts a kernel-issued root when that bridge is available.
     Err(StateError::RootUnavailable)
 }
 
@@ -303,6 +415,53 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn state_headers_report_a_block_only_when_the_batch_shares_it() {
+        let mut trace = StateTrace {
+            used: true,
+            counts: WaveCounts {
+                waves: 1,
+                messages_completed: 2,
+                ..WaveCounts::default()
+            },
+            ..StateTrace::default()
+        };
+        trace.pin(5, [1; 32]);
+        trace.pin(5, [1; 32]);
+        let mut response = Response::json(Vec::new());
+        trace.add_headers(&mut response);
+        assert!(
+            response
+                .headers
+                .contains(&("x-litepulse-state-block-number", "0x5".into()))
+        );
+        assert!(
+            response
+                .headers
+                .contains(&("x-litepulse-round-trips", "1".into()))
+        );
+        assert!(
+            response
+                .headers
+                .contains(&("x-litepulse-peer-exchanges", "2".into()))
+        );
+
+        let mut mixed = StateTrace {
+            used: true,
+            ..StateTrace::default()
+        };
+        mixed.pin(5, [1; 32]);
+        mixed.pin(5, [2; 32]);
+        mixed.pin(5, [1; 32]);
+        let mut response = Response::json(Vec::new());
+        mixed.add_headers(&mut response);
+        assert!(
+            response
+                .headers
+                .iter()
+                .all(|(key, _)| !key.starts_with("x-litepulse-state-block-"))
+        );
+    }
+    #[test]
     fn transaction_rpc_separates_invalid_params_from_invalid_envelopes() {
         for (params, code) in [
             (json!([]), -32602),
@@ -410,7 +569,7 @@ mod tests {
                     .any(|(name, value)| *name == "x-litepulse-round-trips" && value == "0")
             );
         }
-        assert_eq!(StateError::RootUnavailable.code(), -32000);
+        assert_eq!(ResolveError::RootUnavailable.code(), -32000);
     }
 
     #[test]
