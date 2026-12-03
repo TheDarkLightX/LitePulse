@@ -1,0 +1,933 @@
+//! Readiness and status observations for the running RPC service.
+
+use std::{
+    fmt::Write as _,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    exec::PULSE_CHAIN_ID,
+    follow::Follower,
+    head::{Beacon, BlockSelector, Header, HeaderWindow},
+    history::HeaderFields,
+    peers::PeerStatus,
+};
+
+// Incumbent readiness cadence and thresholds, pulselite/internal/status/status.go:34–46,187–212.
+pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
+const RECENT_BLOCKS: usize = 12;
+const MAX_HEAD_AGE: i64 = 90;
+const MAX_HEAD_LAG: u64 = 3;
+const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
+const HEAD_STALL: i64 = 5 * 60;
+const CONSENSUS_DOWN: Duration = Duration::from_secs(3 * 60);
+const SYNC_STALL: Duration = Duration::from_secs(5 * 60);
+// The incumbent treats at most two slots of consensus sync distance as caught up.
+const MAX_SYNC_DISTANCE: u64 = 2;
+const WEI_PER_GWEI: f64 = 1_000_000_000.0;
+
+/// Observations owned by the disk monitor, cache and history layers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub execution_bytes: Option<u64>,
+    pub watched_bytes: Option<u64>,
+    pub disk_limit: Option<u64>,
+    pub cache_bytes: Option<u64>,
+    pub cache_cap: Option<u64>,
+    pub transactions: Option<usize>,
+    pub head_transactions: Option<usize>,
+    pub gas_price_gwei: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct SyncSample {
+    head_slot: u64,
+    sync_distance: u64,
+    is_syncing: bool,
+    is_optimistic: bool,
+    peers: Option<u64>,
+    network_head: Option<u64>,
+}
+
+#[derive(Default)]
+struct BeaconObservation {
+    sample: Option<SyncSample>,
+    error: Option<String>,
+    down_since: Option<Instant>,
+    last_slot: Option<(u64, Instant)>,
+}
+
+#[derive(Default)]
+struct Consensus {
+    sample: Option<SyncSample>,
+    error: Option<String>,
+    down: Duration,
+    stalled: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RpcTimes {
+    requests: u64,
+    duration: Duration,
+}
+
+pub struct Status {
+    start: Instant,
+    beacon: Mutex<BeaconObservation>,
+    rpc: Mutex<RpcTimes>,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Status {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            beacon: Mutex::new(BeaconObservation::default()),
+            rpc: Mutex::new(RpcTimes::default()),
+        }
+    }
+
+    /// Run from the background status poll. All requests share the same deadline.
+    pub fn poll_beacon(&self, beacon: &Beacon) {
+        let Some(deadline) = Instant::now().checked_add(STATUS_POLL_BUDGET) else {
+            return;
+        };
+        let observed = beacon.syncing(deadline).map(|status| {
+            let peers = beacon.peer_count(deadline).ok();
+            let estimate = beacon.head_until(deadline).ok().map(|head| {
+                if status.sync_distance <= MAX_SYNC_DISTANCE {
+                    head.number()
+                } else {
+                    head.number().saturating_add(status.sync_distance)
+                }
+            });
+            SyncSample {
+                head_slot: status.head_slot,
+                sync_distance: status.sync_distance,
+                is_syncing: status.is_syncing,
+                is_optimistic: status.is_optimistic,
+                peers,
+                network_head: estimate,
+            }
+        });
+        let now = Instant::now();
+        if let Ok(mut state) = self.beacon.lock() {
+            match observed {
+                Ok(sample) => {
+                    if state
+                        .last_slot
+                        .is_none_or(|(slot, _)| slot != sample.head_slot)
+                    {
+                        state.last_slot = Some((sample.head_slot, now));
+                    }
+                    state.sample = Some(sample);
+                    state.error = None;
+                    state.down_since = None;
+                }
+                Err(error) => {
+                    state.sample = None;
+                    state.error = Some(error.to_string());
+                    state.down_since.get_or_insert(now);
+                }
+            }
+        }
+    }
+
+    /// Count one public HTTP RPC request, including a whole JSON-RPC batch.
+    pub fn observe_rpc(&self, duration: Duration) {
+        if let Ok(mut times) = self.rpc.lock() {
+            times.requests = times.requests.saturating_add(1);
+            times.duration = times.duration.saturating_add(duration);
+        }
+    }
+
+    pub fn snapshot(&self, follower: Option<&Follower>, usage: Usage) -> Snapshot {
+        let now = Instant::now();
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let uptime = now.saturating_duration_since(self.start);
+        let consensus = self.beacon.lock().map_or_else(
+            |_| Consensus::default(),
+            |status| {
+                let stalled = status
+                    .sample
+                    .filter(|sample| sample.is_syncing)
+                    .and_then(|_| status.last_slot)
+                    .map_or(Duration::ZERO, |(_, updated)| {
+                        now.saturating_duration_since(updated)
+                    });
+                Consensus {
+                    sample: status.sample,
+                    error: status.error.clone(),
+                    down: status
+                        .down_since
+                        .map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
+                    stalled,
+                }
+            },
+        );
+        let chain = follower
+            .and_then(|follower| follower.window().read().ok())
+            .map_or_else(ChainStatus::default, |window| {
+                ChainStatus::read(&window, unix, usage.head_transactions)
+            });
+        let peers = follower.and_then(|follower| follower.peers().status().ok());
+        let network_head = consensus
+            .sample
+            .and_then(|sample| sample.network_head)
+            .unwrap_or(0)
+            .max(chain.recent.first().map_or(0, |head| head.number));
+        let readiness = evaluate(
+            &consensus,
+            chain.recent.first(),
+            network_head,
+            peers.as_ref(),
+            uptime,
+        );
+        let rpc = self.rpc.lock().ok().map(|times| *times);
+        Snapshot {
+            chain,
+            consensus,
+            network_head,
+            peers,
+            readiness,
+            rpc,
+            uptime,
+            usage,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChainStatus {
+    recent: Vec<Block>,
+    finalized: Option<u64>,
+    headers: u64,
+    logs_from: Option<u64>,
+    state_from: Option<u64>,
+}
+
+impl ChainStatus {
+    fn read(window: &HeaderWindow, now: u64, head_transactions: Option<usize>) -> Self {
+        let Ok(head) = window.resolve(BlockSelector::Latest) else {
+            return Self::default();
+        };
+        let number = head.number();
+        let config = window.config();
+        let lower = window
+            .backfill_tip()
+            .map_or(number.saturating_sub(config.headers), |header| {
+                header.number()
+            });
+        let recent = (lower..=number)
+            .rev()
+            .take(RECENT_BLOCKS)
+            .map_while(|height| {
+                window
+                    .resolve(BlockSelector::Number(height))
+                    .ok()
+                    .map(|header| {
+                        let txs = if height == number {
+                            head_transactions
+                        } else {
+                            None
+                        };
+                        Block::from_header(&header, now, txs)
+                    })
+            })
+            .collect();
+        Self {
+            recent,
+            finalized: window
+                .resolve(BlockSelector::Finalized)
+                .ok()
+                .map(|header| header.number()),
+            headers: number.saturating_sub(lower).saturating_add(1),
+            logs_from: Some(lower.max(number.saturating_sub(config.logs))),
+            state_from: Some(number.saturating_sub(config.state)),
+        }
+    }
+}
+
+struct Block {
+    number: u64,
+    hash: String,
+    timestamp: u64,
+    age: i64,
+    transactions: Option<usize>,
+    gas_used: Option<u64>,
+    gas_limit: Option<u64>,
+    base_fee_gwei: Option<f64>,
+}
+
+impl Block {
+    fn from_header(header: &Header, now: u64, transactions: Option<usize>) -> Self {
+        let timestamp = header.timestamp();
+        let age = i128::from(now) - i128::from(timestamp);
+        let fields = HeaderFields::decode(header).ok();
+        let base_fee_gwei = fields.as_ref().map(|fields| {
+            fields.base_fee().map_or(0.0, |value| {
+                value
+                    .to_be_bytes::<32>()
+                    .into_iter()
+                    .fold(0.0, |sum, byte| sum * 256.0 + f64::from(byte))
+                    / WEI_PER_GWEI
+            })
+        });
+        Self {
+            number: header.number(),
+            hash: format!("0x{}", hex::encode(header.hash())),
+            timestamp,
+            age: age.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            transactions,
+            gas_used: fields.as_ref().map(HeaderFields::gas_used),
+            gas_limit: fields.as_ref().map(HeaderFields::gas_limit),
+            base_fee_gwei,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "number": self.number,
+            "hash": self.hash,
+            "time": self.timestamp,
+            "ageSec": self.age,
+            "txs": self.transactions.map_or(json!(-1), |count| json!(count)),
+            "gasUsed": self.gas_used,
+            "gasLimit": self.gas_limit,
+            "baseFeeGwei": self.base_fee_gwei,
+        })
+    }
+}
+
+const NO_STATE_PROBE: &str = "verified state reader unavailable";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckState {
+    Ok,
+    Pending,
+    Fail,
+}
+
+struct Check {
+    id: &'static str,
+    label: &'static str,
+    state: CheckState,
+    detail: String,
+    failure: &'static str,
+}
+
+impl Check {
+    fn json(&self) -> Value {
+        let state = match self.state {
+            CheckState::Ok => "ok",
+            CheckState::Pending => "pending",
+            CheckState::Fail => "fail",
+        };
+        json!({"id": self.id, "label": self.label, "ok": self.state == CheckState::Ok, "state": state, "detail": self.detail})
+    }
+}
+
+struct Readiness {
+    state: &'static str,
+    summary: String,
+    checks: [Check; 4],
+}
+
+fn pending_or_fail(pending: bool) -> CheckState {
+    if pending {
+        CheckState::Pending
+    } else {
+        CheckState::Fail
+    }
+}
+
+fn evaluate(
+    consensus: &Consensus,
+    head: Option<&Block>,
+    network_head: u64,
+    peers: Option<&PeerStatus>,
+    uptime: Duration,
+) -> Readiness {
+    use CheckState::{Fail, Ok, Pending};
+    let grace = uptime < STARTUP_GRACE;
+    let synced = consensus
+        .sample
+        .is_some_and(|status| !status.is_syncing && status.sync_distance <= MAX_SYNC_DISTANCE);
+    let (consensus_state, detail) = match consensus.sample {
+        None if grace || consensus.down < CONSENSUS_DOWN => (
+            Pending,
+            "consensus client starting (fresh checkpoint sync)".to_owned(),
+        ),
+        None => (
+            Fail,
+            format!(
+                "not reachable for {}s: {}",
+                consensus.down.as_secs(),
+                consensus.error.as_deref().unwrap_or_default()
+            ),
+        ),
+        Some(status) if synced => (
+            Ok,
+            status.peers.map_or_else(
+                || format!("head slot {}", status.head_slot),
+                |peers| format!("head slot {}, {peers} peers", status.head_slot),
+            ),
+        ),
+        Some(status) if consensus.stalled >= SYNC_STALL => (
+            Fail,
+            format!(
+                "sync stalled at slot {} for {}s ({} slots behind)",
+                status.head_slot,
+                consensus.stalled.as_secs(),
+                status.sync_distance,
+            ),
+        ),
+        Some(status) => (
+            Pending,
+            format!(
+                "syncing: {} slots behind (head slot {})",
+                status.sync_distance, status.head_slot
+            ),
+        ),
+    };
+    let consensus = Check {
+        id: "consensus",
+        label: "Consensus client synced",
+        state: consensus_state,
+        detail,
+        failure: "consensus client not running, unreachable or stalled",
+    };
+    let (head_state, detail) = match head {
+        None => (
+            pending_or_fail(!synced || grace),
+            "waiting for the first block from the consensus client".to_owned(),
+        ),
+        Some(head) => {
+            let lag = network_head.saturating_sub(head.number);
+            let state = if head.age <= MAX_HEAD_AGE && lag <= MAX_HEAD_LAG {
+                Ok
+            } else {
+                pending_or_fail(!synced || head.age <= HEAD_STALL)
+            };
+            let prefix = match state {
+                Ok => "",
+                Pending => "catching up: ",
+                Fail => "no new blocks: ",
+            };
+            let mut detail = format!("{prefix}block #{}, {}s old", head.number, head.age);
+            if lag != 0 {
+                let _ = write!(detail, ", {lag} behind network");
+            }
+            (state, detail)
+        }
+    };
+    let head = Check {
+        id: "head",
+        label: "Following the chain head",
+        state: head_state,
+        detail,
+        failure: "no new blocks from the consensus client",
+    };
+    let peers_ok = peers.is_some_and(|counts| counts.eth > 0 && counts.snap > 0);
+    let peers_state = if peers_ok { Ok } else { pending_or_fail(grace) };
+    let detail = peers.map_or_else(
+        || "no peer observation".to_owned(),
+        |counts| {
+            let prefix = if peers_state == Pending {
+                "connecting: "
+            } else {
+                ""
+            };
+            format!(
+                "{prefix}{} peers, {} serving state (snap)",
+                counts.eth, counts.snap
+            )
+        },
+    );
+    let peers = Check {
+        id: "peers",
+        label: "Connected to PulseChain peers",
+        state: peers_state,
+        detail,
+        failure: "no PulseChain peers serving state",
+    };
+    let state = Check {
+        id: "state",
+        label: "Verified state reads working",
+        state: Fail,
+        detail: NO_STATE_PROBE.to_owned(),
+        failure: "verified state reads unavailable",
+    };
+    let checks = [consensus, head, peers, state];
+    let failures: Vec<_> = checks
+        .iter()
+        .filter(|check| check.state == Fail)
+        .map(|check| check.failure)
+        .collect();
+    Readiness {
+        state: "degraded",
+        summary: format!("Not working: {}.", failures.join(", ")),
+        checks,
+    }
+}
+
+pub struct Snapshot {
+    chain: ChainStatus,
+    consensus: Consensus,
+    network_head: u64,
+    peers: Option<PeerStatus>,
+    readiness: Readiness,
+    rpc: Option<RpcTimes>,
+    uptime: Duration,
+    usage: Usage,
+}
+
+impl Snapshot {
+    pub fn is_ready(&self) -> bool {
+        self.readiness
+            .checks
+            .iter()
+            .all(|check| check.state == CheckState::Ok)
+    }
+
+    pub fn ready_json(&self) -> Value {
+        Value::Object(self.ready_fields())
+    }
+
+    fn ready_fields(&self) -> Map<String, Value> {
+        Map::from_iter([
+            ("ready".into(), json!(self.is_ready())),
+            ("state".into(), json!(self.readiness.state)),
+            ("summary".into(), json!(self.readiness.summary)),
+            (
+                "checks".into(),
+                Value::Array(self.readiness.checks.iter().map(Check::json).collect()),
+            ),
+        ])
+    }
+
+    fn total_disk(&self) -> Option<u64> {
+        Some(
+            self.usage
+                .execution_bytes?
+                .saturating_add(self.usage.watched_bytes?),
+        )
+    }
+
+    pub fn status_json(&self) -> Value {
+        let mut status = self.ready_fields();
+        let sample = self.consensus.sample;
+        let mut consensus = json!({
+            "reachable": sample.is_some(),
+            "headSlot": sample.map(|sample| sample.head_slot),
+            "syncDistance": sample.map(|sample| sample.sync_distance),
+            "isSyncing": sample.map(|sample| sample.is_syncing),
+            "isOptimistic": sample.map(|sample| sample.is_optimistic),
+            "peers": sample.and_then(|sample| sample.peers),
+        });
+        if let Some(fields) = consensus.as_object_mut() {
+            if let Some(error) = &self.consensus.error {
+                fields.insert("error".into(), json!(error));
+            }
+            if !self.consensus.down.is_zero() {
+                fields.insert("downSec".into(), json!(self.consensus.down.as_secs()));
+            }
+            if !self.consensus.stalled.is_zero() {
+                fields.insert("stalledSec".into(), json!(self.consensus.stalled.as_secs()));
+            }
+        }
+        let head = self.chain.recent.first();
+        if let Some(head) = head {
+            status.insert("head".into(), head.json());
+        }
+        if let Some(number) = self.chain.finalized.filter(|&number| number != 0) {
+            status.insert("finalized".into(), json!(number));
+        }
+        if let Some(peers) = &self.peers {
+            status.insert("p2p".into(), json!({"eth": peers.eth, "snap": peers.snap}));
+        }
+        status.extend([
+            ("version".into(), json!(env!("CARGO_PKG_VERSION"))),
+            ("mode".into(), json!("rpc")),
+            ("validation".into(), json!(false)),
+            ("chainId".into(), json!(PULSE_CHAIN_ID)),
+            ("uptimeSec".into(), json!(self.uptime.as_secs())),
+            ("networkHead".into(), json!(self.network_head)),
+            ("recentBlocks".into(), json!(self.chain.recent.iter().map(Block::json).collect::<Vec<_>>())),
+            ("gas".into(), json!({"baseFeeGwei": head.and_then(|head| head.base_fee_gwei), "gasPriceGwei": self.usage.gas_price_gwei})),
+            ("consensus".into(), consensus),
+            ("stateProbe".into(), json!({"block": null, "ok": false, "latencyMs": null, "at": null, "error": NO_STATE_PROBE})),
+            ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
+            ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
+            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
+            ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
+            ("rpc".into(), json!({
+                "requests": self.rpc.map(|rpc| rpc.requests),
+                "avgLatencyMs": self.rpc.filter(|rpc| rpc.requests > 0).map(|rpc| rpc.duration.as_secs_f64() * 1000.0 / rpc.requests as f64),
+            })),
+        ]);
+        Value::Object(status)
+    }
+
+    /// Prometheus exposition. Uninstrumented upstream families have metadata
+    /// alone. Samples come from this process's observations.
+    pub fn metrics(&self) -> String {
+        let mut output = String::new();
+        for (name, kind, help) in METRICS {
+            let _ = writeln!(output, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            match *name {
+                "pulselite_cache_bytes" => sample(&mut output, name, self.usage.cache_bytes),
+                "pulselite_head_block" => sample(
+                    &mut output,
+                    name,
+                    self.chain.recent.first().map(|head| head.number),
+                ),
+                "pulselite_disk_bytes" => {
+                    sample(
+                        &mut output,
+                        "pulselite_disk_bytes{component=\"execution\"}",
+                        self.usage.execution_bytes,
+                    );
+                    sample(
+                        &mut output,
+                        "pulselite_disk_bytes{component=\"watched\"}",
+                        self.usage.watched_bytes,
+                    );
+                    sample(
+                        &mut output,
+                        "pulselite_disk_bytes{component=\"total\"}",
+                        self.total_disk(),
+                    );
+                }
+                "pulselite_p2p_peers" => sample(
+                    &mut output,
+                    name,
+                    self.peers.as_ref().map(|peers| peers.eth),
+                ),
+                "pulselite_p2p_snap_peers" => sample(
+                    &mut output,
+                    name,
+                    self.peers.as_ref().map(|peers| peers.snap),
+                ),
+                "pulselite_rpc_http_requests_total" => {
+                    sample(&mut output, name, self.rpc.map(|rpc| rpc.requests))
+                }
+                "pulselite_rpc_http_seconds" => {
+                    sample(
+                        &mut output,
+                        "pulselite_rpc_http_seconds_sum",
+                        self.rpc.map(|rpc| rpc.duration.as_secs_f64()),
+                    );
+                    sample(
+                        &mut output,
+                        "pulselite_rpc_http_seconds_count",
+                        self.rpc.map(|rpc| rpc.requests),
+                    );
+                }
+                _ => (),
+            }
+        }
+        output
+    }
+}
+
+fn sample(output: &mut String, name: &str, value: Option<impl std::fmt::Display>) {
+    if let Some(value) = value {
+        let _ = writeln!(output, "{name} {value}");
+    }
+}
+
+// README Metrics and pulselite/internal/metrics/metrics.go:171–229.
+const METRICS: &[(&str, &str, &str)] = &[
+    (
+        "pulselite_cache_bytes",
+        "gauge",
+        "Logical bytes written to the cache generations",
+    ),
+    (
+        "pulselite_cache_hits_total",
+        "counter",
+        "Verified cache lookups served locally",
+    ),
+    (
+        "pulselite_cache_misses_total",
+        "counter",
+        "Verified cache lookups that missed",
+    ),
+    (
+        "pulselite_cache_rotations_total",
+        "counter",
+        "Cache generation rotations",
+    ),
+    (
+        "pulselite_code_verifications_total",
+        "counter",
+        "Contract code hash verifications",
+    ),
+    (
+        "pulselite_deposit_logs",
+        "gauge",
+        "Deposit contract logs held locally",
+    ),
+    (
+        "pulselite_deposit_scan_progress",
+        "gauge",
+        "Deposit history scan progress",
+    ),
+    ("pulselite_disk_bytes", "gauge", "Measured disk usage"),
+    (
+        "pulselite_exec_rounds",
+        "summary",
+        "Speculative fetch and execution rounds per block",
+    ),
+    (
+        "pulselite_exec_seconds",
+        "summary",
+        "Wall time to validate a block",
+    ),
+    ("pulselite_head_block", "gauge", "Current head block number"),
+    (
+        "pulselite_header_verifications_total",
+        "counter",
+        "Header hash and linkage verifications",
+    ),
+    (
+        "pulselite_newpayload_total",
+        "counter",
+        "engine_newPayload results",
+    ),
+    ("pulselite_p2p_peers", "gauge", "Connected eth peers"),
+    ("pulselite_p2p_requests_total", "counter", "devp2p requests"),
+    (
+        "pulselite_p2p_snap_peers",
+        "gauge",
+        "Connected peers serving snap",
+    ),
+    (
+        "pulselite_proof_verifications_total",
+        "counter",
+        "Merkle proof verifications",
+    ),
+    (
+        "pulselite_receipt_verifications_total",
+        "counter",
+        "Receipt root verifications",
+    ),
+    (
+        "pulselite_reorgs_total",
+        "counter",
+        "Canonical chain reorganisations",
+    ),
+    (
+        "pulselite_rpc_http_requests_total",
+        "counter",
+        "Public JSON-RPC HTTP requests",
+    ),
+    (
+        "pulselite_rpc_http_seconds",
+        "summary",
+        "Public JSON-RPC HTTP request latency",
+    ),
+    (
+        "pulselite_sibling_searches_total",
+        "counter",
+        "Collapse-sibling key searches",
+    ),
+    (
+        "pulselite_validated_block",
+        "gauge",
+        "Highest block validated by local execution",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(age: i64) -> Block {
+        Block {
+            number: 100,
+            hash: String::new(),
+            timestamp: 1,
+            age,
+            transactions: None,
+            gas_used: None,
+            gas_limit: None,
+            base_fee_gwei: None,
+        }
+    }
+
+    fn synced() -> Consensus {
+        Consensus {
+            sample: Some(SyncSample {
+                head_slot: 100,
+                sync_distance: MAX_SYNC_DISTANCE,
+                is_syncing: false,
+                is_optimistic: false,
+                peers: Some(1),
+                network_head: Some(101),
+            }),
+            ..Consensus::default()
+        }
+    }
+
+    #[test]
+    fn a_current_head_and_serving_peers_do_not_stand_in_for_a_verified_probe() {
+        let consensus = synced();
+        let peers = PeerStatus {
+            configured: 1,
+            eth: 1,
+            snap: 1,
+            closed: false,
+        };
+        let head = block(MAX_HEAD_AGE);
+        let ready = evaluate(
+            &consensus,
+            Some(&head),
+            head.number + MAX_HEAD_LAG,
+            Some(&peers),
+            STARTUP_GRACE,
+        );
+        assert_eq!(
+            ready.checks.map(|check| check.state),
+            [
+                CheckState::Ok,
+                CheckState::Ok,
+                CheckState::Ok,
+                CheckState::Fail
+            ]
+        );
+        assert_eq!(ready.state, "degraded");
+        assert_eq!(
+            ready.summary,
+            "Not working: verified state reads unavailable."
+        );
+    }
+
+    #[test]
+    fn differentiates_startup_syncing_and_stalled_sources() {
+        let cold = evaluate(&Consensus::default(), None, 0, None, Duration::ZERO);
+        assert_eq!(
+            cold.checks.map(|check| check.state),
+            [
+                CheckState::Pending,
+                CheckState::Pending,
+                CheckState::Pending,
+                CheckState::Fail
+            ]
+        );
+
+        let down = Consensus {
+            down: CONSENSUS_DOWN,
+            ..Consensus::default()
+        };
+        let failed = evaluate(&down, None, 0, None, STARTUP_GRACE);
+        assert_eq!(
+            failed.checks.map(|check| check.state),
+            [
+                CheckState::Fail,
+                CheckState::Pending,
+                CheckState::Fail,
+                CheckState::Fail
+            ]
+        );
+
+        let consensus = synced();
+        let old = block(HEAD_STALL + 1);
+        let failed = evaluate(&consensus, Some(&old), old.number, None, STARTUP_GRACE);
+        assert_eq!(
+            failed.checks.map(|check| check.state),
+            [
+                CheckState::Ok,
+                CheckState::Fail,
+                CheckState::Fail,
+                CheckState::Fail
+            ]
+        );
+        let near = block(MAX_HEAD_AGE + 1);
+        let catching_up = evaluate(&consensus, Some(&near), near.number, None, STARTUP_GRACE);
+        assert_eq!(
+            catching_up.checks.map(|check| check.state),
+            [
+                CheckState::Ok,
+                CheckState::Pending,
+                CheckState::Fail,
+                CheckState::Fail
+            ]
+        );
+
+        let mut stalled = synced();
+        stalled.sample.as_mut().unwrap().is_syncing = true;
+        stalled.stalled = SYNC_STALL;
+        let failure = evaluate(&stalled, None, 0, None, STARTUP_GRACE);
+        assert_eq!(
+            failure.checks.map(|check| check.state),
+            [
+                CheckState::Fail,
+                CheckState::Pending,
+                CheckState::Fail,
+                CheckState::Fail
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_process_reports_only_observed_samples() {
+        let status = Status::new();
+        let cold = status.snapshot(None, Usage::default());
+        assert!(!cold.is_ready());
+        let cold_json = cold.status_json();
+        assert_eq!(
+            cold_json.pointer("/consensus/reachable"),
+            Some(&json!(false))
+        );
+        assert_eq!(cold_json.pointer("/stateProbe/ok"), Some(&json!(false)));
+        assert_eq!(cold_json.pointer("/recentBlocks"), Some(&json!([])));
+        assert_eq!(cold_json.pointer("/disk/total"), Some(&Value::Null));
+        assert!(cold_json.get("head").is_none());
+
+        status.observe_rpc(Duration::from_millis(10));
+        status.observe_rpc(Duration::from_millis(30));
+        let usage = Usage {
+            execution_bytes: Some(46),
+            watched_bytes: Some(4),
+            disk_limit: Some(120),
+            cache_bytes: Some(0),
+            ..Usage::default()
+        };
+        let snapshot = status.snapshot(None, usage);
+        let report = snapshot.status_json();
+        assert_eq!(report.pointer("/rpc/requests"), Some(&json!(2)));
+        assert_eq!(
+            report.pointer("/rpc/avgLatencyMs").and_then(Value::as_f64),
+            Some(20.0)
+        );
+        assert_eq!(report.pointer("/disk/total"), Some(&json!(50)));
+        let metrics = snapshot.metrics();
+        for line in [
+            "pulselite_cache_bytes 0",
+            "pulselite_disk_bytes{component=\"total\"} 50",
+            "pulselite_rpc_http_requests_total 2",
+            "pulselite_rpc_http_seconds_sum 0.04",
+            "pulselite_rpc_http_seconds_count 2",
+        ] {
+            assert!(metrics.lines().any(|sample| sample == line), "{line}");
+        }
+        assert!(
+            !metrics
+                .lines()
+                .any(|line| line.starts_with("pulselite_p2p_peers "))
+        );
+    }
+}

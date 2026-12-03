@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/litepulse",
     "crates/litepulse-bench",
     "crates/litepulse-cache-probe",
     "crates/litepulse-exec-probe",

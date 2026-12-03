@@ -1,0 +1,22 @@
+[package]
+name = "litepulse"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Proof-verifying PulseChain JSON-RPC light client"
+publish = false
+
+[dependencies]
+base64 = "=0.22.1"
+hex = "0.4"
+hmac = "=0.12.1"
+k256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+litepulse-verify = { path = "../litepulse-verify" }
+litepulse-wire = { path = "../litepulse-wire" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+revm = { version = "=43.0.3", default-features = false, features = ["optional_no_base_fee", "optional_eip3607", "optional_block_gas_limit"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "=0.10.9"
+sha3 = "0.10.9"
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }

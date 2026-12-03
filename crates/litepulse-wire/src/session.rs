@@ -13,6 +13,7 @@ use std::{
 use crate::{
     chain::Head,
     messages::{Capability, Eth, Hello, MAX_SUBPROTOCOL_MESSAGE_SIZE, P2p, Snap},
+    rlp::{self, Item},
     transport::{Message, MessageSize, Transport},
 };
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
@@ -28,6 +29,9 @@ const SNAP_LENGTH: u64 = 8;
 // devp2p v5 is the first version using Snappy.
 const SNAPPY_VERSION: u64 = 5;
 const SNAP_VERSION: u64 = 1;
+// eth Transactions is the same unsolicited capability message in eth/68
+// and eth/69. The envelope list follows the devp2p ETH protocol specification.
+const TRANSACTIONS: u64 = 0x02;
 
 /// Vendored go-pulse p2p/server.go defaultDialTimeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -74,6 +78,7 @@ pub enum Error {
     WrongIdentity,
     WrongStatus,
     NotRequest,
+    InvalidTransactionEnvelope,
     WrongResponse(u64, u64),
     DuplicateRequest(u64),
 }
@@ -297,6 +302,56 @@ pub struct Response {
     pub empty: bool,
 }
 
+/// The ETH Transactions payload containing one transaction envelope.
+pub struct TransactionPacket(Vec<u8>);
+
+impl TransactionPacket {
+    pub fn from_envelope(envelope: &[u8]) -> Result<Self, Error> {
+        if envelope.len() > MAX_SUBPROTOCOL_MESSAGE_SIZE {
+            return Err(crate::messages::Error::MessageTooLarge.into());
+        }
+        let (&tag, remainder) = envelope
+            .split_first()
+            .ok_or(Error::InvalidTransactionEnvelope)?;
+        let wrapped;
+        let entry = match tag {
+            // EIP-2718 typed transactions are RLP byte strings in the packet.
+            0x00..=0x7f if !remainder.is_empty() => {
+                let mut encoded = transaction_rlp_buffer(envelope.len())?;
+                rlp::encode_bytes(&mut encoded, envelope);
+                wrapped = encoded;
+                wrapped.as_slice()
+            }
+            0xc0..=0xff => {
+                Item::decode(envelope)
+                    .and_then(Item::as_list)
+                    .map_err(crate::messages::Error::from)?;
+                envelope
+            }
+            _ => return Err(Error::InvalidTransactionEnvelope),
+        };
+        let mut payload = transaction_rlp_buffer(entry.len())?;
+        rlp::encode_list(&mut payload, entry);
+        if payload.len() > MAX_SUBPROTOCOL_MESSAGE_SIZE {
+            return Err(crate::messages::Error::MessageTooLarge.into());
+        }
+        Ok(Self(payload))
+    }
+}
+
+fn transaction_rlp_buffer(payload_len: usize) -> Result<Vec<u8>, Error> {
+    // A canonical RLP length requires at most the native width and one tag.
+    const MAX_RLP_PREFIX: usize = size_of::<usize>() + 1;
+    let capacity = payload_len
+        .checked_add(MAX_RLP_PREFIX)
+        .ok_or(crate::messages::Error::MessageTooLarge)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| crate::messages::Error::Rlp(rlp::Error::Allocation))?;
+    Ok(buffer)
+}
+
 /// One request and its capture in a batch. Completed responses remain available
 /// when a subsequent read fails or the peer disconnects.
 pub struct SnapExchange<'a> {
@@ -518,6 +573,18 @@ impl Session {
     fn disconnect(&mut self, until: Instant) -> Result<(), Error> {
         self.link.io_mut().until = budget(Instant::now(), HANDSHAKE_TIMEOUT, until);
         send_disconnect(&mut self.link, 0x00)
+    }
+
+    /// Write an unsolicited ETH Transactions packet under the caller deadline.
+    pub fn send_transaction(
+        &mut self,
+        packet: &TransactionPacket,
+        until: Instant,
+    ) -> Result<MessageSize, Error> {
+        self.link.io_mut().until = until;
+        Ok(self
+            .link
+            .write_message(CAPABILITY_START + TRANSACTIONS, &packet.0)?)
     }
 
     pub fn request_eth(
@@ -756,7 +823,7 @@ impl Session {
             && local_code < self.version.length()
         {
             // eth announcements and broadcasts have no consumer in this client.
-            if matches!(local_code, 0x01 | 0x02 | 0x07 | 0x08) {
+            if matches!(local_code, 0x01 | TRANSACTIONS | 0x07 | 0x08) {
                 return Ok(None);
             }
             let packet = Eth::decode(self.version.number(), local_code, &incoming.payload)?;
@@ -1022,5 +1089,33 @@ mod tests {
                 written: 24,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod transaction_packet_tests {
+    use super::*;
+
+    #[test]
+    fn transaction_packet_uses_one_embedded_legacy_list_or_one_typed_string() {
+        let legacy = TransactionPacket::from_envelope(&[0xc1, 0x80]).unwrap();
+        let typed = TransactionPacket::from_envelope(&[0x02, 0xc1, 0x80]).unwrap();
+        assert_eq!(CAPABILITY_START + TRANSACTIONS, 0x12);
+        assert_eq!(legacy.0, [0xc2, 0xc1, 0x80]);
+        assert_eq!(typed.0, [0xc4, 0x83, 0x02, 0xc1, 0x80]);
+    }
+
+    #[test]
+    fn malformed_and_oversized_transaction_packets_are_refused() {
+        for invalid in [&[][..], &[0x02], &[0x81, 0x80], &[0xc0, 0x80]] {
+            assert!(TransactionPacket::from_envelope(invalid).is_err());
+        }
+        // The envelope itself fits, but the typed string and outer list make
+        // its actual capability payload too large.
+        let envelope = vec![0x02; MAX_SUBPROTOCOL_MESSAGE_SIZE];
+        assert!(matches!(
+            TransactionPacket::from_envelope(&envelope),
+            Err(Error::Codec(crate::messages::Error::MessageTooLarge))
+        ));
     }
 }
