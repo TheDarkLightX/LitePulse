@@ -1,0 +1,21 @@
+[package]
+name = "litepulse-exec-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Differential and timing probes for PulseChain EVM execution"
+publish = false
+
+[features]
+alloc-profile = ["dep:allocation-counter"]
+discovery-cpu = ["dep:rustix"]
+
+[dependencies]
+allocation-counter = { version = "=0.8.1", optional = true }
+litepulse-verify = { path = "../litepulse-verify" }
+revm = { version = "=3.5.0", default-features = false, features = ["std", "optional_no_base_fee", "optional_eip3607", "optional_block_gas_limit"] }
+rustix = { version = "=0.38.44", features = ["time"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha3 = "0.10.9"

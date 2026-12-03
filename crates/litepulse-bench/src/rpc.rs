@@ -34,6 +34,9 @@ pub(crate) enum Outcome {
     Ok {
         result: Value,
     },
+    Batch {
+        replies: Vec<Outcome>,
+    },
     RpcError {
         error_code: i64,
         error_class: String,
@@ -88,6 +91,18 @@ pub(crate) fn compare(left: &Outcome, right: &Outcome) -> Comparison {
         }
         (Outcome::Ok { .. }, Outcome::RpcError { .. })
         | (Outcome::RpcError { .. }, Outcome::Ok { .. }) => false,
+        (Outcome::Batch { replies: a }, Outcome::Batch { replies: b }) => {
+            if a.len() != b.len() {
+                return Different;
+            }
+            for (left, right) in a.iter().zip(b) {
+                match compare(left, right) {
+                    Equal => {}
+                    comparison => return comparison,
+                }
+            }
+            true
+        }
         _ => return Unavailable,
     };
     if equal { Equal } else { Different }
@@ -167,6 +182,10 @@ fn parse(body: &[u8], id: &str) -> Outcome {
         Ok(value) => value,
         Err(error) => return invalid(error.to_string()),
     };
+    parse_packet(packet, id)
+}
+
+fn parse_packet(packet: Value, id: &str) -> Outcome {
     if packet.get("jsonrpc").and_then(Value::as_str) != Some(JSON_RPC_VERSION)
         || packet.get("id").and_then(Value::as_str) != Some(id)
     {
@@ -193,6 +212,39 @@ fn parse(body: &[u8], id: &str) -> Outcome {
     }
 }
 
+fn parse_batch(body: &[u8], id: &str, batch_len: usize) -> Outcome {
+    let Ok(packets) = serde_json::from_slice::<Vec<Value>>(body) else {
+        return invalid("expected an array of JSON-RPC responses");
+    };
+    if packets.len() != batch_len {
+        return invalid("unexpected JSON-RPC batch size");
+    }
+    let prefix = format!("{id}/");
+    let mut replies = Vec::with_capacity(batch_len);
+    replies.resize_with(batch_len, || None);
+    for packet in packets {
+        let Some(index) = packet
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.strip_prefix(&prefix))
+            .and_then(|suffix| suffix.parse::<usize>().ok())
+            .filter(|index| *index < batch_len)
+        else {
+            return invalid("unexpected JSON-RPC batch ID");
+        };
+        let outcome = parse_packet(packet, &batch_id(id, index));
+        if matches!(outcome, Outcome::InvalidResponse { .. }) {
+            return outcome;
+        }
+        if replies[index].replace(outcome).is_some() {
+            return invalid("duplicate JSON-RPC batch ID");
+        }
+    }
+    Outcome::Batch {
+        replies: replies.into_iter().flatten().collect(),
+    }
+}
+
 pub(crate) fn compact_params(params: &[Value]) -> Result<Box<RawValue>, serde_json::Error> {
     RawValue::from_string(serde_json::to_string(params)?)
 }
@@ -201,18 +253,19 @@ pub(crate) fn params_digest(params: &RawValue) -> String {
     format!("{:x}", Sha256::digest(params.get().as_bytes()))
 }
 
+#[derive(Serialize)]
+struct Packet<'a, P> {
+    jsonrpc: &'static str,
+    id: &'a str,
+    method: &'a str,
+    params: P,
+}
+
 pub(crate) fn encode(
     id: &str,
     method: &str,
     params: &RawValue,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    #[derive(Serialize)]
-    struct Packet<'a> {
-        jsonrpc: &'static str,
-        id: &'a str,
-        method: &'a str,
-        params: &'a RawValue,
-    }
     serde_json::to_vec(&Packet {
         jsonrpc: JSON_RPC_VERSION,
         id,
@@ -221,15 +274,77 @@ pub(crate) fn encode(
     })
 }
 
+pub(crate) struct BatchItem<'a> {
+    method: &'a str,
+    params: &'a [Value],
+}
+
+pub(crate) fn batch_items(params: &[Value]) -> Result<Vec<BatchItem<'_>>, serde_json::Error> {
+    params
+        .iter()
+        .map(|item| {
+            let object = item
+                .as_object()
+                .ok_or_else(|| batch_input_error("expected a batch object"))?;
+            let method = object
+                .get("method")
+                .and_then(Value::as_str)
+                .filter(|method| !method.is_empty())
+                .ok_or_else(|| batch_input_error("expected a nonempty RPC method"))?;
+            let params = object
+                .get("params")
+                .and_then(Value::as_array)
+                .ok_or_else(|| batch_input_error("expected positional batch params"))?;
+            Ok(BatchItem { method, params })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|items| {
+            if items.is_empty() {
+                Err(batch_input_error("expected at least one batch item"))
+            } else {
+                Ok(items)
+            }
+        })
+}
+
+fn batch_input_error(message: &'static str) -> serde_json::Error {
+    serde::de::Error::custom(message)
+}
+
+fn batch_id(id: &str, index: usize) -> String {
+    format!("{id}/{index}")
+}
+
+pub(crate) fn encode_batch(id: &str, params: &[Value]) -> Result<Vec<u8>, serde_json::Error> {
+    let items = batch_items(params)?;
+    let ids: Vec<_> = (0..items.len()).map(|index| batch_id(id, index)).collect();
+    let packets: Vec<_> = items
+        .iter()
+        .zip(&ids)
+        .map(|(item, id)| Packet {
+            jsonrpc: JSON_RPC_VERSION,
+            id,
+            method: item.method,
+            params: item.params,
+        })
+        .collect();
+    serde_json::to_vec(&packets)
+}
+
 pub(crate) struct WireReply {
     pub(crate) status: Option<u16>,
     pub(crate) response_bytes: usize,
+    pub(crate) server_ns: Option<u128>,
+    pub(crate) connection_id: Option<u64>,
+    pub(crate) alloc_count: Option<u64>,
+    pub(crate) alloc_bytes: Option<u64>,
     response: Result<Vec<u8>, Outcome>,
 }
 
 impl WireReply {
-    pub(crate) fn decode(self, id: &str) -> Outcome {
+    pub(crate) fn decode(self, id: &str, batch_len: usize) -> Outcome {
         match self.response {
+            Ok(body) if batch_len > 0 => parse_batch(&body, id, batch_len),
             Ok(body) => parse(&body, id),
             Err(outcome) => outcome,
         }
@@ -265,11 +380,28 @@ pub(crate) async fn exchange(
             return WireReply {
                 status: None,
                 response_bytes: 0,
+                server_ns: None,
+                connection_id: None,
+                alloc_count: None,
+                alloc_bytes: None,
                 response: Err(transport_error(error)),
             };
         }
     };
     let status = response.status();
+    let number_header = |key| {
+        response
+            .headers()
+            .get(key)?
+            .to_str()
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    };
+    let server_ns = number_header("x-litepulse-serve-ns").map(u128::from);
+    let connection_id = number_header("x-litepulse-connection");
+    let alloc_count = number_header("x-litepulse-alloc-count");
+    let alloc_bytes = number_header("x-litepulse-alloc-bytes");
     let mut body = Vec::new();
     let mut response_bytes = 0;
     let result = loop {
@@ -302,6 +434,10 @@ pub(crate) async fn exchange(
     WireReply {
         status: Some(status.as_u16()),
         response_bytes,
+        server_ns,
+        connection_id,
+        alloc_count,
+        alloc_bytes,
         response: result,
     }
 }
@@ -309,6 +445,33 @@ pub(crate) async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_matches_child_ids_instead_of_response_order() {
+        let body = br#"[
+            {"jsonrpc":"2.0","id":"case/1","error":{"code":-32601,"message":"missing"}},
+            {"jsonrpc":"2.0","id":"case/0","result":"0x1"}
+        ]"#;
+        let Outcome::Batch { replies } = parse_batch(body, "case", 2) else {
+            panic!("expected a batch");
+        };
+        assert!(matches!(&replies[0], Outcome::Ok { result } if result == "0x1"));
+        assert!(matches!(
+            &replies[1],
+            Outcome::RpcError {
+                error_code: -32601,
+                ..
+            }
+        ));
+        let duplicate = br#"[
+            {"jsonrpc":"2.0","id":"case/0","result":"0x1"},
+            {"jsonrpc":"2.0","id":"case/0","result":"0x1"}
+        ]"#;
+        assert!(matches!(
+            parse_batch(duplicate, "case", 2),
+            Outcome::InvalidResponse { .. }
+        ));
+    }
 
     #[test]
     fn parses_null_and_checks_rpc_id_and_error_shape() {

@@ -1,0 +1,31 @@
+[package]
+name = "litepulse-serve-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Single-threaded HTTP/1.1 fixture servers for LitePulse"
+publish = false
+
+[features]
+hyper-server = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+alloc-profile = ["dep:allocation-counter"]
+verified-warm = ["dep:litepulse-exec-probe"]
+
+[dependencies]
+allocation-counter = { version = "=0.8.1", optional = true }
+serde_json = "1"
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+litepulse-exec-probe = { path = "../litepulse-exec-probe", optional = true }
+tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
+
+[[bin]]
+name = "litepulse-serve-std"
+path = "src/bin/std_http.rs"
+
+[[bin]]
+name = "litepulse-serve-hyper"
+path = "src/bin/hyper_http.rs"
+required-features = ["hyper-server"]

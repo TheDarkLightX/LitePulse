@@ -52,6 +52,9 @@ struct Args {
     /// Registered total barrier and priming deadline per head-change case.
     #[arg(long)]
     head_wait_ms: NonZeroU32,
+    /// Disable pooling so each dispatch opens a fresh HTTP connection.
+    #[arg(long)]
+    new_connection: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
@@ -69,6 +72,8 @@ struct Case {
     scenario: String,
     method: String,
     params: Vec<Value>,
+    #[serde(default)]
+    batch: bool,
     #[serde(default = "compare_default")]
     compare: bool,
     head_param: Option<usize>,
@@ -132,6 +137,11 @@ impl Workload {
             if case.phase < previous_phase {
                 return Err("workload phases must be in cold, warm, head_change order".into());
             }
+            if case.batch
+                && (case.phase == Phase::HeadChange || rpc::batch_items(&case.params).is_err())
+            {
+                return Err(format!("invalid batch case {}", case.case_id));
+            }
             previous_phase = case.phase;
             match (case.phase, case.head_param) {
                 (Phase::HeadChange, Some(index)) if index < case.params.len() => {}
@@ -188,6 +198,14 @@ struct Timing {
     request_bytes: usize,
     response_bytes: usize,
     http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_ns: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -217,6 +235,7 @@ struct Group<'a> {
     scenario: &'a str,
     method: &'a str,
     params: &'a [Value],
+    batch: bool,
     compare: bool,
     deadline: Option<Instant>,
     stop: Option<&'static str>,
@@ -232,6 +251,7 @@ impl<'a> Group<'a> {
             scenario: &case.scenario,
             method: &case.method,
             params: &case.params,
+            batch: case.batch,
             compare: case.compare,
             deadline: None,
             stop: None,
@@ -285,11 +305,14 @@ impl Driver {
         if args.run_id.trim().is_empty() {
             return Err("run ID must be nonempty".into());
         }
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
-            .no_proxy()
-            .build()?;
+            .no_proxy();
+        if args.new_connection {
+            builder = builder.pool_max_idle_per_host(0);
+        }
+        let client = builder.build()?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -347,7 +370,12 @@ impl Driver {
             return Err("JSON-RPC ID space exhausted".into());
         };
         let id = format!("{}/{sequence}", self.run_id);
-        let request = rpc::encode(&id, group.method, params)?;
+        let batch_len = if group.batch { group.params.len() } else { 0 };
+        let request = if group.batch {
+            rpc::encode_batch(&id, group.params)?
+        } else {
+            rpc::encode(&id, group.method, params)?
+        };
         let request_bytes = request.len();
         let start = Instant::now();
         let timeout = group.deadline.map_or(self.timeout, |deadline| {
@@ -379,8 +407,12 @@ impl Driver {
             request_bytes,
             response_bytes: response.response_bytes,
             http_status: response.status,
+            server_ns: response.server_ns,
+            connection_id: response.connection_id,
+            alloc_count: response.alloc_count,
+            alloc_bytes: response.alloc_bytes,
         };
-        let outcome = response.decode(&timing.rpc_id);
+        let outcome = response.decode(&timing.rpc_id, batch_len);
         Ok((Some(timing), outcome))
     }
 
@@ -453,6 +485,7 @@ impl Driver {
                     scenario: "frozen_anchor",
                     method: HEAD_METHOD,
                     params: &params,
+                    batch: false,
                     compare: false,
                     deadline: None,
                     stop: None,

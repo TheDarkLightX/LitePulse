@@ -1,6 +1,6 @@
 # LitePulse verification kernel
 
-Pure Rust verification primitives for PulseChain. The library uses `no_std` with `alloc`, forbids unsafe code, and has no runtime dependencies. Callers choose the 32-byte hash adapter. The fixture tests and timing example use `tiny-keccak` with Keccak-256.
+Pure Rust verification primitives for PulseChain. The library uses `no_std` with `alloc`, forbids unsafe code, and has no runtime dependencies. Callers choose the 32-byte hash adapter. The fixture tests use the workspace’s Keccak-256 adapter backed by RustCrypto `sha3`.
 
 - `rlp` and `hex_prefix` decode canonical encodings into borrowed views and encode values back to bytes.
 - `trie::verify` reads the root first and hashed descendants in traversal order. It reads embedded children directly from their parent. Trailing proof items are ignored. An empty proof establishes absence for the empty-trie root.
