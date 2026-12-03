@@ -1,4 +1,4 @@
-mod envelope;
+pub(crate) mod envelope;
 
 use std::{fmt, sync::RwLock};
 
@@ -36,13 +36,17 @@ impl Rpc {
         request: Request<'_>,
         follower: Option<&Follower>,
     ) -> serde_json::Result<Response> {
-        self.respond(
-            request,
-            follower.map(|follower| Context {
-                window: follower.window(),
-                peers: Some(follower.peers()),
-            }),
-        )
+        self.respond(request, follower.map(Context::from_follower))
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        follower: Option<&Follower>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> Result<Value, RpcError> {
+        self.dispatch_in(follower.map(Context::from_follower), method, params)
+            .1
     }
 }
 
@@ -81,27 +85,10 @@ impl Rpc {
             });
         }
         let mut state_request = false;
-        let body = envelope::encode(request.body, |method, params| match method {
-            "eth_getBalance"
-            | "eth_getTransactionCount"
-            | "eth_getCode"
-            | "eth_getStorageAt"
-            | "eth_call"
-            | "eth_estimateGas" => {
-                state_request = true;
-                state(context.map(|ctx| ctx.window), method, params)
-                    .map(Value::String)
-                    .map_err(|cause| RpcError::new(cause.code(), cause.to_string()))
-            }
-            "eth_sendRawTransaction" => {
-                state_request = true;
-                submit_raw(context.map(|ctx| ctx.window), params)
-            }
-            _ => self
-                .history
-                .answer(context, method, params)
-                .ok_or_else(|| RpcError::method_not_found(method))?
-                .map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+        let body = envelope::encode(request.body, |method, params| {
+            let (uses_state, result) = self.dispatch_in(context, method, params);
+            state_request |= uses_state;
+            result
         })?;
         let mut response = Response::json(body);
         if state_request {
@@ -113,6 +100,35 @@ impl Rpc {
             ]);
         }
         Ok(response)
+    }
+
+    fn dispatch_in(
+        &self,
+        context: Option<Context<'_>>,
+        method: &str,
+        params: Option<&Value>,
+    ) -> (bool, Result<Value, RpcError>) {
+        match method {
+            "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_getCode"
+            | "eth_getStorageAt"
+            | "eth_call"
+            | "eth_estimateGas" => (
+                true,
+                state(context.map(|ctx| ctx.window), method, params)
+                    .map(Value::String)
+                    .map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+            ),
+            "eth_sendRawTransaction" => (true, submit_raw(context.map(|ctx| ctx.window), params)),
+            _ => (
+                false,
+                self.history.answer(context, method, params).map_or_else(
+                    || Err(RpcError::method_not_found(method)),
+                    |answer| answer.map_err(|cause| RpcError::new(cause.code(), cause.to_string())),
+                ),
+            ),
+        }
     }
 }
 

@@ -141,7 +141,14 @@ pub(crate) struct Context<'a> {
     pub(crate) peers: Option<&'a PeerPool>,
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
+    pub(crate) fn from_follower(follower: &'a Follower) -> Self {
+        Self {
+            window: follower.window(),
+            peers: Some(follower.peers()),
+        }
+    }
+
     fn lookup(self, selector: BlockSelector) -> Result<Arc<Header>, Error> {
         self.window
             .read()
@@ -214,10 +221,7 @@ impl History {
     }
 
     pub(crate) fn prepare(&self, follower: &Follower) {
-        let ctx = Context {
-            window: follower.window(),
-            peers: Some(follower.peers()),
-        };
+        let ctx = Context::from_follower(follower);
         let Ok(head) = ctx.lookup(BlockSelector::Latest) else {
             return;
         };

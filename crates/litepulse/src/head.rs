@@ -372,7 +372,39 @@ impl HeaderWindow {
             self.headers.insert(header.hash, header);
         }
         self.prune(incoming.number);
+        if self.safe.is_some_and(|hash| {
+            self.resolve(BlockSelector::Hash {
+                hash,
+                require_canonical: true,
+            })
+            .is_err()
+        }) {
+            self.safe = None;
+        }
         Ok(incoming)
+    }
+
+    /// Accept a safe pointer only from an authenticated forkchoice for the
+    /// current Beacon head, with the safe block linked locally to that head.
+    pub(crate) fn observe_engine_safe(&mut self, update: crate::engine::SafeUpdate) {
+        let safe = update.safe();
+        if safe == Digest::default()
+            || self
+                .canonical
+                .last_key_value()
+                .is_none_or(|(_, hash)| *hash != update.head())
+        {
+            return;
+        }
+        if self
+            .resolve(BlockSelector::Hash {
+                hash: safe,
+                require_canonical: true,
+            })
+            .is_ok()
+        {
+            self.safe = Some(safe);
+        }
     }
 
     /// Update safe using a claim directly received for the safe pointer.
@@ -637,6 +669,42 @@ mod tests {
         assert_eq!(window.resolve(BlockSelector::Earliest).unwrap(), admitted);
         assert_eq!(window.resolve(BlockSelector::Pending).unwrap(), admitted);
         assert!(window.backfill_tip().is_none());
+    }
+
+    #[test]
+    fn engine_safe_requires_the_beacon_head_and_a_live_canonical_link() {
+        use crate::engine::fixture_safe_update;
+
+        let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let (safe, safe_wire) = fixture([0; 32], 1, 1);
+        let (head, head_wire) = fixture(safe.hash, 2, 1);
+        let current = window.observe_head(&head, &head_wire).unwrap();
+        window.observe_engine_safe(fixture_safe_update(head.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        window.backfill_from(&current, &[&safe_wire]).unwrap();
+        window.observe_engine_safe(fixture_safe_update(safe.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        window.observe_engine_safe(fixture_safe_update(head.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe).unwrap().hash(),
+            safe.hash
+        );
+        let (orphan_head, orphan_wire) = fixture([9; 32], 2, 2);
+        window.observe_head(&orphan_head, &orphan_wire).unwrap();
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        assert_eq!(
+            window.resolve(BlockSelector::Latest).unwrap().hash(),
+            orphan_head.hash
+        );
     }
 
     #[test]

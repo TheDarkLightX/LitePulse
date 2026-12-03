@@ -1247,13 +1247,16 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 name = "litepulse"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
+ "hmac",
  "k256",
  "litepulse-verify",
  "litepulse-wire",
  "rand_core 0.6.4",
  "revm",
  "serde_json",
+ "sha2 0.10.9",
  "sha3 0.10.9",
  "signal-hook",
 ]

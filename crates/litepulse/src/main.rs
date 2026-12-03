@@ -15,10 +15,12 @@ use std::{
 use litepulse::{
     Rpc,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
+    engine::Engine,
     follow::Follower,
     head::{Beacon, HeaderWindow, WindowConfig},
+    jwt::JwtSecret,
     peers::PeerPool,
-    runtime::{Server, Shutdown},
+    runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
     status::{STATUS_POLL_INTERVAL, Status},
 };
@@ -27,11 +29,13 @@ const USAGE: &str = "usage: litepulse --listen <IP:PORT> \
     [--beacon <URL> --beacon.max-response-bytes <BYTES> --peers <FILE> --datadir <DIRECTORY>] \
     [--headers.window <BLOCKS>] [--logs.window <BLOCKS>] \
     [--blocks.window <BLOCKS>] [--state.window <BLOCKS>] \
-    [--disk.limit <SIZE>] [--disk.total-limit <SIZE>] [--disk.watch <DIRECTORIES>]";
+    [--disk.limit <SIZE>] [--disk.total-limit <SIZE>] [--disk.watch <DIRECTORIES>] \
+    [--authrpc.listen <IP:PORT> --authrpc.jwtsecret <FILE>]";
 
 struct Settings {
     address: SocketAddr,
     source: Option<Source>,
+    engine: Option<(SocketAddr, JwtSecret)>,
 }
 
 struct Source {
@@ -47,6 +51,8 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
     let mut response_bytes = None::<NonZeroUsize>;
     let mut peers = None::<PathBuf>;
     let mut datadir = None::<PathBuf>;
+    let mut auth_address = None::<SocketAddr>;
+    let mut jwt_secret = None::<PathBuf>;
     let mut windows = WindowConfig::default();
     let mut disk_limits = DiskLimits::default();
     let mut watched = Vec::new();
@@ -59,10 +65,12 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
         match flag {
             "--peers" => peers = Some(value.into()),
             "--datadir" => datadir = Some(value.into()),
+            "--authrpc.jwtsecret" => jwt_secret = Some(value.into()),
             flag => {
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
                     "--listen" => address = Some(value.parse()?),
+                    "--authrpc.listen" => auth_address = Some(value.parse()?),
                     "--beacon" => beacon = Some(value.to_owned()),
                     "--beacon.max-response-bytes" => response_bytes = Some(value.parse()?),
                     "--headers.window" => windows.headers = value.parse()?,
@@ -84,6 +92,11 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
         }
     }
     let address = address.ok_or(USAGE)?;
+    let engine = match (auth_address, jwt_secret) {
+        (None, None) => None,
+        (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?)),
+        _ => return Err(USAGE.into()),
+    };
     let source = match (beacon, response_bytes, peers, datadir) {
         (None, None, None, None) => None,
         (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
@@ -106,7 +119,11 @@ fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
         }
         _ => return Err(USAGE.into()),
     };
-    Ok(Some(Settings { address, source }))
+    Ok(Some(Settings {
+        address,
+        source,
+        engine,
+    }))
 }
 
 fn disk_size(text: &str) -> Result<u64, io::Error> {
@@ -254,12 +271,27 @@ impl Background {
     }
 }
 
+fn report_drain(listener: &str, drain: Drain) {
+    if drain.timed_out_workers != 0 {
+        eprintln!(
+            "{} LitePulse {listener} workers reached the shutdown deadline",
+            drain.timed_out_workers
+        );
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let Some(settings) = settings()? else {
         println!("{USAGE}");
         return Ok(());
     };
     let server = Server::new(TcpListener::bind(settings.address)?)?;
+    let engine_listener = settings
+        .engine
+        .map(|(address, secret)| {
+            Server::new(TcpListener::bind(address)?).map(|listener| (listener, Engine::new(secret)))
+        })
+        .transpose()?;
     let shutdown = server.shutdown_handle();
     let _signals = shutdown.install_signals()?;
     let rpc = Arc::new(Rpc::default());
@@ -273,6 +305,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         usage: RwLock::new(usage),
     });
     let mut jobs = Vec::new();
+    if let Some((listener, engine)) = engine_listener {
+        let engine_shutdown = listener.shutdown_handle();
+        let stop = shutdown.clone();
+        jobs.push(Background::start("litepulse-engine-stop", move || {
+            engine_shutdown.stop_at(stop.wait());
+            Ok(())
+        })?);
+
+        let (rpc, source, stop) = (Arc::clone(&rpc), source.clone(), shutdown.clone());
+        eprintln!("LitePulse Engine listening on {}", listener.local_addr());
+        jobs.push(Background::start("litepulse-engine", move || {
+            let result = listener.serve(move |request| {
+                let follower = source.as_ref().map(|source| source.follower.as_ref());
+                Ok(engine.reply(request, &rpc, follower)?)
+            });
+            stop.stop();
+            result.map(|drain| report_drain("Engine HTTP", drain))
+        })?);
+    }
     if let Some(source) = &source {
         let (operations, source, stop) = (
             Arc::clone(&operations),
@@ -309,13 +360,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         background = background.and(job.finish(deadline));
     }
     background?;
-    let drain = outcome?;
-    if drain.timed_out_workers != 0 {
-        eprintln!(
-            "{} LitePulse HTTP workers reached the shutdown deadline",
-            drain.timed_out_workers
-        );
-    }
+    report_drain("public HTTP", outcome?);
     Ok(())
 }
 

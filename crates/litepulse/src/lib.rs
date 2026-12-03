@@ -3,11 +3,13 @@
 pub mod call;
 pub mod discover;
 pub mod disk;
+pub mod engine;
 pub mod exec;
 pub mod fees;
 pub mod follow;
 pub mod head;
 pub mod history;
+pub mod jwt;
 pub mod peers;
 pub mod read;
 pub mod receipts;

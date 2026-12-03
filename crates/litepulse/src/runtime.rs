@@ -81,7 +81,12 @@ impl Shutdown {
 
     /// Ask the listener to stop accepting and return its fixed drain deadline.
     pub fn stop(&self) -> Instant {
-        let (deadline, first) = self.begin_stop();
+        self.stop_at(grace_deadline())
+    }
+
+    /// Stop a companion listener using the same deadline as the primary one.
+    pub fn stop_at(&self, deadline: Instant) -> Instant {
+        let (deadline, first) = self.begin_stop(deadline);
         if first {
             // A local connection wakes blocking accept without a poll interval.
             // connect_timeout needs a positive duration even if the deadline has elapsed.
@@ -125,13 +130,11 @@ impl Shutdown {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn begin_stop(&self) -> (Instant, bool) {
+    fn begin_stop(&self, deadline: Instant) -> (Instant, bool) {
         let mut state = self.state();
         if let Some(deadline) = state.deadline {
             return (deadline, false);
         }
-        let now = Instant::now();
-        let deadline = now.checked_add(SHUTDOWN_GRACE).unwrap_or(now);
         state.deadline = Some(deadline);
         for connection in state
             .connections
@@ -183,6 +186,11 @@ impl Shutdown {
             timed_out_workers: state.connections.len(),
         }
     }
+}
+
+fn grace_deadline() -> Instant {
+    let now = Instant::now();
+    now.checked_add(SHUTDOWN_GRACE).unwrap_or(now)
 }
 
 fn wakeup_address(address: SocketAddr) -> SocketAddr {
@@ -317,7 +325,7 @@ impl Server {
             }
         };
         drop(listener);
-        let (deadline, _) = shutdown.begin_stop();
+        let (deadline, _) = shutdown.begin_stop(grace_deadline());
         let drained = shutdown.drain(deadline);
         accepted.map(|()| drained)
     }
@@ -431,7 +439,7 @@ mod tests {
         let shutdown = server.shutdown_handle();
         let lease = shutdown.admit(&socket).unwrap().unwrap();
         assert!(lease.transition(RequestPhase::Begin));
-        shutdown.begin_stop();
+        shutdown.begin_stop(grace_deadline());
         assert_eq!(
             shutdown.drain(Instant::now()),
             Drain {

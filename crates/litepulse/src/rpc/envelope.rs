@@ -15,14 +15,14 @@ const INVALID_PARAMS: i32 = -32602;
 const RESPONSE_TOO_LARGE: i32 = -32003;
 
 #[derive(Debug)]
-pub(super) struct RpcError {
+pub(crate) struct RpcError {
     code: i32,
     message: String,
     data: Option<Value>,
 }
 
 impl RpcError {
-    pub(super) fn new(code: i32, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -30,13 +30,12 @@ impl RpcError {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn with_data(mut self, data: Value) -> Self {
+    pub(crate) fn with_data(mut self, data: Value) -> Self {
         self.data = Some(data);
         self
     }
 
-    pub(super) fn method_not_found(method: &str) -> Self {
+    pub(crate) fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND,
             format!("the method {method} does not exist/is not available"),
@@ -44,7 +43,7 @@ impl RpcError {
     }
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     body: &[u8],
     dispatch: impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
 ) -> serde_json::Result<Vec<u8>> {

@@ -31,8 +31,17 @@ head. It checks block bodies and receipts against those headers and serves
 recent block, transaction, receipt, log, and fee queries from verified data.
 State reads and calls refuse until the verification kernel can issue roots
 from the checked headers. The proof reader accepts kernel-issued roots and
-keeps verified accounts and slots scoped by root. Live EVM execution and
-Engine API support are pending.
+keeps verified accounts and slots scoped by root. Raw transaction publication
+requires a checked sender under an issued root and refuses until that bridge
+is available. The service has no local transaction pool.
+
+To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
+and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret
+on the consensus client. Engine traffic uses this separate listener and
+requires a signed HS256 bearer token. Payloads in RPC mode are handled
+optimistically. Beacon REST supplies the latest and finalized heads.
+An authenticated forkchoice update can name a safe block already linked
+to the same latest head. Validator execution and deposit history are pending.
 
 `GET /ready` returns the status of each readiness check and responds
 with 503 while a check is pending or failing. `GET /api/status` gives the
