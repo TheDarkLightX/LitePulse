@@ -1,3 +1,18 @@
+# LitePulse
+
+LitePulse is a fork of [PulseChain Lite RPC](https://gitlab.com/DevJuyoung/pulsechain-lite-rpc) by DevJuyoung,
+taken at upstream commit `ea16eb2`. Like upstream, it is licensed under Apache-2.0.
+
+**Status: work in progress.** The code on `main` is upstream's, unchanged. The fork's aim is a lighter and faster
+implementation of the same service: the same answers, the same Merkle-proof verification of everything peers send,
+and at least twice upstream's speed, measured against upstream on the same machine and network. Nothing here is
+claimed to be faster yet. Until measurements are published in this repository, upstream's instructions below apply
+as they are.
+
+Everything below this line is upstream's README.
+
+---
+
 # Disclaimer
 
 > **Beta software.** PulseChain Lite RPC has been tested extensively, with
