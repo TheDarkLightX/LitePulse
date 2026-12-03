@@ -8,4 +8,10 @@ description = "Proof-verifying PulseChain JSON-RPC light client"
 publish = false
 
 [dependencies]
+hex = "0.4"
+k256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+litepulse-verify = { path = "../litepulse-verify" }
+litepulse-wire = { path = "../litepulse-wire" }
+rand_core = { version = "0.6", features = ["getrandom"] }
 serde_json = "1"
+sha3 = "0.10.9"

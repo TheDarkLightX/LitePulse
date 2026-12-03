@@ -1,0 +1,235 @@
+//! Follow the configured consensus client's execution head.
+
+use std::{
+    error::Error,
+    fmt, io,
+    sync::{Arc, RwLock, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use litepulse_wire::{
+    messages::{self, BlockOrigin, Eth, Hash},
+    rlp::ListItem,
+};
+
+use crate::{
+    head::{BEACON_DEADLINE, Beacon, BlockSelector, HeadClaim, Header, HeaderError, HeaderWindow},
+    peers::PeerPool,
+};
+
+// Incumbent follower interval and pass budget in cmd/pulselite/main.go and
+// internal/follow/follower.go. The event stream wakes the same follower pass.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const PASS_BUDGET: Duration = Duration::from_secs(120);
+// Maximum headers requested per backfill exchange in follow/follower.go.
+const HEADER_BATCH: u64 = 512;
+// A single queued wake suffices. Each wake reads the current head again.
+const EVENT_QUEUE: usize = 1;
+// ETH/68 and ETH/69 assign BlockHeaders code 0x04.
+const BLOCK_HEADERS: u64 = 0x04;
+
+pub struct Follower {
+    beacon: Beacon,
+    peers: PeerPool,
+    window: RwLock<HeaderWindow>,
+}
+
+impl Follower {
+    pub fn new(beacon: Beacon, peers: PeerPool, window: HeaderWindow) -> Self {
+        Self {
+            beacon,
+            peers,
+            window: RwLock::new(window),
+        }
+    }
+
+    pub fn window(&self) -> &RwLock<HeaderWindow> {
+        &self.window
+    }
+
+    pub fn peers(&self) -> &PeerPool {
+        &self.peers
+    }
+
+    pub fn run(&self) -> Result<(), Box<dyn Error>> {
+        let beacon = self.beacon.clone();
+        let (wake, events) = mpsc::sync_channel(EVENT_QUEUE);
+        thread::Builder::new()
+            .name("litepulse-beacon-events".to_owned())
+            .spawn(move || watch_events(&beacon, &wake))?;
+        loop {
+            if let Err(error) = self.tick() {
+                eprintln!("LitePulse head update: {error:?}");
+            }
+            if let Err(mpsc::RecvTimeoutError::Disconnected) = events.recv_timeout(POLL_INTERVAL) {
+                thread::sleep(POLL_INTERVAL);
+            }
+        }
+    }
+
+    fn tick(&self) -> Result<(), Box<dyn Error>> {
+        let until = deadline(PASS_BUDGET)?;
+        let claim = self.beacon.head()?;
+        // The handshake uses the consensus announcement as its view. Header
+        // admission still requires the bytes and hash check in the head module.
+        self.peers.set_head(claim.wire_head())?;
+        self.adopt_head(&claim, until)?;
+        self.backfill(until)?;
+        let finalized = self.beacon.finalized()?;
+        // A finalized pointer outside the linked window has no local answer.
+        if let Some(header) = self.cached(finalized.hash())? {
+            self.window
+                .write()
+                .map_err(|_| poisoned())?
+                .observe_finalized(&finalized, header.wire())?;
+        }
+        Ok(())
+    }
+
+    fn adopt_head(&self, claim: &HeadClaim, until: Instant) -> Result<(), Box<dyn Error>> {
+        let old = self
+            .window
+            .read()
+            .map_err(|_| poisoned())?
+            .resolve(BlockSelector::Latest)
+            .ok()
+            .map(|header| header.hash());
+        let header = if let Some(cached) = self.cached(claim.hash())? {
+            self.window
+                .write()
+                .map_err(|_| poisoned())?
+                .observe_head(claim, cached.wire())?
+        } else {
+            self.fetch(claim.hash(), 1, until, |headers| {
+                let [header] = headers else {
+                    return Err(FetchError::Count);
+                };
+                self.window
+                    .write()
+                    .map_err(|_| FetchError::Window)?
+                    .observe_head(claim, header.raw())
+                    .map_err(FetchError::Header)
+            })?
+        };
+        if old != Some(header.hash()) {
+            eprintln!(
+                "LitePulse accepted head {} 0x{}",
+                header.number(),
+                hex::encode(header.hash())
+            );
+        }
+        Ok(())
+    }
+
+    fn cached(&self, hash: Hash) -> io::Result<Option<Arc<Header>>> {
+        Ok(self
+            .window
+            .read()
+            .map_err(|_| poisoned())?
+            .resolve(BlockSelector::Hash {
+                hash,
+                require_canonical: false,
+            })
+            .ok())
+    }
+
+    fn backfill(&self, until: Instant) -> Result<(), Box<dyn Error>> {
+        let (child, amount) = {
+            let window = self.window.read().map_err(|_| poisoned())?;
+            let Some(child) = window.backfill_tip() else {
+                return Ok(());
+            };
+            let latest = window.resolve(BlockSelector::Latest)?;
+            let floor = latest.number().saturating_sub(window.config().headers);
+            let amount = child.number().saturating_sub(floor).min(HEADER_BATCH);
+            (child, amount)
+        };
+        self.fetch(child.parent_hash(), amount, until, |headers| {
+            let wire: Vec<_> = headers.iter().map(|header| header.raw()).collect();
+            self.window
+                .write()
+                .map_err(|_| FetchError::Window)?
+                .backfill_from(&child, &wire)
+                .map_err(FetchError::Header)
+        })?;
+        Ok(())
+    }
+
+    fn fetch<T>(
+        &self,
+        origin: Hash,
+        amount: u64,
+        until: Instant,
+        mut accept: impl FnMut(&[ListItem<'_>]) -> Result<T, FetchError>,
+    ) -> Result<T, Box<dyn Error>> {
+        // The peer pool allows one in-flight exchange per session and closes
+        // an unfinished exchange before trying that session again.
+        let request = Eth::GetBlockHeaders {
+            id: 0,
+            origin: BlockOrigin::Hash(origin),
+            amount,
+            skip: 0,
+            reverse: true,
+        };
+        Ok(self.peers.eth(&request, until, |version, bytes| {
+            let Eth::BlockHeaders { headers, .. } =
+                Eth::decode(version.number(), BLOCK_HEADERS, bytes).map_err(FetchError::Codec)?
+            else {
+                return Err(FetchError::Count);
+            };
+            let count = u64::try_from(headers.len()).map_err(|_| FetchError::Count)?;
+            if count == 0 || count > amount {
+                return Err(FetchError::Count);
+            }
+            accept(&headers)
+        })?)
+    }
+}
+
+fn watch_events(beacon: &Beacon, wake: &mpsc::SyncSender<()>) {
+    loop {
+        if let Ok(mut events) = beacon.connect_events() {
+            while let Ok(until) = deadline(BEACON_DEADLINE) {
+                if !matches!(events.next_head(until), Ok(true)) {
+                    break;
+                }
+                if let Err(mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
+                    return;
+                }
+            }
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn deadline(budget: Duration) -> io::Result<Instant> {
+    Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| io::Error::other("head deadline out of range"))
+}
+
+fn poisoned() -> io::Error {
+    io::Error::other("header window unavailable")
+}
+
+#[derive(Debug)]
+enum FetchError {
+    Codec(messages::Error),
+    Count,
+    Header(HeaderError),
+    Window,
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(error) => error.fmt(formatter),
+            Self::Count => formatter.write_str("unexpected header response count"),
+            Self::Header(error) => error.fmt(formatter),
+            Self::Window => formatter.write_str("header window unavailable"),
+        }
+    }
+}
+
+impl Error for FetchError {}

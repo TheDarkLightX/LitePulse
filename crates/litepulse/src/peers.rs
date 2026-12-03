@@ -1,0 +1,602 @@
+//! Authenticated sessions to explicitly configured PulseChain peers.
+
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    fmt, fs,
+    io::{self, Write},
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Mutex, RwLock, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use k256::{PublicKey, SecretKey};
+use litepulse_wire::{
+    chain::Head,
+    discovery::{node_id, public_key},
+    messages::{Eth, Hash},
+    session::{self, EthVersion, Exchange, MAX_OUTBOUND, RequestTiming, Session},
+};
+use rand_core::{OsRng, RngCore};
+
+use crate::schedule::{Delays, attempt_deadline};
+
+const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(io::Error),
+    InvalidPeer(usize),
+    NoPeers,
+    TooManyPeers,
+    InvalidKey,
+    Random(rand_core::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::InvalidPeer(line) => write!(f, "invalid enode on peer list line {line}"),
+            Self::NoPeers => f.write_str("no configured peers"),
+            Self::TooManyPeers => write!(f, "peer list exceeds {MAX_OUTBOUND} node identities"),
+            Self::InvalidKey => f.write_str("invalid secp256k1 node key"),
+            Self::Random(error) => write!(f, "could not generate node key: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<io::Error> for ConfigError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum PoolError<E> {
+    NoHead,
+    Closed,
+    Busy,
+    Poisoned,
+    InvalidRequest,
+    Deadline(Vec<Attempt<E>>),
+    Exhausted(Vec<Attempt<E>>),
+}
+
+impl<E> fmt::Display for PoolError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoHead => f.write_str("no consensus head for the peer handshake"),
+            Self::Closed => f.write_str("peer pool closed"),
+            Self::Busy => f.write_str("eligible peer sessions are busy"),
+            Self::Poisoned => f.write_str("peer pool state unavailable"),
+            Self::InvalidRequest => f.write_str("unsupported ETH request"),
+            Self::Deadline(attempts) => {
+                write!(f, "peer deadline elapsed after {} attempts", attempts.len())
+            }
+            Self::Exhausted(attempts) => write!(
+                f,
+                "no verified peer answer after {} attempts",
+                attempts.len()
+            ),
+        }
+    }
+}
+
+impl<E: fmt::Debug> std::error::Error for PoolError<E> {}
+
+#[derive(Debug)]
+pub struct Attempt<E> {
+    pub endpoint: SocketAddr,
+    pub failure: AttemptError<E>,
+}
+
+#[derive(Debug)]
+pub enum AttemptError<E> {
+    Wire(session::Error),
+    Empty,
+    Invalid(E),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerStatus {
+    pub configured: usize,
+    pub eth: usize,
+    pub snap: usize,
+    pub closed: bool,
+}
+
+struct Enode {
+    endpoint: SocketAddr,
+    key: PublicKey,
+}
+
+#[derive(Default)]
+struct Slot {
+    session: Option<Session>,
+    delays: Delays,
+}
+
+impl Slot {
+    fn take_session(&mut self) -> Option<Session> {
+        self.delays = Delays::default();
+        self.session.take()
+    }
+}
+
+struct Peer {
+    address: Enode,
+    slot: Mutex<Slot>,
+    connected: AtomicBool,
+}
+
+#[derive(Default)]
+struct Control {
+    head: Option<Head>,
+    shutdown: Option<Instant>,
+}
+
+/// Each configured node identity owns one session slot. Independent callers
+/// can use independent peers, with a busy slot skipped without a lock wait.
+pub struct PeerPool {
+    secret: SecretKey,
+    peers: Vec<Peer>,
+    control: RwLock<Control>,
+    bootstrapped: AtomicBool,
+}
+
+impl PeerPool {
+    pub fn new(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+    ) -> Result<Self, ConfigError> {
+        Self::with_remembered(peers_file, key_path, None)
+    }
+
+    /// A missing remembered list is an empty list. Fixed addresses take
+    /// precedence when the same identity appears in both lists.
+    pub fn with_remembered(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        remembered: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let fixed = fs::read_to_string(peers_file)?;
+        let remembered = match remembered.map(fs::read_to_string).transpose() {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut ids = HashSet::new();
+        let mut peers = Vec::new();
+        read_peers(&fixed, &mut ids, &mut peers)?;
+        if let Some(content) = remembered {
+            read_peers(&content, &mut ids, &mut peers)?;
+        }
+        if peers.is_empty() {
+            return Err(ConfigError::NoPeers);
+        }
+        Ok(Self {
+            secret: load_or_create_key(key_path.as_ref())?,
+            peers,
+            control: RwLock::default(),
+            bootstrapped: AtomicBool::new(false),
+        })
+    }
+
+    /// The beacon-named metadata seeds ETH Status on future dials.
+    pub fn set_head(&self, head: Head) -> Result<(), PoolError<Infallible>> {
+        let mut control = self.control.write().map_err(|_| PoolError::Poisoned)?;
+        if control.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        control.head = Some(head);
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<PeerStatus, PoolError<Infallible>> {
+        let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+        let connected = self
+            .peers
+            .iter()
+            .filter(|peer| peer.connected.load(Ordering::Relaxed))
+            .count();
+        Ok(PeerStatus {
+            configured: self.peers.len(),
+            eth: connected,
+            snap: connected,
+            closed: control.shutdown.is_some(),
+        })
+    }
+
+    /// Send one ETH request to each needed candidate. Only a caller-verified
+    /// answer contributes a delay sample. The first query probes the fixed
+    /// candidates once so subsequent requests can start with a measured peer.
+    pub fn eth<T, E>(
+        &self,
+        request: &Eth<'_>,
+        deadline: Instant,
+        mut verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        if !matches!(
+            request,
+            Eth::GetBlockHeaders { .. } | Eth::GetBlockBodies { .. } | Eth::GetReceipts { .. }
+        ) {
+            return Err(PoolError::InvalidRequest);
+        }
+        let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+        control.head::<E>()?;
+        if Instant::now() >= deadline {
+            return Err(PoolError::Deadline(Vec::new()));
+        }
+        let mut eligible = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            match peer.slot.try_lock() {
+                Ok(slot) => eligible.push((slot.delays.preference(), peer)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            }
+        }
+        drop(control);
+        eligible.sort_by_key(|(preference, _)| *preference);
+        if eligible.is_empty() {
+            return Err(PoolError::Busy);
+        }
+        let bootstrap = !self.bootstrapped.swap(true, Ordering::Relaxed);
+        let mut verified = None;
+        let mut failures = Vec::new();
+        let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
+        for ((_, peer), untried) in eligible.into_iter().zip((1..=count).rev()) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            let head = control.head::<E>()?;
+            let mut slot = match peer.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            };
+            drop(control);
+            let until = attempt_deadline(now, deadline, untried);
+            let answer = self.request(peer, &mut slot, head, request, until, &mut verify);
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            if let Some(shutdown) = control.shutdown {
+                drop(control);
+                close(peer, &mut slot, shutdown);
+                return Err(PoolError::Closed);
+            }
+            // Release the slot before handing shutdown the control lock.
+            drop(slot);
+            drop(control);
+            match answer {
+                Ok(answer) if !bootstrap => return Ok(answer),
+                Ok(answer) => {
+                    if verified.is_none() {
+                        verified = Some(answer);
+                    }
+                }
+                Err(failure) => failures.push(Attempt {
+                    endpoint: peer.address.endpoint,
+                    failure,
+                }),
+            }
+        }
+        if let Some(answer) = verified {
+            Ok(answer)
+        } else if Instant::now() >= deadline {
+            Err(PoolError::Deadline(failures))
+        } else if failures.is_empty() {
+            Err(PoolError::Busy)
+        } else {
+            Err(PoolError::Exhausted(failures))
+        }
+    }
+
+    fn request<T, E>(
+        &self,
+        peer: &Peer,
+        slot: &mut Slot,
+        head: Head,
+        request: &Eth<'_>,
+        deadline: Instant,
+        verify: &mut impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+    ) -> Result<T, AttemptError<E>> {
+        if slot.session.is_none() {
+            let session = Session::connect(
+                peer.address.endpoint,
+                &self.secret,
+                &peer.address.key,
+                CLIENT_NAME,
+                head,
+                deadline,
+                &mut Exchange::default(),
+            )
+            .map_err(AttemptError::Wire)?;
+            if !session.supports_snap() {
+                let _ = session.close(deadline);
+                return Err(AttemptError::Wire(session::Error::NoSnap));
+            }
+            slot.session = Some(session);
+            peer.connected.store(true, Ordering::Relaxed);
+        }
+
+        let until = slot.delays.response_deadline(Instant::now(), deadline);
+        let session = slot
+            .session
+            .as_mut()
+            .ok_or_else(|| AttemptError::Wire(session::Error::Disconnected(None)))?;
+        let version = session.eth_version();
+        let mut timing = RequestTiming::default();
+        match session.request_eth(request, until, &mut timing) {
+            Ok(response) if response.empty => Err(AttemptError::Empty),
+            Ok(response) => match verify(version, &response.payload) {
+                Ok(value) => {
+                    slot.delays.record(timing.elapsed);
+                    Ok(value)
+                }
+                Err(error) => {
+                    drop(slot.take_session());
+                    peer.connected.store(false, Ordering::Relaxed);
+                    Err(AttemptError::Invalid(error))
+                }
+            },
+            Err(error) => {
+                drop(slot.take_session());
+                peer.connected.store(false, Ordering::Relaxed);
+                Err(AttemptError::Wire(error))
+            }
+        }
+    }
+
+    /// Refuse new queries and close idle sessions. A busy query closes its
+    /// own session on return from the bounded exchange.
+    pub fn shutdown(&self, deadline: Instant) -> Result<(), PoolError<Infallible>> {
+        self.control
+            .write()
+            .map_err(|_| PoolError::Poisoned)?
+            .shutdown = Some(deadline);
+        let mut busy = false;
+        for peer in &self.peers {
+            match peer.slot.try_lock() {
+                Ok(mut slot) => close(peer, &mut slot, deadline),
+                Err(TryLockError::WouldBlock) => busy = true,
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            }
+        }
+        if busy { Err(PoolError::Busy) } else { Ok(()) }
+    }
+}
+
+impl Control {
+    fn head<E>(&self) -> Result<Head, PoolError<E>> {
+        if self.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        self.head.ok_or(PoolError::NoHead)
+    }
+}
+
+fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
+    peer.connected.store(false, Ordering::Relaxed);
+    if let Some(session) = slot.take_session() {
+        let _ = session.close(deadline);
+    }
+}
+
+fn read_peers(
+    text: &str,
+    ids: &mut HashSet<Hash>,
+    peers: &mut Vec<Peer>,
+) -> Result<(), ConfigError> {
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let address = parse_enode(line).ok_or(ConfigError::InvalidPeer(index + 1))?;
+        if ids.insert(node_id(&address.key)) {
+            if peers.len() == MAX_OUTBOUND {
+                return Err(ConfigError::TooManyPeers);
+            }
+            peers.push(Peer {
+                address,
+                slot: Mutex::default(),
+                connected: AtomicBool::new(false),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_enode(line: &str) -> Option<Enode> {
+    let (key, address) = line.strip_prefix("enode://")?.split_once('@')?;
+    let mut coordinates = [0; 64]; // Enode uses both secp256k1 coordinates, 32 bytes each.
+    hex::decode_to_slice(key, &mut coordinates).ok()?;
+    let key = public_key(coordinates).ok()?;
+    // The optional UDP discovery port does not affect our static TCP dial.
+    let address = match address.split_once("?discport=") {
+        Some((address, udp)) => {
+            udp.parse::<u16>().ok()?;
+            address
+        }
+        None => address,
+    };
+    let endpoint: SocketAddr = address.parse().ok()?;
+    (endpoint.port() != 0).then_some(Enode { endpoint, key })
+}
+
+fn read_key(path: &Path) -> Result<SecretKey, ConfigError> {
+    let encoded = fs::read_to_string(path)?;
+    let encoded = encoded.trim();
+    let mut bytes = [0; 32]; // secp256k1 scalar width in bytes.
+    hex::decode_to_slice(encoded.strip_prefix("0x").unwrap_or(encoded), &mut bytes)
+        .map_err(|_| ConfigError::InvalidKey)?;
+    SecretKey::from_slice(&bytes).map_err(|_| ConfigError::InvalidKey)
+}
+
+fn load_or_create_key(path: &Path) -> Result<SecretKey, ConfigError> {
+    match read_key(path) {
+        Ok(key) => return Ok(key),
+        Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let key = loop {
+        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(ConfigError::Random)?;
+        if let Ok(key) = SecretKey::from_slice(&bytes) {
+            break key;
+        }
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp-");
+    temp.push(hex::encode(node_id(&key.public_key())));
+    let temp = Path::new(&temp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    // Link the fully written key without replacing one published by another
+    // process while this process was generating it.
+    let saved = file
+        .write_all(hex::encode(key.to_bytes()).as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(temp, path));
+    drop(file);
+    fs::remove_file(temp)?;
+    match saved {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_key(path),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("litepulse-peer-test-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_enode() -> String {
+        let key = SecretKey::from_slice(&[1; 32]).unwrap().public_key();
+        let point = key.to_encoded_point(false);
+        hex::encode(&point.as_bytes()[1..])
+    }
+
+    #[test]
+    fn fixed_and_remembered_endpoints_share_one_slot_per_identity() {
+        let tmp = TempDir::new();
+        let fixed = tmp.0.join("fixed");
+        let remembered = tmp.0.join("remembered");
+        let key = tmp.0.join("nodekey");
+        let enode = fixture_enode();
+        fs::write(
+            &fixed,
+            format!("# fixed\nenode://{enode}@[::1]:30303?discport=0\n"),
+        )
+        .unwrap();
+        fs::write(&remembered, format!("enode://{enode}@127.0.0.1:30304\n")).unwrap();
+        let a = PeerPool::with_remembered(&fixed, &key, Some(&remembered)).unwrap();
+        let b = PeerPool::new(&fixed, &key).unwrap();
+        assert_eq!(a.status().unwrap().configured, 1);
+        assert_eq!(a.peers[0].address.endpoint, "[::1]:30303".parse().unwrap());
+        assert_eq!(a.secret.public_key(), b.secret.public_key());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_requires_head_and_shutdown_refuses_new_work() {
+        let tmp = TempDir::new();
+        let peers = tmp.0.join("peers");
+        fs::write(
+            &peers,
+            format!("enode://{}@127.0.0.1:30303\n", fixture_enode()),
+        )
+        .unwrap();
+        let pool = PeerPool::new(&peers, tmp.0.join("nodekey")).unwrap();
+        let deadline = Instant::now();
+        let request = Eth::GetBlockBodies {
+            id: 1,
+            hashes: Vec::new(),
+        };
+        let verify = |_, _: &[u8]| Ok::<_, Infallible>(());
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::NoHead)
+        ));
+        pool.set_head(Head {
+            number: 0,
+            timestamp: 0,
+            hash: litepulse_wire::chain::GENESIS,
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::Deadline(attempts)) if attempts.is_empty()
+        ));
+        pool.shutdown(deadline).unwrap();
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::Closed)
+        ));
+        assert!(pool.status().unwrap().closed);
+    }
+
+    #[test]
+    fn simultaneous_creators_use_the_same_complete_node_key() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("nodekey");
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| load_or_create_key(&path).unwrap().public_key());
+            let second = scope.spawn(|| load_or_create_key(&path).unwrap().public_key());
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert_eq!(first, read_key(&path).unwrap().public_key());
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+}

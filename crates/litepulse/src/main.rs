@@ -4,22 +4,99 @@ use std::{
     env,
     error::Error,
     net::{SocketAddr, TcpListener},
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::Arc,
+    thread,
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+use litepulse::{
+    follow::Follower,
+    head::{Beacon, HeaderWindow, WindowConfig},
+    peers::PeerPool,
+};
+
+const USAGE: &str = "usage: litepulse --listen <IP:PORT> \
+    [--beacon <URL> --beacon.max-response-bytes <BYTES> --peers <FILE> --datadir <DIRECTORY>] \
+    [--headers.window <BLOCKS>] [--logs.window <BLOCKS>] \
+    [--blocks.window <BLOCKS>] [--state.window <BLOCKS>]";
+
+struct Settings {
+    address: SocketAddr,
+    follower: Option<Follower>,
+}
+
+fn settings() -> Result<Option<Settings>, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let usage = "usage: litepulse --listen <IP:PORT>";
-    let address: SocketAddr = match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(address), None) if flag == "--listen" => {
-            address.into_string().map_err(|_| usage)?.parse()?
+    let mut address = None;
+    let mut beacon = None;
+    let mut response_bytes = None::<NonZeroUsize>;
+    let mut peers = None::<PathBuf>;
+    let mut datadir = None::<PathBuf>;
+    let mut windows = WindowConfig::default();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or(USAGE)?;
+        if flag == "--help" || flag == "-h" {
+            return Ok(None);
         }
-        (Some(flag), None, None) if flag == "--help" || flag == "-h" => {
-            println!("{usage}");
-            return Ok(());
+        let value = args.next().ok_or(USAGE)?;
+        match flag {
+            "--peers" => peers = Some(value.into()),
+            "--datadir" => datadir = Some(value.into()),
+            flag => {
+                let value = value.to_str().ok_or(USAGE)?;
+                match flag {
+                    "--listen" => address = Some(value.parse()?),
+                    "--beacon" => beacon = Some(value.to_owned()),
+                    "--beacon.max-response-bytes" => response_bytes = Some(value.parse()?),
+                    "--headers.window" => windows.headers = value.parse()?,
+                    "--logs.window" => windows.logs = value.parse()?,
+                    "--blocks.window" => windows.blocks = value.parse()?,
+                    "--state.window" => windows.state = value.parse()?,
+                    _ => return Err(USAGE.into()),
+                }
+            }
         }
-        _ => return Err(usage.into()),
+    }
+    let address = address.ok_or(USAGE)?;
+    let follower = match (beacon, response_bytes, peers, datadir) {
+        (None, None, None, None) => None,
+        (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
+            let beacon = Beacon::new(&beacon, response_bytes)?;
+            let window = HeaderWindow::new(windows)?;
+            std::fs::create_dir_all(&datadir)?;
+            let peers = PeerPool::with_remembered(
+                peers,
+                datadir.join("nodekey"),
+                Some(&datadir.join("p2p/good-peers.txt")),
+            )?;
+            Some(Follower::new(beacon, peers, window))
+        }
+        _ => return Err(USAGE.into()),
     };
-    let listener = TcpListener::bind(address)?;
+    Ok(Some(Settings { address, follower }))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let Some(settings) = settings()? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let listener = TcpListener::bind(settings.address)?;
+    let _follower = if let Some(follower) = settings.follower {
+        let follower = Arc::new(follower);
+        let task = Arc::clone(&follower);
+        thread::Builder::new()
+            .name("litepulse-head".to_owned())
+            .spawn(move || {
+                if let Err(error) = task.run() {
+                    eprintln!("LitePulse follower: {error}");
+                }
+            })?;
+        Some(follower)
+    } else {
+        None
+    };
     eprintln!("LitePulse listening on {}", listener.local_addr()?);
     for stream in listener.incoming() {
         if let Err(error) = stream.map_err(|error| error.into()).and_then(|stream| {
