@@ -48,6 +48,7 @@ type Config struct {
 	ListenPort   int
 	MaxPeers     int
 	Bootnodes    []string
+	FixedPeers   string
 	NAT          string
 	NetworkID    uint64
 	Chain        *params.ChainConfig
@@ -162,6 +163,8 @@ type Node struct {
 	pending map[uint64]*pendingReq
 
 	good               *goodPeers
+	fixed              *fixedDialer
+	fixedEvents        *fixedEvents
 	backgroundSent     atomic.Uint64
 	backgroundReceived atomic.Uint64
 }
@@ -186,6 +189,17 @@ type response struct {
 
 // New creates the node (not started).
 func New(cfg Config) (*Node, error) {
+	var fixed []*enode.Node
+	if cfg.FixedPeers != "" {
+		if len(cfg.Bootnodes) != 0 {
+			return nil, errors.New("fixed peers cannot be combined with bootnodes")
+		}
+		var err error
+		fixed, err = loadFixedPeers(cfg.FixedPeers, cfg.MaxPeers)
+		if err != nil {
+			return nil, err
+		}
+	}
 	key, err := loadNodeKey(filepath.Join(cfg.DataDir, "nodekey"))
 	if err != nil {
 		return nil, err
@@ -198,37 +212,48 @@ func New(cfg Config) (*Node, error) {
 		}
 		boot = append(boot, n)
 	}
-	natm, err := nat.Parse(cfg.NAT)
-	if err != nil {
-		return nil, err
-	}
 	n := &Node{
 		cfg:     cfg,
 		filter:  forkid.NewStaticFilter(cfg.Chain, cfg.Genesis),
 		peers:   make(map[string]*peer),
-		dialMix: enode.NewFairMix(0),
 		evicted: make(map[enode.ID]time.Time),
 		pending: make(map[uint64]*pendingReq),
-		good:    loadGoodPeers(filepath.Join(cfg.DataDir, "good-peers.txt")),
 	}
-	n.srv = &p2p.Server{Config: p2p.Config{
-		PrivateKey:     key,
-		MaxPeers:       cfg.MaxPeers,
-		Name:           cfg.Name,
-		BootstrapNodes: boot,
-		ListenAddr:     fmt.Sprintf(":%d", cfg.ListenPort),
-		NAT:            natm,
-		DiscoveryV4:    true,
-		NodeDatabase:   filepath.Join(cfg.DataDir, "nodes"),
+	server := p2p.Config{
+		PrivateKey: key,
+		MaxPeers:   cfg.MaxPeers,
+		Name:       cfg.Name,
 		Protocols: []p2p.Protocol{
 			// devp2p runs the highest eth version both sides support.
 			{Name: eth.ProtocolName, Version: eth.ETH69, Length: 18, Run: n.ethRunner(eth.ETH69),
-				DialCandidates: n.dialMix, Attributes: []enr.Entry{&ethENR{ForkID: n.status().ForkID}}},
+				Attributes: []enr.Entry{&ethENR{ForkID: n.status().ForkID}}},
 			{Name: eth.ProtocolName, Version: eth.ETH68, Length: 17, Run: n.ethRunner(eth.ETH68)},
 			{Name: snap.ProtocolName, Version: snap.SNAP1, Length: 8, Run: n.runSnap},
 		},
 		Logger: log.Root(),
-	}}
+	}
+	if fixed != nil {
+		n.fixed = newFixedDialer(fixed, n.isEvicted)
+		server.StaticNodes = fixed
+		server.MaxPeers = len(fixed)
+		server.DialRatio = 1
+		server.NoDiscovery = true
+		server.Dialer = n.fixed
+	} else {
+		natm, err := nat.Parse(cfg.NAT)
+		if err != nil {
+			return nil, err
+		}
+		n.dialMix = enode.NewFairMix(0)
+		n.good = loadGoodPeers(filepath.Join(cfg.DataDir, "good-peers.txt"))
+		server.BootstrapNodes = boot
+		server.ListenAddr = fmt.Sprintf(":%d", cfg.ListenPort)
+		server.NAT = natm
+		server.DiscoveryV4 = true
+		server.NodeDatabase = filepath.Join(cfg.DataDir, "nodes")
+		server.Protocols[0].DialCandidates = n.dialMix
+	}
+	n.srv = &p2p.Server{Config: server}
 	return n, nil
 }
 
@@ -248,8 +273,20 @@ func loadNodeKey(path string) (*ecdsa.PrivateKey, error) {
 
 // Start starts the p2p server.
 func (n *Node) Start() error {
+	if n.fixed != nil {
+		n.fixedEvents = watchFixedPeers(n.srv)
+	}
 	if err := n.srv.Start(); err != nil {
+		if n.fixedEvents != nil {
+			n.fixedEvents.close()
+			n.fixedEvents = nil
+		}
 		return err
+	}
+	if n.fixed != nil {
+		log.Info("Fixed-peer P2P node started", "peers", len(n.srv.StaticNodes))
+		go n.reportLoop()
+		return nil
 	}
 	// Dial only nodes whose record advertises a compatible PulseChain fork ID:
 	// the discovery DHT is shared with other networks (~90% of the nodes it
@@ -350,7 +387,13 @@ func (n *Node) strikeSilent(pp *peer) {
 }
 
 // Stop stops the server.
-func (n *Node) Stop() { n.srv.Stop() }
+func (n *Node) Stop() {
+	n.srv.Stop()
+	if n.fixedEvents != nil {
+		n.fixedEvents.close()
+		n.fixedEvents = nil
+	}
+}
 
 // PeerCount returns the number of eth and snap capable peers.
 func (n *Node) PeerCount() (ethPeers, snapPeers int) {
@@ -1243,6 +1286,9 @@ func (n *Node) Receipts(ctx context.Context, hashes []common.Hash, check func([]
 // BroadcastTx sends a transaction to up to 8 peers. It returns the number of
 // peers the transaction was sent to.
 func (n *Node) BroadcastTx(tx *types.Transaction) int {
+	if n.fixed != nil {
+		return 0
+	}
 	sent := 0
 	for _, p := range n.candidates(false) {
 		if sent >= 8 {

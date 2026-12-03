@@ -32,6 +32,7 @@ pub enum Error {
         balance: U256,
         cost: Option<U256>,
     },
+    PropagationDisabled,
     Broadcast(BroadcastError),
 }
 
@@ -80,6 +81,9 @@ impl fmt::Display for Error {
                 formatter,
                 "insufficient funds for gas * price + value: balance {balance}, tx cost exceeds 256 bits",
             ),
+            Self::PropagationDisabled => {
+                formatter.write_str("transaction propagation not available")
+            }
             Self::Broadcast(error) => error.fmt(formatter),
         }
     }

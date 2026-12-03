@@ -139,7 +139,7 @@ impl Rpc {
             }
             "eth_sendRawTransaction" => {
                 trace.used = true;
-                submit_raw(context.map(|ctx| ctx.window), params)
+                self.submit_raw(context, params, trace)
             }
             _ => {
                 let meter = Cell::new(trace.counts);
@@ -256,6 +256,51 @@ impl Rpc {
         );
         trace.add_discovery(stats);
         answer
+    }
+
+    fn submit_raw(
+        &self,
+        ctx: Option<Context<'_>>,
+        params: Option<&Value>,
+        trace: &mut StateTrace,
+    ) -> Result<Value, RpcError> {
+        let refusal = |error: submit::Error| RpcError::new(error.code(), error.to_string());
+        let state_error = |error: StateError| RpcError::new(error.code(), error.to_string());
+        let raw = submit::parse_params(params).map_err(refusal)?;
+        let envelope = submit::Envelope::decode(&raw).map_err(refusal)?;
+        let ctx = ctx.ok_or_else(|| state_error(StateError::Resolve(ResolveError::NoHead)))?;
+        let selection = ctx
+            .window
+            .read()
+            .map_err(|_| state_error(StateError::WindowUnavailable))?
+            .resolve_state(BlockSelector::Latest);
+        // Preserve the pre-check order: a missing head precedes recovery,
+        // while an available header without an authenticated root does not.
+        let selection = match selection {
+            Err(ResolveError::RootUnavailable) => None,
+            Err(error) => return Err(state_error(StateError::Resolve(error))),
+            Ok(selection) => Some(selection),
+        };
+        let checked = envelope.check_signature().map_err(refusal)?;
+        let (header, root) = selection.ok_or_else(|| refusal(submit::Error::RootUnavailable))?;
+        trace.pin(header.number(), header.hash());
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| state_error(StateError::ReaderUnavailable))?;
+        let peers = ctx
+            .peers
+            .ok_or_else(|| state_error(StateError::ReaderUnavailable))?;
+        checked
+            .admit(
+                &state.reader,
+                peers,
+                &root,
+                Instant::now() + RPC_DEADLINE,
+                &mut trace.counts,
+            )
+            .map_err(refusal)?;
+        Err(refusal(submit::Error::PropagationDisabled))
     }
 }
 
@@ -374,26 +419,6 @@ impl fmt::Display for StateError {
             Self::Read(error) => error.fmt(formatter),
         }
     }
-}
-
-fn submit_raw(
-    head: Option<&RwLock<HeaderWindow>>,
-    params: Option<&Value>,
-) -> Result<Value, RpcError> {
-    let refusal = |error: submit::Error| RpcError::new(error.code(), error.to_string());
-    let raw = submit::parse_params(params).map_err(refusal)?;
-    let envelope = submit::Envelope::decode(&raw).map_err(refusal)?;
-    let _header = head
-        .ok_or(StateError::Resolve(ResolveError::NoHead))
-        .and_then(|head| {
-            head.read()
-                .map_err(|_| StateError::WindowUnavailable)?
-                .resolve(BlockSelector::Latest)
-                .map_err(StateError::Resolve)
-        })
-        .map_err(|cause| RpcError::new(cause.code(), cause.to_string()))?;
-    let _checked = envelope.check_signature().map_err(refusal)?;
-    Err(refusal(submit::Error::RootUnavailable))
 }
 
 fn state_params(

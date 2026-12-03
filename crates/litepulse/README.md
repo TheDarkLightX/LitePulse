@@ -45,7 +45,9 @@ storage entries and `--state.code-cache-bytes` for retained code and its
 index entries. `eth_call` and `eth_estimateGas` run Shanghai execution
 against verified state. The service groups missing reads and remembers
 completed read sets within the caller's `--exec.read-set-bytes` budget.
-The service has no local transaction pool.
+`eth_sendRawTransaction` checks the signature, chain ID, nonce and
+maximum transaction cost against the sender's verified account at the
+current head. Transaction propagation is disabled.
 
 State responses report SNAP waves, completed exchanges and bytes in
 `x-litepulse-*` headers. A wave can send several requests. Payload bytes

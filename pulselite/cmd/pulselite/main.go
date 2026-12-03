@@ -111,6 +111,18 @@ func serve(name, addr string, h http.Handler) *http.Server {
 	return srv
 }
 
+type fixedBeaconTransport struct {
+	authority string
+	transport *http.Transport
+}
+
+func (t fixedBeaconTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "http" || r.URL.Host != t.authority {
+		return nil, errors.New("HTTP destination outside the fixed Beacon address")
+	}
+	return t.transport.RoundTrip(r)
+}
+
 // serveHeaders answers a remote GetBlockHeaders request from the window.
 func serveHeaders(ch *chain.Chain, req *eth.GetBlockHeadersRequest) []*types.Header {
 	var (
@@ -151,6 +163,15 @@ func run() error {
 		return err
 	}
 	setupLogging(cfg.LogLevel)
+	if cfg.P2PFixedPeers != "" {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		http.DefaultTransport = fixedBeaconTransport{
+			authority: strings.TrimPrefix(cfg.BeaconURL, "http://"),
+			transport: transport,
+		}
+		log.Info("Fixed-peer RPC profile enabled", "transactionRelay", false)
+	}
 	var traceSink *rpctrace.Sink
 	if path := os.Getenv("PULSELITE_TRACE"); path != "" {
 		traceFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -217,7 +238,7 @@ func run() error {
 		}
 	} else {
 		bootnodes := cfg.P2PBootnodes
-		if len(bootnodes) == 0 {
+		if cfg.P2PFixedPeers == "" && len(bootnodes) == 0 {
 			bootnodes = params.PulseChainBootnodes
 		}
 		genesis := core.DefaultPulseChainGenesisBlock().ToBlock()
@@ -227,6 +248,7 @@ func run() error {
 			ListenPort:   cfg.P2PPort,
 			MaxPeers:     cfg.P2PMaxPeers,
 			Bootnodes:    bootnodes,
+			FixedPeers:   cfg.P2PFixedPeers,
 			NAT:          cfg.P2PNAT,
 			NetworkID:    chainCfg.ChainID.Uint64(),
 			Chain:        chainCfg,
@@ -251,11 +273,13 @@ func run() error {
 			return common.Hash{}, false
 		}}
 		history = p2pNode
-		sendTx = func(ctx context.Context, tx *types.Transaction) error {
-			if n := p2pNode.BroadcastTx(tx); n == 0 {
-				return errors.New("no p2p peers to broadcast to")
+		if cfg.P2PFixedPeers == "" {
+			sendTx = func(ctx context.Context, tx *types.Transaction) error {
+				if n := p2pNode.BroadcastTx(tx); n == 0 {
+					return errors.New("no p2p peers to broadcast to")
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 

@@ -513,6 +513,7 @@ All flags have `PULSELITE_*` environment equivalents (see `deploy/.env`).
 | `--experimental.validator` | `false` | required for `validator` / `full` |
 | `--rpc.port` / `--rpc.corsdomain` / `--rpc.vhosts` | 8545 / `*` / `*` | public RPC (host binding: `RPC_BIND` in `.env`) |
 | `--p2p.port` / `--p2p.maxpeers` / `--p2p.nat` / `--p2p.bootnodes` | 30303 / 50 / any / PulseChain bootnodes | devp2p |
+| `--p2p.fixed-peers` | unset | RPC isolation profile with one numeric enode per line, a loopback Beacon URL, explicit data and JWT paths, and ephemeral loopback listeners. Disables peer discovery, inbound devp2p and transaction propagation. |
 | `--upstream` | *(empty)* | opt-in RPC endpoints instead of p2p |
 | `--logs.window` / `--headers.window` / `--blocks.window` | 1024 / 8192 / 128 | bodies+receipts / headers / side-chain retention |
 | `--cache.max-bytes` / `--disk.limit` / `--disk.total-limit` | rpc: `1GiB` / `3GiB` / `8GB`; validator/full: `4GiB` / `10GiB` / `25GB` | cache cap; hard limits (execution / execution+consensus), exceeding them exits non-zero. Empty env values use the mode default |

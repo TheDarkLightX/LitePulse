@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -59,11 +61,12 @@ type Config struct {
 	BeaconURL string
 	Upstreams []string
 	// devp2p (default state/history source)
-	P2PPort      int
-	P2PMaxPeers  int
-	P2PNAT       string
-	P2PBootnodes []string
-	MetricsAdr   string
+	P2PPort       int
+	P2PMaxPeers   int
+	P2PNAT        string
+	P2PBootnodes  []string
+	P2PFixedPeers string
+	MetricsAdr    string
 
 	CacheMaxBytes  uint64
 	BlocksWindow   uint64 // reorg window: side chains older than head-window are dropped
@@ -107,6 +110,7 @@ func Parse(args []string) (*Config, error) {
 		p2pPeers    = fs.Int("p2p.maxpeers", envInt("P2P_MAXPEERS", 50), "maximum devp2p peers")
 		p2pNAT      = fs.String("p2p.nat", env("P2P_NAT", "any"), "NAT port mapping: any | none | upnp | pmp | extip:<IP>")
 		p2pBoot     = fs.String("p2p.bootnodes", env("P2P_BOOTNODES", ""), "comma separated enode URLs (default: PulseChain bootnodes)")
+		fixedPeers  = fs.String("p2p.fixed-peers", env("P2P_FIXED_PEERS", ""), "read-only RPC profile using a file of numeric enodes and ephemeral loopback HTTP ports")
 		metricsAddr = fs.String("metrics.addr", env("METRICS_ADDR", "0.0.0.0:6060"), "metrics/health listen address (empty to disable)")
 		cacheMax    = fs.String("cache.max-bytes", env("CACHE_MAX_BYTES", ""), "verified trie-node/code cache size cap (default: 1GiB in rpc mode, 4GiB in validator/full)")
 		blocksWin   = fs.Uint64("blocks.window", envUint("BLOCKS_WINDOW", 128), "reorg window in blocks")
@@ -135,36 +139,37 @@ func Parse(args []string) (*Config, error) {
 		Mode:                  Mode(strings.ToLower(*mode)),
 		ExperimentalValidator: *expValidate,
 		DataDir:               *datadir,
-		RPCAddr:       *rpcAddr,
-		RPCPort:       *rpcPort,
-		RPCCors:       splitList(*rpcCors),
-		RPCVHosts:     splitList(*rpcVHosts),
-		AuthAddr:      *authAddr,
-		AuthPort:      *authPort,
-		JWTPath:       *jwt,
-		BeaconURL:     strings.TrimRight(*beacon, "/"),
-		Upstreams:     splitList(*upstreams),
-		P2PPort:       *p2pPort,
-		P2PMaxPeers:   *p2pPeers,
-		P2PNAT:        *p2pNAT,
-		P2PBootnodes:  splitList(*p2pBoot),
-		MetricsAdr:    *metricsAddr,
-		BlocksWindow:  *blocksWin,
-		LogsWindow:    *logsWin,
-		HeadersWindow: *headersWin,
-		StateWindow:   *stateWin,
-		DiskWatch:     splitList(*diskWatch),
-		DiskInterval:  *diskIvl,
-		DiskFailHard:  *diskFail,
-		ExecDeadline:  *execDl,
-		ExecMaxRounds: *execRounds,
-		BruteForceMax: *bruteMax,
-		PrefetchPar:   *prefetchPar,
-		RPCGasCap:     *gasCap,
-		RPCEVMTimeout: *evmTimeout,
-		MinerGasLimit: *minerGas,
-		MinerExtra:    *minerExtra,
-		LogLevel:      *logLevel,
+		RPCAddr:               *rpcAddr,
+		RPCPort:               *rpcPort,
+		RPCCors:               splitList(*rpcCors),
+		RPCVHosts:             splitList(*rpcVHosts),
+		AuthAddr:              *authAddr,
+		AuthPort:              *authPort,
+		JWTPath:               *jwt,
+		BeaconURL:             strings.TrimRight(*beacon, "/"),
+		Upstreams:             splitList(*upstreams),
+		P2PPort:               *p2pPort,
+		P2PMaxPeers:           *p2pPeers,
+		P2PNAT:                *p2pNAT,
+		P2PBootnodes:          splitList(*p2pBoot),
+		P2PFixedPeers:         *fixedPeers,
+		MetricsAdr:            *metricsAddr,
+		BlocksWindow:          *blocksWin,
+		LogsWindow:            *logsWin,
+		HeadersWindow:         *headersWin,
+		StateWindow:           *stateWin,
+		DiskWatch:             splitList(*diskWatch),
+		DiskInterval:          *diskIvl,
+		DiskFailHard:          *diskFail,
+		ExecDeadline:          *execDl,
+		ExecMaxRounds:         *execRounds,
+		BruteForceMax:         *bruteMax,
+		PrefetchPar:           *prefetchPar,
+		RPCGasCap:             *gasCap,
+		RPCEVMTimeout:         *evmTimeout,
+		MinerGasLimit:         *minerGas,
+		MinerExtra:            *minerExtra,
+		LogLevel:              *logLevel,
 	}
 	sizes := sizeDefaults[cfg.Mode]
 	if sizes == (diskSizes{}) {
@@ -217,6 +222,30 @@ func (c *Config) Validate() error {
 	if c.ExecMaxRounds < 2 {
 		return errors.New("exec.max-rounds must be at least 2")
 	}
+	if c.P2PFixedPeers != "" {
+		return c.configureFixedPeers()
+	}
+	return nil
+}
+
+func (c *Config) configureFixedPeers() error {
+	if c.Mode != ModeRPC || len(c.Upstreams) != 0 || len(c.P2PBootnodes) != 0 {
+		return errors.New("p2p.fixed-peers requires rpc mode with no upstreams or bootnodes")
+	}
+	if c.DataDir == "" || c.DataDir == "/blockchain/execution" || c.JWTPath == "" || c.JWTPath == "/blockchain/jwt.hex" {
+		return errors.New("p2p.fixed-peers requires private datadir and authrpc.jwtsecret paths")
+	}
+	beacon, err := url.Parse(c.BeaconURL)
+	if err != nil || beacon.Scheme != "http" || beacon.User != nil || beacon.Path != "" || beacon.RawQuery != "" || beacon.ForceQuery || beacon.Fragment != "" {
+		return errors.New("p2p.fixed-peers requires a numeric loopback HTTP Beacon URL")
+	}
+	endpoint, err := netip.ParseAddrPort(beacon.Host)
+	if err != nil || !endpoint.Addr().IsLoopback() || endpoint.Addr().Zone() != "" || endpoint.Port() == 0 {
+		return errors.New("p2p.fixed-peers requires a numeric loopback Beacon IP and port")
+	}
+	c.RPCAddr, c.AuthAddr = "127.0.0.1", "127.0.0.1"
+	c.RPCPort, c.AuthPort = 0, 0
+	c.MetricsAdr = "127.0.0.1:0"
 	return nil
 }
 
