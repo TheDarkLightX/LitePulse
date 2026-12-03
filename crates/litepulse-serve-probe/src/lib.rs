@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub use litepulse::serve::{BODY_LIMIT, HEADER_DEADLINE, HEADER_LIMIT};
 #[cfg(feature = "verified-warm")]
 use litepulse_exec_probe::WarmFixture;
 use serde_json::{Value, json};
@@ -9,15 +10,10 @@ use std::{
     fs::File,
     io::{self, BufReader},
     net::SocketAddr,
-    time::Duration,
 };
 
-// Match the vendored Go RPC's default HTTP body cap and the public batch cap.
-pub const BODY_LIMIT: usize = 5 * 1024 * 1024;
+// Public batch cap in pulselite/cmd/pulselite/main.go, SetBatchLimits.
 pub const BATCH_LIMIT: usize = 100;
-// Match the incumbent's HTTP listener header deadline and Go's header cap.
-pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
-pub const HEADER_LIMIT: usize = 1024 * 1024;
 pub const SERVER_TIME: &str = "x-litepulse-serve-ns";
 pub const CONNECTION_ID: &str = "x-litepulse-connection";
 pub const ALLOC_COUNT: &str = "x-litepulse-alloc-count";
