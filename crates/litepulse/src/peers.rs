@@ -1,0 +1,1436 @@
+//! Authenticated sessions to explicitly configured PulseChain peers.
+
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    fmt, fs,
+    io::{self, Read, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use litepulse_verify::consensus::Verified;
+use litepulse_wire::{
+    chain::Head,
+    discovery::{node_id, public_key},
+    messages::{Eth, Hash, Snap},
+    session::{
+        self, EthVersion, Exchange, MAX_OUTBOUND, NODE_TIMEOUT, RANGE_TIMEOUT, RequestTiming,
+        Session, SnapExchange, TransactionPacket,
+    },
+};
+use rand_core::{OsRng, RngCore};
+
+use crate::{
+    disk,
+    schedule::{Delays, attempt_deadline},
+    submit::AdmittedTransaction,
+};
+
+const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+// go-pulse SNAP handler softResponseLimit and maxCodeLookups. The wire
+// client separately checks the negotiated 10 MiB message ceiling.
+const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
+const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
+// pulselite/internal/p2pnet/node.go:1243–1255 caps successful writes at eight.
+const MAX_TRANSACTION_RECIPIENTS: usize = 8;
+// Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
+const MAX_REMEMBERED_PEERS: usize = 16;
+// An enode has 64 uncompressed coordinate bytes in hex, an IP socket
+// address, and optionally the 16-bit discovery port. Bound even an IPv6
+// address with a numeric interface index, embedded IPv4 and a CRLF ending.
+const MAX_REMEMBERED_LINE: usize = "enode://".len()
+    + 2 * (2 * size_of::<Hash>())
+    + "@".len()
+    + "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%4294967295]:65535".len()
+    + "?discport=65535\r\n".len();
+const MAX_REMEMBERED_BYTES: usize = MAX_REMEMBERED_PEERS * MAX_REMEMBERED_LINE;
+
+// SEC1 scalar encoded as two hexadecimal digits per byte.
+const NODE_KEY_BYTES: u64 = 2 * size_of::<Hash>() as u64;
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(io::Error),
+    Disk(disk::Error),
+    InvalidPeer(usize),
+    NoPeers,
+    TooManyPeers,
+    InvalidKey,
+    Random(rand_core::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Disk(error) => error.fmt(f),
+            Self::InvalidPeer(line) => write!(f, "invalid enode on peer list line {line}"),
+            Self::NoPeers => f.write_str("no configured peers"),
+            Self::TooManyPeers => write!(f, "peer list exceeds {MAX_OUTBOUND} node identities"),
+            Self::InvalidKey => f.write_str("invalid secp256k1 node key"),
+            Self::Random(error) => write!(f, "could not generate node key: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<io::Error> for ConfigError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<disk::Error> for ConfigError {
+    fn from(error: disk::Error) -> Self {
+        Self::Disk(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum PoolError<E> {
+    NoHead,
+    Closed,
+    Busy,
+    Poisoned,
+    InvalidRequest,
+    InvalidSnap(SnapRefusal),
+    Persistence(PersistenceError),
+    Deadline(Vec<Attempt<E>>),
+    Exhausted(Vec<Attempt<E>>),
+}
+
+impl<E> fmt::Display for PoolError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoHead => f.write_str("no consensus head for the peer handshake"),
+            Self::Closed => f.write_str("peer pool closed"),
+            Self::Busy => f.write_str("eligible peer sessions are busy"),
+            Self::Poisoned => f.write_str("peer pool state unavailable"),
+            Self::InvalidRequest => f.write_str("unsupported ETH request"),
+            Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
+            Self::Persistence(error) => error.fmt(f),
+            Self::Deadline(attempts) => {
+                write!(f, "peer deadline elapsed after {} attempts", attempts.len())
+            }
+            Self::Exhausted(attempts) => write!(
+                f,
+                "no verified peer answer after {} attempts",
+                attempts.len()
+            ),
+        }
+    }
+}
+
+impl<E: fmt::Debug> std::error::Error for PoolError<E> {}
+
+#[derive(Debug)]
+pub enum PersistenceError {
+    Io(io::Error),
+    Disk(disk::Error),
+    LockUnavailable,
+}
+
+impl fmt::Display for PersistenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "remembered peers: {error}"),
+            Self::Disk(error) => error.fmt(f),
+            Self::LockUnavailable => f.write_str("remembered peers unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for PersistenceError {}
+
+#[derive(Debug)]
+pub enum BroadcastError {
+    Closed,
+    Deadline,
+    Unavailable,
+    NoPeers,
+    Wire(session::Error),
+}
+
+impl fmt::Display for BroadcastError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("peer pool closed"),
+            Self::Deadline => f.write_str("transaction broadcast deadline elapsed"),
+            Self::Unavailable => f.write_str("peer pool state unavailable"),
+            Self::NoPeers => f.write_str("no p2p peers to broadcast to"),
+            Self::Wire(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BroadcastError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for PersistenceError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<disk::Error> for PersistenceError {
+    fn from(error: disk::Error) -> Self {
+        Self::Disk(error)
+    }
+}
+
+#[derive(Debug)]
+pub struct Attempt<E> {
+    pub endpoint: SocketAddr,
+    pub failure: AttemptError<E>,
+}
+
+#[derive(Debug)]
+pub enum AttemptError<E> {
+    Wire(session::Error),
+    Empty,
+    MissingReply(u64),
+    Invalid(E),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapRefusal {
+    Empty,
+    UnsupportedRequest(u64),
+    DuplicateId(u64),
+    NotSingleKey(u64),
+    CodeLookupLimit(u64),
+    ResponseBudget(u64),
+}
+
+/// Request-scoped SNAP telemetry, including failed attempts. A wave starts
+/// when an authenticated session attempts the batch. Message and byte counts
+/// cover fully observed frames, including replies later refused by validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WaveCounts {
+    pub waves: usize,
+    pub messages_sent: usize,
+    pub messages_completed: usize,
+    /// RLPx frame bytes, including framing, padding and tags.
+    pub bytes_sent: usize,
+    pub bytes_received: usize,
+    /// Uncompressed RLP payload bytes, comparable with the incumbent trace.
+    pub payload_bytes_sent: usize,
+    pub payload_bytes_received: usize,
+}
+
+impl WaveCounts {
+    fn record_wave(&mut self, entries: &[SnapExchange<'_>]) {
+        self.waves = self.waves.saturating_add(1);
+        for entry in entries {
+            if let Some(sent) = entry.timing.sent {
+                self.messages_sent = self.messages_sent.saturating_add(1);
+                self.bytes_sent = self.bytes_sent.saturating_add(sent.wire);
+                self.payload_bytes_sent = self.payload_bytes_sent.saturating_add(sent.raw);
+            }
+            if let Some(received) = entry.timing.received {
+                self.bytes_received = self.bytes_received.saturating_add(received.wire);
+                self.payload_bytes_received =
+                    self.payload_bytes_received.saturating_add(received.raw);
+            }
+            if entry.response.is_some() {
+                self.messages_completed = self.messages_completed.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerStatus {
+    pub configured: usize,
+    pub eth: usize,
+    pub snap: usize,
+    pub closed: bool,
+}
+
+#[derive(Clone)]
+struct Enode {
+    endpoint: SocketAddr,
+    key: PublicKey,
+}
+
+#[derive(Default)]
+struct Slot {
+    session: Option<Session>,
+    eth_delays: Delays,
+    snap_delays: Delays,
+}
+
+impl Slot {
+    fn take_session(&mut self) -> Option<Session> {
+        self.eth_delays = Delays::default();
+        self.snap_delays = Delays::default();
+        self.session.take()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Eth,
+    Snap { bootstrap_timeout: Duration },
+}
+
+impl Protocol {
+    fn score(self, slot: &Slot) -> ((bool, Duration), (bool, Duration)) {
+        let eth = slot.eth_delays.preference();
+        match self {
+            Self::Eth => (eth, eth),
+            // An ETH sample breaks ties until this connection verifies a wave.
+            Self::Snap { .. } => (slot.snap_delays.preference(), eth),
+        }
+    }
+
+    fn delays(self, slot: &mut Slot) -> (&mut Delays, Duration) {
+        match self {
+            Self::Eth => (&mut slot.eth_delays, RANGE_TIMEOUT),
+            Self::Snap { bootstrap_timeout } => (&mut slot.snap_delays, bootstrap_timeout),
+        }
+    }
+}
+
+struct Peer {
+    address: Enode,
+    slot: Mutex<Slot>,
+    connected: AtomicBool,
+}
+
+#[derive(Default)]
+struct Control {
+    head: Option<Head>,
+    shutdown: Option<Instant>,
+}
+
+/// Each configured node identity owns one session slot. Independent callers
+/// can use independent peers, with a busy slot skipped without a lock wait.
+pub struct PeerPool {
+    secret: SecretKey,
+    peers: Vec<Peer>,
+    control: RwLock<Control>,
+    bootstrapped: AtomicBool,
+    remembered: Option<RememberedPeers>,
+}
+
+impl PeerPool {
+    pub fn new(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+    ) -> Result<Self, ConfigError> {
+        Self::with_remembered(peers_file, key_path, None)
+    }
+
+    /// A missing remembered list is an empty list. Fixed addresses take
+    /// precedence when the same identity appears in both lists.
+    pub fn with_remembered(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        remembered: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        Self::open(peers_file.as_ref(), key_path.as_ref(), remembered, None)
+    }
+
+    /// Use the guard for both persistent artifacts and their staging files.
+    pub fn with_disk_guard(
+        peers_file: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        remembered: Option<&Path>,
+        guard: Arc<disk::DiskGuard>,
+    ) -> Result<Self, ConfigError> {
+        Self::open(
+            peers_file.as_ref(),
+            key_path.as_ref(),
+            remembered,
+            Some(guard),
+        )
+    }
+
+    fn open(
+        peers_file: &Path,
+        key_path: &Path,
+        remembered: Option<&Path>,
+        guard: Option<Arc<disk::DiskGuard>>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(guard) = guard.as_ref() {
+            guard.check()?;
+            guard.owns(key_path)?;
+            if let Some(path) = remembered {
+                guard.owns(path)?;
+            }
+        }
+        let fixed = fs::read_to_string(peers_file)?;
+        let remembered = remembered
+            .map(|path| RememberedPeers::load(path, guard.clone()))
+            .transpose()?;
+        let mut ids = HashSet::new();
+        let mut peers = Vec::new();
+        read_peers(&fixed, &mut ids, &mut peers)?;
+        if let Some(book) = remembered.as_ref() {
+            let state = book
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("remembered peers unavailable"))?;
+            for address in &state.nodes {
+                if peers.len() == MAX_OUTBOUND {
+                    break;
+                }
+                add_peer(address.clone(), &mut ids, &mut peers)?;
+            }
+        }
+        if peers.is_empty() {
+            return Err(ConfigError::NoPeers);
+        }
+        Ok(Self {
+            secret: load_key_with_guard(key_path, guard.as_deref())?,
+            peers,
+            control: RwLock::default(),
+            bootstrapped: AtomicBool::new(false),
+            remembered,
+        })
+    }
+
+    /// The beacon-named metadata seeds ETH Status on future dials.
+    pub fn set_head(&self, head: Head) -> Result<(), PoolError<Infallible>> {
+        let mut control = self.control.write().map_err(|_| PoolError::Poisoned)?;
+        if control.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        control.head = Some(head);
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<PeerStatus, PoolError<Infallible>> {
+        let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+        let connected = self
+            .peers
+            .iter()
+            .filter(|peer| peer.connected.load(Ordering::Relaxed))
+            .count();
+        Ok(PeerStatus {
+            configured: self.peers.len(),
+            eth: connected,
+            snap: connected,
+            closed: control.shutdown.is_some(),
+        })
+    }
+
+    /// Publish an admitted transaction to connected, idle ETH sessions.
+    /// The returned count is the number of complete frame writes.
+    pub(crate) fn broadcast(
+        &self,
+        transaction: &AdmittedTransaction<'_>,
+        deadline: Instant,
+    ) -> Result<usize, BroadcastError> {
+        let open = self
+            .control
+            .read()
+            .map_err(|_| BroadcastError::Unavailable)?;
+        if open.shutdown.is_some() {
+            return Err(BroadcastError::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(BroadcastError::Deadline);
+        }
+        let mut eligible = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            if let Ok(slot) = peer.slot.try_lock()
+                && slot.session.is_some()
+            {
+                eligible.push((slot.eth_delays.preference(), peer));
+            }
+        }
+        drop(open);
+        if eligible.is_empty() {
+            return Err(BroadcastError::NoPeers);
+        }
+        eligible.sort_by_key(|(delay, _)| *delay);
+        let count = u32::try_from(eligible.len()).map_err(|_| BroadcastError::Unavailable)?;
+        let packet =
+            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Wire)?;
+        relay_transaction(
+            eligible.into_iter().zip((1..=count).rev()),
+            |((_, peer), remaining)| self.write_transaction(peer, &packet, deadline, remaining),
+        )
+    }
+
+    fn write_transaction(
+        &self,
+        peer: &Peer,
+        packet: &TransactionPacket,
+        deadline: Instant,
+        remaining: u32,
+    ) -> Result<bool, BroadcastError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(BroadcastError::Deadline);
+        }
+        let control = self
+            .control
+            .read()
+            .map_err(|_| BroadcastError::Unavailable)?;
+        if control.shutdown.is_some() {
+            return Err(BroadcastError::Closed);
+        }
+        let Ok(mut slot) = peer.slot.try_lock() else {
+            return Ok(false);
+        };
+        drop(control);
+        let Some(session) = slot.session.as_mut() else {
+            return Ok(false);
+        };
+        let until = attempt_deadline(now, deadline, remaining);
+        let sent = session.send_transaction(packet, until).is_ok();
+        if !sent {
+            // A partial frame leaves the encrypted egress unusable.
+            drop(slot.take_session());
+            peer.connected.store(false, Ordering::Relaxed);
+        }
+        if let Ok(control) = self.control.read() {
+            if let Some(shutdown) = control.shutdown {
+                drop(control);
+                close(peer, &mut slot, shutdown);
+            } else {
+                // Release the slot before handing shutdown the control lock.
+                drop(slot);
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Send one ETH request to each needed candidate. Only a caller-verified
+    /// answer contributes a delay sample. The first query probes the fixed
+    /// candidates once so subsequent requests can start with a measured peer.
+    pub fn eth<T, E>(
+        &self,
+        request: &Eth<'_>,
+        deadline: Instant,
+        mut verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        if !matches!(
+            request,
+            Eth::GetBlockHeaders { .. } | Eth::GetBlockBodies { .. } | Eth::GetReceipts { .. }
+        ) {
+            return Err(PoolError::InvalidRequest);
+        }
+        self.exchange(Protocol::Eth, deadline, |session, until| {
+            let version = session.eth_version();
+            let mut timing = RequestTiming::default();
+            let response = session
+                .request_eth(request, until, &mut timing)
+                .map_err(AttemptError::Wire)?;
+            if response.empty {
+                return Err(AttemptError::Empty);
+            }
+            let value = verify(version, &response.payload).map_err(AttemptError::Invalid)?;
+            Ok((value, timing.elapsed))
+        })
+        .map(|(value, _)| value)
+    }
+
+    /// Exchange one dependency-free wave on one session per attempt. The
+    /// verifier sees fully decoded replies in request order, including empty
+    /// ranges, and decides whether their proofs justify the requested reads.
+    pub fn snap<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        self.snap_from(requests, deadline, counts, verify)
+            .map(|(value, _)| value)
+    }
+
+    /// Use a kernel proof result from this wave to remember its serving peer.
+    /// The verifier must check the packets from this attempt under the
+    /// requested root. ETH and generic SNAP exchanges have no such effect.
+    pub fn snap_verified<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<Verified<T>, E>,
+    ) -> Result<Verified<T>, PoolError<E>> {
+        let (value, peer) = self.snap_from(requests, deadline, counts, verify)?;
+        if let Some(book) = self.remembered.as_ref() {
+            book.record(&peer.address).map_err(PoolError::Persistence)?;
+        }
+        Ok(value)
+    }
+
+    fn snap_from<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    ) -> Result<(T, &Peer), PoolError<E>> {
+        let bootstrap_timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
+        self.exchange(
+            Protocol::Snap { bootstrap_timeout },
+            deadline,
+            |session, until| {
+                let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
+                let started = Instant::now();
+                let exchanged = session.exchange_snap_batch(&mut entries, until);
+                let elapsed = started.elapsed();
+                counts.record_wave(&entries);
+                exchanged.map_err(AttemptError::Wire)?;
+                let replies = snap_replies(&entries)?;
+                let value = verify(&replies).map_err(AttemptError::Invalid)?;
+                Ok((value, elapsed))
+            },
+        )
+    }
+
+    fn exchange<T, E>(
+        &self,
+        protocol: Protocol,
+        deadline: Instant,
+        mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
+    ) -> Result<(T, &Peer), PoolError<E>> {
+        let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+        control.head::<E>()?;
+        if Instant::now() >= deadline {
+            return Err(PoolError::Deadline(Vec::new()));
+        }
+        let mut eligible = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            match peer.slot.try_lock() {
+                Ok(slot) => eligible.push((protocol.score(&slot), peer)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            }
+        }
+        drop(control);
+        eligible.sort_by_key(|(preference, _)| *preference);
+        if eligible.is_empty() {
+            return Err(PoolError::Busy);
+        }
+        let bootstrap =
+            matches!(protocol, Protocol::Eth) && !self.bootstrapped.swap(true, Ordering::Relaxed);
+        let mut verified = None;
+        let mut failures = Vec::new();
+        let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
+        for ((_, peer), untried) in eligible.into_iter().zip((1..=count).rev()) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            let head = control.head::<E>()?;
+            let mut slot = match peer.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            };
+            drop(control);
+            let until = attempt_deadline(now, deadline, untried);
+            let answer = self.attempt(peer, &mut slot, head, protocol, until, &mut exchange);
+            let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
+            if let Some(shutdown) = control.shutdown {
+                drop(control);
+                close(peer, &mut slot, shutdown);
+                return Err(PoolError::Closed);
+            }
+            // Release the slot before handing shutdown the control lock.
+            drop(slot);
+            drop(control);
+            match answer {
+                Ok(answer) if !bootstrap => return Ok((answer, peer)),
+                Ok(answer) => {
+                    if verified.is_none() {
+                        verified = Some((answer, peer));
+                    }
+                }
+                Err(failure) => failures.push(Attempt {
+                    endpoint: peer.address.endpoint,
+                    failure,
+                }),
+            }
+        }
+        if let Some(answer) = verified {
+            Ok(answer)
+        } else if Instant::now() >= deadline {
+            Err(PoolError::Deadline(failures))
+        } else if failures.is_empty() {
+            Err(PoolError::Busy)
+        } else {
+            Err(PoolError::Exhausted(failures))
+        }
+    }
+
+    fn attempt<T, E>(
+        &self,
+        peer: &Peer,
+        slot: &mut Slot,
+        head: Head,
+        protocol: Protocol,
+        deadline: Instant,
+        exchange: &mut impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
+    ) -> Result<T, AttemptError<E>> {
+        if slot.session.is_none() {
+            let session = Session::connect(
+                peer.address.endpoint,
+                &self.secret,
+                &peer.address.key,
+                CLIENT_NAME,
+                head,
+                deadline,
+                &mut Exchange::default(),
+            )
+            .map_err(AttemptError::Wire)?;
+            if !session.supports_snap() {
+                let _ = session.close(deadline);
+                return Err(AttemptError::Wire(session::Error::NoSnap));
+            }
+            slot.session = Some(session);
+            peer.connected.store(true, Ordering::Relaxed);
+        }
+
+        let (delays, bootstrap_timeout) = protocol.delays(slot);
+        let until = delays.response_deadline(Instant::now(), deadline, bootstrap_timeout);
+        let session = slot
+            .session
+            .as_mut()
+            .ok_or_else(|| AttemptError::Wire(session::Error::Disconnected(None)))?;
+        match exchange(session, until) {
+            Ok((value, elapsed)) => {
+                protocol.delays(slot).0.record(elapsed);
+                Ok(value)
+            }
+            Err(AttemptError::Empty) => Err(AttemptError::Empty),
+            Err(error) => {
+                drop(slot.take_session());
+                peer.connected.store(false, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+
+    /// Refuse new queries and close idle sessions. A busy query closes its
+    /// own session on return from the bounded exchange.
+    pub fn shutdown(&self, deadline: Instant) -> Result<(), PoolError<Infallible>> {
+        self.control
+            .write()
+            .map_err(|_| PoolError::Poisoned)?
+            .shutdown = Some(deadline);
+        let mut busy = false;
+        for peer in &self.peers {
+            match peer.slot.try_lock() {
+                Ok(mut slot) => close(peer, &mut slot, deadline),
+                Err(TryLockError::WouldBlock) => busy = true,
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            }
+        }
+        if busy { Err(PoolError::Busy) } else { Ok(()) }
+    }
+}
+
+fn relay_transaction<T>(
+    peers: impl IntoIterator<Item = T>,
+    mut publish: impl FnMut(T) -> Result<bool, BroadcastError>,
+) -> Result<usize, BroadcastError> {
+    let mut sent = 0;
+    for peer in peers {
+        match publish(peer) {
+            Ok(true) => sent += 1,
+            Ok(false) => {}
+            Err(error) => return if sent == 0 { Err(error) } else { Ok(sent) },
+        }
+        if sent == MAX_TRANSACTION_RECIPIENTS {
+            return Ok(sent);
+        }
+    }
+    if sent == 0 {
+        Err(BroadcastError::NoPeers)
+    } else {
+        Ok(sent)
+    }
+}
+
+impl Control {
+    fn head<E>(&self) -> Result<Head, PoolError<E>> {
+        if self.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        self.head.ok_or(PoolError::NoHead)
+    }
+}
+
+fn check_snap_requests(requests: &[Snap<'_>]) -> Result<Duration, SnapRefusal> {
+    if requests.is_empty() {
+        return Err(SnapRefusal::Empty);
+    }
+    let mut ids = HashSet::new();
+    let mut timeout = RANGE_TIMEOUT;
+    for request in requests {
+        let id = request.request_id();
+        if !ids.insert(id) {
+            return Err(SnapRefusal::DuplicateId(id));
+        }
+        let bytes = match request {
+            Snap::GetAccountRange {
+                origin,
+                limit,
+                bytes,
+                ..
+            } => {
+                if origin != limit {
+                    return Err(SnapRefusal::NotSingleKey(id));
+                }
+                *bytes
+            }
+            Snap::GetStorageRanges {
+                accounts,
+                origin,
+                limit,
+                bytes,
+                ..
+            } => {
+                if accounts.len() != 1 || origin.len() != size_of::<Hash>() || origin != limit {
+                    return Err(SnapRefusal::NotSingleKey(id));
+                }
+                *bytes
+            }
+            Snap::GetByteCodes { hashes, bytes, .. } => {
+                if !(1..=SNAP_CODE_LOOKUP_LIMIT).contains(&hashes.len()) {
+                    return Err(SnapRefusal::CodeLookupLimit(id));
+                }
+                timeout = timeout.max(NODE_TIMEOUT);
+                *bytes
+            }
+            _ => return Err(SnapRefusal::UnsupportedRequest(request.code())),
+        };
+        if !(1..=SNAP_RESPONSE_LIMIT).contains(&bytes) {
+            return Err(SnapRefusal::ResponseBudget(id));
+        }
+    }
+    Ok(timeout)
+}
+
+fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>, AttemptError<E>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let response = entry
+                .response
+                .as_ref()
+                .ok_or_else(|| AttemptError::MissingReply(entry.request.request_id()))?;
+            // The session matched the negotiated code and request ID before storing
+            // the response. The SNAP response code follows its request code.
+            Snap::decode(entry.request.code() + 1, &response.payload)
+                .map_err(|error| AttemptError::Wire(error.into()))
+        })
+        .collect()
+}
+
+fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
+    peer.connected.store(false, Ordering::Relaxed);
+    if let Some(session) = slot.take_session() {
+        let _ = session.close(deadline);
+    }
+}
+
+#[derive(Default)]
+struct RememberedState {
+    nodes: Vec<Enode>,
+    needs_sync: bool,
+}
+
+struct RememberedPeers {
+    path: PathBuf,
+    state: Mutex<RememberedState>,
+    guard: Option<Arc<disk::DiskGuard>>,
+}
+
+impl RememberedPeers {
+    fn load(path: &Path, guard: Option<Arc<disk::DiskGuard>>) -> io::Result<Self> {
+        let nodes = match fs::symlink_metadata(path) {
+            Ok(info) if info.is_file() => {
+                let mut bytes = Vec::new();
+                fs::File::open(path)?
+                    .take((MAX_REMEMBERED_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_REMEMBERED_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "remembered-peer file exceeds the enode list bound",
+                    ));
+                }
+                let mut ids = HashSet::new();
+                // Ignore invalid records as the incumbent does. Treat each
+                // restored address as a dial hint until an exchange succeeds.
+                bytes
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| std::str::from_utf8(line).ok())
+                    .filter_map(|line| parse_enode(line.trim()))
+                    .filter(|peer| ids.insert(node_id(&peer.key)))
+                    .take(MAX_REMEMBERED_PEERS)
+                    .collect()
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "remembered-peer path is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            state: Mutex::new(RememberedState {
+                nodes,
+                needs_sync: false,
+            }),
+            guard,
+        })
+    }
+
+    fn record(&self, address: &Enode) -> Result<(), PersistenceError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PersistenceError::LockUnavailable)?;
+        let id = node_id(&address.key);
+        let index = state.nodes.iter().position(|peer| node_id(&peer.key) == id);
+        let unchanged = index
+            .and_then(|index| state.nodes.get(index))
+            .is_some_and(|peer| peer.endpoint == address.endpoint);
+        if !unchanged {
+            let mut next = state.nodes.clone();
+            if let Some(existing) = index.and_then(|index| next.get_mut(index)) {
+                *existing = address.clone();
+            } else {
+                next.insert(0, address.clone());
+                next.truncate(MAX_REMEMBERED_PEERS);
+            }
+            let bytes = encode_peers(&next)?;
+            let publish = || replace_peer_file(&self.path, &bytes);
+            if let Some(guard) = self.guard.as_ref() {
+                guard.write(&self.path, bytes.len() as u64, publish)?;
+            } else {
+                publish()?;
+            }
+            // Commit the in-memory list at rename. A failed directory sync
+            // reports uncertain durability and can be retried without another
+            // update or ignoring the already published file.
+            state.nodes = next;
+            state.needs_sync = true;
+        }
+        if state.needs_sync {
+            sync_parent(&self.path)?;
+            state.needs_sync = false;
+        }
+        Ok(())
+    }
+}
+
+fn encode_peers(peers: &[Enode]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for peer in peers {
+        let public = peer.key.to_encoded_point(false);
+        let coordinates = public
+            .as_bytes()
+            .get(1..)
+            .ok_or_else(|| io::Error::other("cannot obtain enode coordinates"))?;
+        writeln!(
+            &mut bytes,
+            "enode://{}@{}",
+            hex::encode(coordinates),
+            peer.endpoint
+        )?;
+    }
+    if bytes.len() > MAX_REMEMBERED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "remembered-peer file exceeds the enode list bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn replace_peer_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = containing_directory(path);
+    fs::create_dir_all(parent)?;
+    let mut staged = path.as_os_str().to_os_string();
+    staged.push(".tmp");
+    let staged = Path::new(&staged);
+    // Only this one pathname is used for staging. A crash may have left it
+    // behind; removal here leaves the previously published list intact.
+    match fs::remove_file(staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = private_new_file(staged)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    fs::File::open(containing_directory(path))?.sync_all()
+}
+
+fn private_new_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn read_peers(
+    text: &str,
+    ids: &mut HashSet<Hash>,
+    peers: &mut Vec<Peer>,
+) -> Result<(), ConfigError> {
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let address = parse_enode(line).ok_or(ConfigError::InvalidPeer(index + 1))?;
+        add_peer(address, ids, peers)?;
+    }
+    Ok(())
+}
+
+fn add_peer(
+    address: Enode,
+    ids: &mut HashSet<Hash>,
+    peers: &mut Vec<Peer>,
+) -> Result<(), ConfigError> {
+    if ids.insert(node_id(&address.key)) {
+        if peers.len() == MAX_OUTBOUND {
+            return Err(ConfigError::TooManyPeers);
+        }
+        peers.push(Peer {
+            address,
+            slot: Mutex::default(),
+            connected: AtomicBool::new(false),
+        });
+    }
+    Ok(())
+}
+
+fn parse_enode(line: &str) -> Option<Enode> {
+    let (key, address) = line.strip_prefix("enode://")?.split_once('@')?;
+    let mut coordinates = [0; 64]; // Enode uses both secp256k1 coordinates, 32 bytes each.
+    hex::decode_to_slice(key, &mut coordinates).ok()?;
+    let key = public_key(coordinates).ok()?;
+    // The optional UDP discovery port does not affect our static TCP dial.
+    let address = match address.split_once("?discport=") {
+        Some((address, udp)) => {
+            udp.parse::<u16>().ok()?;
+            address
+        }
+        None => address,
+    };
+    let endpoint: SocketAddr = address.parse().ok()?;
+    (endpoint.port() != 0).then_some(Enode { endpoint, key })
+}
+
+fn read_key(path: &Path) -> Result<SecretKey, ConfigError> {
+    let encoded = fs::read_to_string(path)?;
+    let encoded = encoded.trim();
+    let mut bytes = [0; 32]; // secp256k1 scalar width in bytes.
+    hex::decode_to_slice(encoded.strip_prefix("0x").unwrap_or(encoded), &mut bytes)
+        .map_err(|_| ConfigError::InvalidKey)?;
+    SecretKey::from_slice(&bytes).map_err(|_| ConfigError::InvalidKey)
+}
+
+fn load_key_with_guard(
+    path: &Path,
+    guard: Option<&disk::DiskGuard>,
+) -> Result<SecretKey, ConfigError> {
+    match read_key(path) {
+        Ok(key) => return Ok(key),
+        Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let key = loop {
+        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(ConfigError::Random)?;
+        if let Ok(key) = SecretKey::from_slice(&bytes) {
+            break key;
+        }
+    };
+    let publish = || publish_key(path, &key);
+    let published = if let Some(guard) = guard {
+        // The key and staging pathname can coexist during hard-link publish.
+        guard.write(path, NODE_KEY_BYTES + NODE_KEY_BYTES, publish)?
+    } else {
+        publish()?
+    };
+    if published { Ok(key) } else { read_key(path) }
+}
+
+fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
+    fs::create_dir_all(containing_directory(path))?;
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp-");
+    temp.push(hex::encode(node_id(&key.public_key())));
+    let temp = Path::new(&temp);
+    let mut file = private_new_file(temp)?;
+    // Link the fully written key without replacing one published by another
+    // process while this process was generating it.
+    let saved = file
+        .write_all(hex::encode(key.to_bytes()).as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(temp, path));
+    drop(file);
+    fs::remove_file(temp)?;
+    let published = match saved {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    sync_parent(path)?;
+    Ok(published)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use litepulse_wire::{MessageSize, session::Response};
+    use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn transaction_broadcast_caps_successes_and_skips_failed_writes() {
+        let mut attempted = Vec::new();
+        let candidates = 0..=(2 * MAX_TRANSACTION_RECIPIENTS);
+        let sent = relay_transaction(candidates, |peer| {
+            attempted.push(peer);
+            Ok(peer % 2 == 1)
+        })
+        .unwrap();
+        assert_eq!(sent, MAX_TRANSACTION_RECIPIENTS);
+        assert_eq!(
+            attempted,
+            (0..2 * MAX_TRANSACTION_RECIPIENTS).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            relay_transaction([0, 1], |_| Ok(false)),
+            Err(BroadcastError::NoPeers)
+        ));
+    }
+
+    #[test]
+    fn transaction_broadcast_preserves_partial_success_on_shutdown() {
+        let sent = relay_transaction(
+            [Ok(false), Ok(true), Err(BroadcastError::Closed)],
+            |outcome| outcome,
+        )
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert!(matches!(
+            relay_transaction([Err(BroadcastError::Deadline)], |outcome| outcome),
+            Err(BroadcastError::Deadline)
+        ));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("litepulse-peer-test-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_enode() -> String {
+        let key = SecretKey::from_slice(&[1; 32]).unwrap().public_key();
+        let point = key.to_encoded_point(false);
+        hex::encode(&point.as_bytes()[1..])
+    }
+
+    #[test]
+    fn fixed_and_remembered_endpoints_share_one_slot_per_identity() {
+        let tmp = TempDir::new();
+        let fixed = tmp.0.join("fixed");
+        let remembered = tmp.0.join("remembered");
+        let key = tmp.0.join("nodekey");
+        let enode = fixture_enode();
+        fs::write(
+            &fixed,
+            format!("# fixed\nenode://{enode}@[::1]:30303?discport=0\n"),
+        )
+        .unwrap();
+        fs::write(&remembered, format!("enode://{enode}@127.0.0.1:30304\n")).unwrap();
+        let a = PeerPool::with_remembered(&fixed, &key, Some(&remembered)).unwrap();
+        let b = PeerPool::new(&fixed, &key).unwrap();
+        assert_eq!(a.status().unwrap().configured, 1);
+        assert_eq!(a.peers[0].address.endpoint, "[::1]:30303".parse().unwrap());
+        assert_eq!(a.secret.public_key(), b.secret.public_key());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_requires_head_and_shutdown_refuses_new_work() {
+        let tmp = TempDir::new();
+        let peers = tmp.0.join("peers");
+        fs::write(
+            &peers,
+            format!("enode://{}@127.0.0.1:30303\n", fixture_enode()),
+        )
+        .unwrap();
+        let pool = PeerPool::new(&peers, tmp.0.join("nodekey")).unwrap();
+        let deadline = Instant::now();
+        let request = Eth::GetBlockBodies {
+            id: 1,
+            hashes: Vec::new(),
+        };
+        let verify = |_, _: &[u8]| Ok::<_, Infallible>(());
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::NoHead)
+        ));
+        pool.set_head(Head {
+            number: 0,
+            timestamp: 0,
+            hash: litepulse_wire::chain::GENESIS,
+        })
+        .unwrap();
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::Deadline(attempts)) if attempts.is_empty()
+        ));
+        pool.shutdown(deadline).unwrap();
+        assert!(matches!(
+            pool.eth(&request, deadline, verify),
+            Err(PoolError::Closed)
+        ));
+        assert!(pool.status().unwrap().closed);
+    }
+
+    #[test]
+    fn simultaneous_creators_use_the_same_complete_node_key() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("nodekey");
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| load_key_with_guard(&path, None).unwrap().public_key());
+            let second = scope.spawn(|| load_key_with_guard(&path, None).unwrap().public_key());
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert_eq!(first, read_key(&path).unwrap().public_key());
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    fn remembered_enode(seed: u8, port: u16) -> Enode {
+        Enode {
+            key: SecretKey::from_slice(&[seed; 32]).unwrap().public_key(),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+        }
+    }
+
+    #[test]
+    fn remembered_peers_restart_with_a_bounded_unique_order() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("good-peers.txt");
+        let book = RememberedPeers::load(&path, None).unwrap();
+        let last = u8::try_from(MAX_REMEMBERED_PEERS + 1).unwrap();
+        for seed in 1..=last {
+            book.record(&remembered_enode(seed, 30303)).unwrap();
+        }
+        let recovered = RememberedPeers::load(&path, None).unwrap();
+        {
+            let state = recovered.state.lock().unwrap();
+            assert_eq!(state.nodes.len(), MAX_REMEMBERED_PEERS);
+            assert_eq!(state.nodes[0].key, remembered_enode(last, 30303).key);
+            assert_eq!(
+                state.nodes.last().unwrap().key,
+                remembered_enode(2, 30303).key
+            );
+        }
+        recovered.record(&remembered_enode(last, 30304)).unwrap();
+        let after_update = RememberedPeers::load(&path, None).unwrap();
+        assert_eq!(
+            after_update.state.lock().unwrap().nodes[0].endpoint.port(),
+            30304
+        );
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disk_guard_refuses_peer_publication_without_changing_the_book() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("good-peers.txt");
+        let guard = Arc::new(
+            disk::DiskGuard::new(
+                &tmp.0,
+                Vec::new(),
+                disk::DiskLimits {
+                    execution: 1,
+                    total: 1,
+                },
+            )
+            .unwrap(),
+        );
+        let book = RememberedPeers::load(&path, Some(guard)).unwrap();
+        assert!(matches!(
+            book.record(&remembered_enode(1, 30303)),
+            Err(PersistenceError::Disk(disk::Error::Exceeded { .. }))
+        ));
+        assert!(book.state.lock().unwrap().nodes.is_empty());
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snap_profile_checks_response_budget_and_code_count_before_dialing() {
+        let key = [0; size_of::<Hash>()];
+        let account = Snap::GetAccountRange {
+            id: 1,
+            root: key,
+            origin: key,
+            limit: key,
+            bytes: 1, // The singleton range still includes its proof.
+        };
+        let codes = |count, bytes| Snap::GetByteCodes {
+            id: 2,
+            hashes: vec![key; count],
+            bytes,
+        };
+        assert_eq!(
+            check_snap_requests(std::slice::from_ref(&account)),
+            Ok(RANGE_TIMEOUT)
+        );
+        assert_eq!(
+            check_snap_requests(&[
+                account.clone(),
+                codes(SNAP_CODE_LOOKUP_LIMIT, SNAP_RESPONSE_LIMIT)
+            ]),
+            Ok(NODE_TIMEOUT),
+        );
+        assert_eq!(
+            check_snap_requests(&[account.clone(), account]),
+            Err(SnapRefusal::DuplicateId(1)),
+        );
+        assert_eq!(
+            check_snap_requests(&[codes(SNAP_CODE_LOOKUP_LIMIT + 1, SNAP_RESPONSE_LIMIT)]),
+            Err(SnapRefusal::CodeLookupLimit(2)),
+        );
+        assert_eq!(
+            check_snap_requests(&[codes(1, SNAP_RESPONSE_LIMIT + 1)]),
+            Err(SnapRefusal::ResponseBudget(2)),
+        );
+    }
+
+    #[test]
+    fn partial_wave_counts_frames_and_empty_ranges_remain_available_to_verify() {
+        let key = [0; size_of::<Hash>()];
+        let mut entries = [
+            SnapExchange::new(Snap::GetAccountRange {
+                id: 1,
+                root: key,
+                origin: key,
+                limit: key,
+                bytes: 1,
+            }),
+            SnapExchange::new(Snap::GetStorageRanges {
+                id: 2,
+                root: key,
+                accounts: vec![key],
+                origin: &key,
+                limit: &key,
+                bytes: 1,
+            }),
+        ];
+        let frame = MessageSize {
+            raw: 4,
+            compressed: 5,
+            wire: 64,
+        };
+        for entry in &mut entries {
+            entry.timing.sent = Some(frame);
+        }
+        let storage = Snap::StorageRanges {
+            id: 2,
+            slots: Vec::new(),
+            proof: Vec::new(),
+        };
+        entries[1].response = Some(Response {
+            payload: storage.encode(),
+            empty: true,
+        });
+        entries[1].timing.received = Some(frame);
+        let mut counts = WaveCounts::default();
+        counts.record_wave(&entries);
+        assert_eq!(counts.waves, 1);
+        assert_eq!(counts.messages_sent, 2);
+        assert_eq!(counts.messages_completed, 1);
+        assert_eq!(counts.bytes_sent, 2 * frame.wire);
+        assert_eq!(counts.bytes_received, frame.wire);
+        assert_eq!(counts.payload_bytes_received, frame.raw);
+        assert!(matches!(
+            snap_replies::<Infallible>(&entries),
+            Err(AttemptError::MissingReply(1))
+        ));
+
+        let account = Snap::AccountRange {
+            id: 1,
+            accounts: Vec::new(),
+            proof: Vec::new(),
+        };
+        entries[0].response = Some(Response {
+            payload: account.encode(),
+            empty: true,
+        });
+        assert_eq!(
+            snap_replies::<Infallible>(&entries).unwrap(),
+            vec![account, storage]
+        );
+    }
+}

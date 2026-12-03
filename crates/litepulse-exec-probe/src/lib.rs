@@ -2,28 +2,28 @@
 
 mod blocking;
 mod discovery;
-mod estimate;
 mod estimate_replay;
 mod fixture;
+pub mod keep_probe;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::hint::black_box;
-use std::marker::PhantomData;
+use std::path::Path;
 use std::time::Instant;
 
+use litepulse::exec::{self, PULSE_CHAIN_ID, replay_call, run_at};
 use revm::bytecode::Bytecode;
-use revm::context::result::{EVMError, ExecutionResult, HaltReason};
+use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{BlockEnv, TxEnv};
 use revm::context_interface::transaction::{AccessList, AccessListItem};
 use revm::database::CacheDB;
 use revm::database_interface::DBErrorMarker;
-use revm::handler::{FrameResult, Handler, MainnetContext};
 use revm::primitives::{Address, B256, TxKind, U256, hardfork::SpecId};
 use revm::state::AccountInfo;
-use revm::{DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainnetEvm};
+use revm::{DatabaseRef, ExecuteCommitEvm, ExecuteEvm};
 use serde::{Deserialize, Serialize};
 
 pub use crate::fixture::Failure;
@@ -32,8 +32,6 @@ use crate::fixture::{
     Case, Dataset, Header, Input, Log, Memory, Outcome, bytes, encode, fixed, word,
 };
 
-// PulseChain's vendored chain configuration identifies this chain.
-const PULSE_CHAIN_ID: u64 = 369;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadKey {
     Account(Address),
@@ -101,37 +99,8 @@ impl DatabaseRef for Access<'_> {
     }
 }
 
-type Engine<'a> = MainnetEvm<MainnetContext<CacheDB<Access<'a>>>>;
+type Engine<'a> = exec::Engine<CacheDB<Access<'a>>>;
 type EngineError = EVMError<ReadKey>;
-
-// Fee-free simulations discard the journal. The final credit of zero cannot
-// affect their return value, gas or logs. Keep Shanghai's beneficiary warmth
-// and every interpreter read and validation, including the value balance check.
-struct FeeFreeCall<'a>(PhantomData<&'a ()>);
-
-impl<'a> Handler for FeeFreeCall<'a> {
-    type Evm = Engine<'a>;
-    type Error = EngineError;
-    type HaltReason = HaltReason;
-
-    fn reward_beneficiary(
-        &self,
-        _evm: &mut Self::Evm,
-        _result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-fn replay_call(evm: &mut Engine<'_>) -> Result<ExecutionResult, EngineError> {
-    let tx = &evm.ctx.tx;
-    if tx.gas_price != 0 || tx.gas_priority_fee.unwrap_or_default() != 0 {
-        return evm.replay().map(|execution| execution.result);
-    }
-    let result = FeeFreeCall(PhantomData).run(evm);
-    let _ = evm.finalize();
-    result
-}
 
 fn block_env(head: &Header) -> Result<BlockEnv, Failure> {
     Ok(BlockEnv {
@@ -208,16 +177,7 @@ fn prepare<'a>(
     head: &BlockEnv,
     signed: bool,
 ) -> Engine<'a> {
-    MainnetContext::new(CacheDB::new(Access { memory, allow }), SpecId::SHANGHAI)
-        .with_block(head.clone())
-        .modify_cfg_chained(|cfg| {
-            cfg.chain_id = PULSE_CHAIN_ID;
-            cfg.disable_nonce_check = !signed;
-            cfg.disable_base_fee = !signed;
-            cfg.disable_eip3607 = !signed;
-            cfg.disable_block_gas_limit = !signed;
-        })
-        .build_mainnet()
+    exec::prepare(CacheDB::new(Access { memory, allow }), head, signed)
 }
 
 fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
@@ -249,12 +209,6 @@ fn outcome(result: &ExecutionResult, estimate: Option<u64>) -> Outcome {
         logs,
         estimate,
     }
-}
-
-fn run_at(evm: &mut Engine<'_>, base: &TxEnv, gas: u64) -> Result<ExecutionResult, EngineError> {
-    evm.ctx.tx = base.clone();
-    evm.ctx.tx.gas_limit = gas;
-    replay_call(evm)
 }
 
 struct PreparedCase {
@@ -297,11 +251,36 @@ impl PreparedCase {
         allow: Option<&'a dyn Fn(ReadKey) -> bool>,
     ) -> Result<Engine<'a>, EngineError> {
         let mut evm = prepare(memory, allow, &self.block, self.signed);
+        self.replay_prefix(&mut evm)?;
+        evm.ctx.tx = self.tx.clone();
+        Ok(evm)
+    }
+
+    fn reset<'a>(
+        &self,
+        evm: &mut Engine<'a>,
+        memory: &'a Memory,
+        allow: Option<&'a dyn Fn(ReadKey) -> bool>,
+    ) -> Result<(), EngineError> {
+        exec::reset(
+            evm,
+            CacheDB::new(Access { memory, allow }),
+            &self.block,
+            &self.tx,
+            self.signed,
+        );
+        if !self.prefix.is_empty() {
+            self.replay_prefix(evm)?;
+            evm.ctx.tx = self.tx.clone();
+        }
+        Ok(())
+    }
+
+    fn replay_prefix(&self, evm: &mut Engine<'_>) -> Result<(), EngineError> {
         for tx in &self.prefix {
             evm.transact_commit(tx.clone())?;
         }
-        evm.ctx.tx = self.tx.clone();
-        Ok(evm)
+        Ok(())
     }
 
     fn execute(&self, evm: &mut Engine<'_>) -> Result<(ExecutionResult, Option<u64>), EngineError> {
@@ -489,6 +468,9 @@ pub fn run_cli() -> Result<(), Failure> {
     let output = arguments.next().ok_or("output file required")?;
     if mode == "estimate-check" {
         return estimate_replay::run(file, output);
+    }
+    if mode == "keep" {
+        return keep_probe::run(Path::new(&file), Path::new(&output));
     }
     let datasets: Vec<Dataset> = serde_json::from_reader(fs::File::open(file)?)?;
     let mut checks = Vec::new();

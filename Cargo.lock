@@ -1244,6 +1244,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "litepulse"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac",
+ "k256",
+ "litepulse-verify",
+ "litepulse-wire",
+ "rand_core 0.6.4",
+ "revm",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "signal-hook",
+]
+
+[[package]]
 name = "litepulse-bench"
 version = "0.1.0"
 dependencies = [
@@ -1271,6 +1289,7 @@ name = "litepulse-exec-probe"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "litepulse",
  "litepulse-verify",
  "revm",
  "rustix",
@@ -1293,6 +1312,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "litepulse-peers"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "k256",
+ "litepulse-verify",
+ "litepulse-wire",
+ "rand_core 0.6.4",
+ "serde_json",
+ "sha3 0.10.9",
+]
+
+[[package]]
 name = "litepulse-serve-probe"
 version = "0.1.0"
 dependencies = [
@@ -1300,6 +1332,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "litepulse",
  "litepulse-exec-probe",
  "serde_json",
  "tokio",
@@ -2028,6 +2061,26 @@ checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
 dependencies = [
  "digest 0.11.3",
  "keccak 0.2.2",
+]
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
 ]
 
 [[package]]

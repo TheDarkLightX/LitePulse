@@ -1,0 +1,863 @@
+//! Headers authenticated by the consensus node or by links from those headers.
+
+mod beacon;
+#[cfg(test)]
+mod captured_history;
+
+pub use beacon::{BEACON_DEADLINE, Beacon, BeaconError, HeadEvents};
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
+};
+
+use litepulse_verify::{header, rlp, trie::Digest};
+use litepulse_wire::chain::Head as WireHead;
+use sha3::{Digest as _, Keccak256};
+
+// README.md:457 and pulselite/internal/config/config.go:112–115 give these defaults.
+const HEADERS_WINDOW: u64 = 8192;
+const LOGS_WINDOW: u64 = 1024;
+const BLOCKS_WINDOW: u64 = 128;
+const STATE_WINDOW: u64 = 120;
+// pulselite/internal/config/config.go:214–215 leaves space for BLOCKHASH's 256 ancestors.
+const MIN_HEADERS_WINDOW: u64 = 300;
+
+// Zero-based execution-header RLP field positions from litepulse-verify's header codec.
+const NUMBER_FIELD: usize = 8;
+const TIMESTAMP_FIELD: usize = 11;
+
+/// A pointer obtained from the configured consensus endpoint.
+///
+/// ```compile_fail,E0451
+/// use litepulse::head::HeadClaim;
+/// let fake = HeadClaim { hash: [0; 32], number: 0, timestamp: 0, state_root: [0; 32] };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeadClaim {
+    hash: Digest,
+    number: u64,
+    timestamp: u64,
+    state_root: Digest,
+}
+
+impl HeadClaim {
+    pub fn hash(&self) -> Digest {
+        self.hash
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    pub fn state_root(&self) -> Digest {
+        self.state_root
+    }
+
+    pub fn wire_head(&self) -> WireHead {
+        WireHead {
+            hash: self.hash,
+            number: self.number,
+            timestamp: self.timestamp,
+        }
+    }
+
+    /// Check the exact wire bytes and their metadata against the consensus claim.
+    pub fn check_header(&self, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
+        let header = Header::check(wire, self.hash, self.number)?;
+        if header.timestamp != self.timestamp {
+            return Err(HeaderError::TimestampMismatch);
+        }
+        if header.state_root != self.state_root {
+            return Err(HeaderError::StateRootMismatch);
+        }
+        Ok(Arc::new(header))
+    }
+}
+
+/// A checked execution header. This type carries no proof-issuing authority.
+///
+/// ```compile_fail,E0451
+/// use litepulse::head::Header;
+/// let fake = Header {
+///     wire: Box::new([]), hash: [0; 32], number: 0, timestamp: 0,
+///     parent_hash: [0; 32], state_root: [0; 32],
+/// };
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+pub struct Header {
+    wire: Box<[u8]>,
+    hash: Digest,
+    number: u64,
+    timestamp: u64,
+    parent_hash: Digest,
+    state_root: Digest,
+}
+
+impl Header {
+    fn check(wire: &[u8], hash: Digest, number: u64) -> Result<Self, HeaderError> {
+        let computed: Digest = Keccak256::digest(wire).into();
+        if computed != hash {
+            return Err(HeaderError::HashMismatch);
+        }
+        let decoded = header::Header::decode(wire).map_err(HeaderError::InvalidHeader)?;
+        let fields = rlp::decode(wire)
+            .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
+            .items()
+            .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
+        if uint_field(fields.clone(), NUMBER_FIELD)? != number {
+            return Err(HeaderError::NumberMismatch);
+        }
+        let timestamp = uint_field(fields, TIMESTAMP_FIELD)?;
+        Ok(Self {
+            wire: wire.into(),
+            hash,
+            number,
+            timestamp,
+            parent_hash: decoded.parent_hash(),
+            state_root: decoded.state_root(),
+        })
+    }
+
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    pub fn hash(&self) -> Digest {
+        self.hash
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    pub fn parent_hash(&self) -> Digest {
+        self.parent_hash
+    }
+
+    pub fn state_root(&self) -> Digest {
+        self.state_root
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
+    let fields = rlp::decode(wire)
+        .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
+        .items()
+        .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
+    Ok(Arc::new(Header::check(
+        wire,
+        hash,
+        uint_field(fields, NUMBER_FIELD)?,
+    )?))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_window() -> HeaderWindow {
+    let (claim, wire) = tests::fixture([0; 32], 1, 0);
+    let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+    window.observe_head(&claim, &wire).unwrap();
+    window
+}
+
+fn uint_field(mut fields: rlp::Items<'_>, position: usize) -> Result<u64, HeaderError> {
+    let bytes = fields
+        .nth(position)
+        .and_then(rlp::Item::bytes)
+        .ok_or(HeaderError::InvalidHeader(header::Error::FieldCount))?;
+    if bytes.len() > size_of::<u64>() {
+        return Err(HeaderError::InvalidHeader(header::Error::FieldWidth));
+    }
+    Ok(bytes
+        .iter()
+        .fold(0, |value, &byte| (value << u8::BITS) | u64::from(byte)))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowConfig {
+    pub headers: u64,
+    pub logs: u64,
+    pub blocks: u64,
+    pub state: u64,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            headers: HEADERS_WINDOW,
+            logs: LOGS_WINDOW,
+            blocks: BLOCKS_WINDOW,
+            state: STATE_WINDOW,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigError;
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "headers.window must be at least {MIN_HEADERS_WINDOW} (BLOCKHASH needs 256 ancestors)"
+        )
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeaderError {
+    InvalidHeader(header::Error),
+    HashMismatch,
+    NumberMismatch,
+    TimestampMismatch,
+    StateRootMismatch,
+    EmptyBackfill,
+    StaleBackfill,
+    OutsideWindow,
+    Allocation,
+}
+
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHeader(error) => write!(f, "invalid execution header: {error:?}"),
+            Self::HashMismatch => f.write_str("header hash mismatch"),
+            Self::NumberMismatch => f.write_str("header number mismatch"),
+            Self::TimestampMismatch => f.write_str("header timestamp mismatch"),
+            Self::StateRootMismatch => f.write_str("header state root mismatch"),
+            Self::EmptyBackfill => f.write_str("peer returned no parent headers"),
+            Self::StaleBackfill => {
+                f.write_str("backfill child is no longer the lowest canonical header")
+            }
+            Self::OutsideWindow => f.write_str("backfill extends outside the header window"),
+            Self::Allocation => f.write_str("could not allocate header batch"),
+        }
+    }
+}
+
+impl std::error::Error for HeaderError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockSelector {
+    Latest,
+    Pending,
+    Safe,
+    Finalized,
+    Earliest,
+    Number(u64),
+    Hash {
+        hash: Digest,
+        require_canonical: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolveError {
+    NoHead,
+    SafeUnknown,
+    FinalizedUnknown,
+    OutsideWindow(BlockSelector),
+    NonCanonical(Digest),
+}
+
+impl ResolveError {
+    /// Upstream's ordinary JSON-RPC application error (README, Supported RPC methods).
+    pub fn code(self) -> i32 {
+        -32000
+    }
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const OUTSIDE: &str = "not available in lite node: outside the recent block window";
+        match self {
+            Self::NoHead => f.write_str("no head yet: waiting for the consensus client"),
+            Self::SafeUnknown => f.write_str("safe block not known yet"),
+            Self::FinalizedUnknown => f.write_str("finalized block not known yet"),
+            Self::OutsideWindow(BlockSelector::Hash { hash, .. }) => {
+                write!(f, "block {}: {OUTSIDE}", hex::encode(hash))
+            }
+            Self::OutsideWindow(BlockSelector::Number(number)) => {
+                write!(f, "block #{number}: {OUTSIDE}")
+            }
+            Self::OutsideWindow(BlockSelector::Earliest) => write!(f, "block #0: {OUTSIDE}"),
+            Self::OutsideWindow(_) => f.write_str(OUTSIDE),
+            Self::NonCanonical(hash) => {
+                write!(f, "hash {} is not currently canonical", hex::encode(hash))
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// The canonical contiguous chain and recently replaced headers, indexed by hash.
+pub struct HeaderWindow {
+    config: WindowConfig,
+    canonical: BTreeMap<u64, Digest>,
+    headers: HashMap<Digest, Arc<Header>>,
+    safe: Option<Digest>,
+    finalized: Option<Digest>,
+}
+
+impl HeaderWindow {
+    pub fn new(mut config: WindowConfig) -> Result<Self, ConfigError> {
+        config.logs = config.logs.max(config.blocks);
+        config.headers = config.headers.max(config.logs);
+        if config.headers < MIN_HEADERS_WINDOW {
+            return Err(ConfigError);
+        }
+        Ok(Self {
+            config,
+            canonical: BTreeMap::new(),
+            headers: HashMap::new(),
+            safe: None,
+            finalized: None,
+        })
+    }
+
+    pub fn config(&self) -> WindowConfig {
+        self.config
+    }
+
+    /// Publish a consensus-named head. Earlier canonical headers beyond a gap
+    /// become eligible only by hash until the parent links are verified.
+    pub fn observe_head(
+        &mut self,
+        claim: &HeadClaim,
+        wire: &[u8],
+    ) -> Result<Arc<Header>, HeaderError> {
+        let incoming = claim.check_header(wire)?;
+        let bottom = incoming.number.saturating_sub(self.config.headers);
+        let mut path = Vec::new();
+        let mut header = &incoming;
+        let shared = loop {
+            if self.canonical.get(&header.number) == Some(&header.hash) {
+                break Some(header.number);
+            }
+            path.try_reserve(1).map_err(|_| HeaderError::Allocation)?;
+            path.push(Arc::clone(header));
+            if header.number <= bottom {
+                break None;
+            }
+            let Some(parent) = self.headers.get(&header.parent_hash) else {
+                break None;
+            };
+            if parent.number.checked_add(1) != Some(header.number) {
+                return Err(HeaderError::NumberMismatch);
+            }
+            header = parent;
+        };
+        if let Some(shared) = shared {
+            if let Some(first_replaced) = shared.checked_add(1) {
+                self.canonical.split_off(&first_replaced);
+            }
+        } else {
+            self.canonical.clear();
+        }
+        for header in path {
+            self.canonical.insert(header.number, header.hash);
+            self.headers.insert(header.hash, header);
+        }
+        self.prune(incoming.number);
+        if self.safe.is_some_and(|hash| {
+            self.resolve(BlockSelector::Hash {
+                hash,
+                require_canonical: true,
+            })
+            .is_err()
+        }) {
+            self.safe = None;
+        }
+        Ok(incoming)
+    }
+
+    /// Accept a safe pointer only from an authenticated forkchoice for the
+    /// current Beacon head, with the safe block linked locally to that head.
+    pub(crate) fn observe_engine_safe(&mut self, update: crate::engine::SafeUpdate) {
+        let safe = update.safe();
+        if safe == Digest::default()
+            || self
+                .canonical
+                .last_key_value()
+                .is_none_or(|(_, hash)| *hash != update.head())
+        {
+            return;
+        }
+        if self
+            .resolve(BlockSelector::Hash {
+                hash: safe,
+                require_canonical: true,
+            })
+            .is_ok()
+        {
+            self.safe = Some(safe);
+        }
+    }
+
+    /// Update safe using a claim directly received for the safe pointer.
+    pub fn observe_safe(
+        &mut self,
+        claim: &HeadClaim,
+        wire: &[u8],
+    ) -> Result<Arc<Header>, HeaderError> {
+        let header = claim.check_header(wire)?;
+        self.check_ptr_age(&header)?;
+        self.headers.insert(header.hash, Arc::clone(&header));
+        self.safe = Some(header.hash);
+        Ok(header)
+    }
+
+    /// Update finalized when the consensus endpoint advances its checkpoint.
+    pub fn observe_finalized(
+        &mut self,
+        claim: &HeadClaim,
+        wire: &[u8],
+    ) -> Result<Arc<Header>, HeaderError> {
+        let header = claim.check_header(wire)?;
+        self.check_ptr_age(&header)?;
+        if let Some(existing) = self.finalized.and_then(|hash| self.headers.get(&hash))
+            && existing.number >= header.number
+        {
+            return Ok(Arc::clone(existing));
+        }
+        self.headers.insert(header.hash, Arc::clone(&header));
+        self.finalized = Some(header.hash);
+        Ok(header)
+    }
+
+    fn check_ptr_age(&self, header: &Header) -> Result<(), HeaderError> {
+        if let Some((head, _)) = self.canonical.last_key_value()
+            && head.saturating_sub(header.number) > self.config.headers
+        {
+            return Err(HeaderError::OutsideWindow);
+        }
+        Ok(())
+    }
+
+    /// The lowest canonical header while its immediate parent fits in the window.
+    pub fn backfill_tip(&self) -> Option<Arc<Header>> {
+        let (head, _) = self.canonical.last_key_value()?;
+        let (low, hash) = self.canonical.first_key_value()?;
+        if *low <= head.saturating_sub(self.config.headers) {
+            return None;
+        }
+        self.headers.get(hash).cloned()
+    }
+
+    /// Check a reverse batch against the current backfill tip without publishing it.
+    pub fn check_backfill(
+        &self,
+        child: &Header,
+        wires: &[&[u8]],
+    ) -> Result<Vec<Arc<Header>>, HeaderError> {
+        if wires.is_empty() {
+            return Err(HeaderError::EmptyBackfill);
+        }
+        let (head, _) = self
+            .canonical
+            .last_key_value()
+            .ok_or(HeaderError::StaleBackfill)?;
+        if self.canonical.first_key_value() != Some((&child.number, &child.hash)) {
+            return Err(HeaderError::StaleBackfill);
+        }
+        let bottom = head.saturating_sub(self.config.headers);
+        let available = child.number.saturating_sub(bottom);
+        if u64::try_from(wires.len()).map_err(|_| HeaderError::OutsideWindow)? > available {
+            return Err(HeaderError::OutsideWindow);
+        }
+        let mut headers = Vec::new();
+        headers
+            .try_reserve_exact(wires.len())
+            .map_err(|_| HeaderError::Allocation)?;
+        let mut expected_hash = child.parent_hash;
+        let mut previous_number = child.number;
+        for wire in wires {
+            let number = previous_number
+                .checked_sub(1)
+                .ok_or(HeaderError::OutsideWindow)?;
+            let parent = Header::check(wire, expected_hash, number)?;
+            expected_hash = parent.parent_hash;
+            previous_number = parent.number;
+            headers.push(Arc::new(parent));
+        }
+        Ok(headers)
+    }
+
+    /// Extend the canonical chain with a whole checked batch, or leave it as it was.
+    pub fn backfill_from(&mut self, child: &Header, wires: &[&[u8]]) -> Result<usize, HeaderError> {
+        let headers = self.check_backfill(child, wires)?;
+        let count = headers.len();
+        for header in headers {
+            self.canonical.insert(header.number, header.hash);
+            self.headers.insert(header.hash, header);
+        }
+        Ok(count)
+    }
+
+    fn prune(&mut self, head: u64) {
+        self.canonical = self
+            .canonical
+            .split_off(&head.saturating_sub(self.config.headers));
+        self.headers.retain(|hash, header| {
+            let age = head.saturating_sub(header.number);
+            let canonical = self.canonical.get(&header.number) == Some(hash);
+            age <= self.config.headers && (canonical || age <= self.config.blocks)
+        });
+    }
+
+    pub fn resolve(&self, selector: BlockSelector) -> Result<Arc<Header>, ResolveError> {
+        let outside = ResolveError::OutsideWindow(selector);
+        let hash = match selector {
+            BlockSelector::Latest | BlockSelector::Pending => {
+                let (_, hash) = self
+                    .canonical
+                    .last_key_value()
+                    .ok_or(ResolveError::NoHead)?;
+                *hash
+            }
+            BlockSelector::Safe => self.safe.ok_or(ResolveError::SafeUnknown)?,
+            BlockSelector::Finalized => self.finalized.ok_or(ResolveError::FinalizedUnknown)?,
+            BlockSelector::Earliest => *self.canonical.get(&0).ok_or(outside)?,
+            BlockSelector::Number(number) => *self.canonical.get(&number).ok_or(outside)?,
+            BlockSelector::Hash { hash, .. } => hash,
+        };
+        let missing = match selector {
+            BlockSelector::Latest | BlockSelector::Pending => ResolveError::NoHead,
+            BlockSelector::Safe => ResolveError::SafeUnknown,
+            BlockSelector::Finalized => ResolveError::FinalizedUnknown,
+            _ => outside,
+        };
+        let header = self.headers.get(&hash).ok_or(missing)?;
+        if let BlockSelector::Hash {
+            require_canonical: true,
+            ..
+        } = selector
+            && self.canonical.get(&header.number) != Some(&hash)
+        {
+            return Err(ResolveError::NonCanonical(hash));
+        }
+        Ok(Arc::clone(header))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn fixture(parent_hash: Digest, number: u64, branch: u8) -> (HeadClaim, Vec<u8>) {
+        let state_root = [branch; 32];
+        let number_bytes = number.to_be_bytes();
+        let first = number_bytes
+            .iter()
+            .position(|&byte| byte != 0)
+            .unwrap_or(number_bytes.len());
+        let number_digits = &number_bytes[first..];
+        let timestamp = 1_u8;
+        let fields: &[&[u8]] = &[
+            &parent_hash,
+            &[0; 32],
+            &[0; 20],
+            &state_root,
+            &[0; 32],
+            &[0; 32],
+            &[0; 256],
+            &[],
+            number_digits,
+            &[],
+            &[],
+            &[timestamp],
+            &[],
+            &[0; 32],
+            &[0; 8],
+        ];
+        let items: Vec<_> = fields
+            .iter()
+            .map(|bytes| rlp::encode_bytes(bytes).unwrap())
+            .collect();
+        let children: Vec<_> = items
+            .iter()
+            .map(|item| rlp::decode(item).unwrap())
+            .collect();
+        let wire = rlp::encode_list(&children).unwrap();
+        let hash = Keccak256::digest(&wire).into();
+        (
+            HeadClaim {
+                hash,
+                number,
+                state_root,
+                timestamp: u64::from(timestamp),
+            },
+            wire,
+        )
+    }
+
+    fn hash_selector(hash: Digest, require_canonical: bool) -> BlockSelector {
+        BlockSelector::Hash {
+            hash,
+            require_canonical,
+        }
+    }
+
+    #[test]
+    fn named_header_checks_metadata_before_publication() {
+        let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let (claim, wire) = fixture([0; 32], 0, 1);
+        let (_, wrong_wire) = fixture([0; 32], 0, 2);
+        assert_eq!(
+            window.observe_head(&claim, &wrong_wire),
+            Err(HeaderError::HashMismatch)
+        );
+        assert_eq!(
+            window.observe_head(&HeadClaim { number: 1, ..claim }, &wire),
+            Err(HeaderError::NumberMismatch)
+        );
+        assert_eq!(
+            window.observe_head(
+                &HeadClaim {
+                    timestamp: 2,
+                    ..claim
+                },
+                &wire
+            ),
+            Err(HeaderError::TimestampMismatch)
+        );
+        assert_eq!(
+            window.observe_head(
+                &HeadClaim {
+                    state_root: [2; 32],
+                    ..claim
+                },
+                &wire
+            ),
+            Err(HeaderError::StateRootMismatch)
+        );
+        let invalid = [0xc0];
+        let claim_for_invalid = HeadClaim {
+            hash: Keccak256::digest(invalid).into(),
+            ..claim
+        };
+        assert!(matches!(
+            window.observe_head(&claim_for_invalid, &invalid),
+            Err(HeaderError::InvalidHeader(_))
+        ));
+        assert_eq!(
+            window.resolve(BlockSelector::Latest),
+            Err(ResolveError::NoHead)
+        );
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        assert_eq!(
+            window.resolve(BlockSelector::Finalized),
+            Err(ResolveError::FinalizedUnknown)
+        );
+        let admitted = window.observe_head(&claim, &wire).unwrap();
+        assert_eq!(window.resolve(BlockSelector::Earliest).unwrap(), admitted);
+        assert_eq!(window.resolve(BlockSelector::Pending).unwrap(), admitted);
+        assert!(window.backfill_tip().is_none());
+    }
+
+    #[test]
+    fn engine_safe_requires_the_beacon_head_and_a_live_canonical_link() {
+        use crate::engine::fixture_safe_update;
+
+        let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let (safe, safe_wire) = fixture([0; 32], 1, 1);
+        let (head, head_wire) = fixture(safe.hash, 2, 1);
+        let current = window.observe_head(&head, &head_wire).unwrap();
+        window.observe_engine_safe(fixture_safe_update(head.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        window.backfill_from(&current, &[&safe_wire]).unwrap();
+        window.observe_engine_safe(fixture_safe_update(safe.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        window.observe_engine_safe(fixture_safe_update(head.hash, safe.hash));
+        assert_eq!(
+            window.resolve(BlockSelector::Safe).unwrap().hash(),
+            safe.hash
+        );
+        let (orphan_head, orphan_wire) = fixture([9; 32], 2, 2);
+        window.observe_head(&orphan_head, &orphan_wire).unwrap();
+        assert_eq!(
+            window.resolve(BlockSelector::Safe),
+            Err(ResolveError::SafeUnknown)
+        );
+        assert_eq!(
+            window.resolve(BlockSelector::Latest).unwrap().hash(),
+            orphan_head.hash
+        );
+    }
+
+    #[test]
+    fn backfill_rejects_incomplete_links_without_partial_admission() {
+        let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let (genesis, genesis_wire) = fixture([0; 32], 0, 1);
+        let (parent, parent_wire) = fixture(genesis.hash, 1, 1);
+        let (claim, wire) = fixture(parent.hash, 2, 1);
+        let head = window.observe_head(&claim, &wire).unwrap();
+        let number = BlockSelector::Number(parent.number);
+        assert_eq!(
+            window.backfill_from(&head, &[&parent_wire, &parent_wire]),
+            Err(HeaderError::HashMismatch)
+        );
+        assert_eq!(
+            window.resolve(number),
+            Err(ResolveError::OutsideWindow(number))
+        );
+        assert_eq!(
+            window
+                .backfill_from(&head, &[&parent_wire, &genesis_wire])
+                .unwrap(),
+            2
+        );
+        assert_eq!(window.resolve(number).unwrap().hash(), parent.hash);
+        assert_eq!(
+            window.resolve(BlockSelector::Earliest).unwrap().hash(),
+            genesis.hash
+        );
+        assert_eq!(
+            window.backfill_from(&head, &[&parent_wire]),
+            Err(HeaderError::StaleBackfill)
+        );
+
+        let (invalid_child, invalid_wire) = fixture(parent.hash, 3, 2);
+        let mut another = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let invalid_head = another.observe_head(&invalid_child, &invalid_wire).unwrap();
+        assert_eq!(
+            another.backfill_from(&invalid_head, &[&parent_wire]),
+            Err(HeaderError::NumberMismatch)
+        );
+    }
+
+    #[test]
+    fn reorg_preserves_recent_side_headers_and_drops_canonical_numbers_at_a_gap() {
+        let config = WindowConfig {
+            blocks: 1,
+            ..WindowConfig::default()
+        };
+        let mut window = HeaderWindow::new(config).unwrap();
+        let (common, common_wire) = fixture([0; 32], 1, 1);
+        let (old, old_wire) = fixture(common.hash, 2, 1);
+        let (new, new_wire) = fixture(common.hash, 2, 2);
+        let old_head = window.observe_head(&old, &old_wire).unwrap();
+        window.backfill_from(&old_head, &[&common_wire]).unwrap();
+        let new_head = window.observe_head(&new, &new_wire).unwrap();
+        assert_eq!(window.resolve(BlockSelector::Number(2)).unwrap(), new_head);
+        assert_eq!(
+            window.resolve(hash_selector(old.hash, false)).unwrap(),
+            old_head
+        );
+        assert_eq!(
+            window.resolve(hash_selector(old.hash, true)),
+            Err(ResolveError::NonCanonical(old.hash))
+        );
+        assert_eq!(
+            window
+                .observe_finalized(&common, &common_wire)
+                .unwrap()
+                .hash(),
+            common.hash
+        );
+        window.observe_safe(&new, &new_wire).unwrap();
+        assert_eq!(
+            window.resolve(BlockSelector::Finalized).unwrap().hash(),
+            common.hash
+        );
+        assert_eq!(window.resolve(BlockSelector::Safe).unwrap(), new_head);
+
+        let (gap, gap_wire) = fixture([9; 32], 3, 3);
+        window.observe_head(&gap, &gap_wire).unwrap();
+        let number = BlockSelector::Number(2);
+        assert_eq!(
+            window.resolve(number),
+            Err(ResolveError::OutsideWindow(number))
+        );
+        assert_eq!(
+            window.resolve(hash_selector(old.hash, false)).unwrap(),
+            old_head
+        );
+        let (child, child_wire) = fixture(gap.hash, 4, 3);
+        window.observe_head(&child, &child_wire).unwrap();
+        let old_hash = hash_selector(old.hash, false);
+        assert_eq!(
+            window.resolve(old_hash),
+            Err(ResolveError::OutsideWindow(old_hash))
+        );
+        assert_eq!(old_head.hash(), old.hash);
+    }
+
+    #[test]
+    fn configuration_uses_upstream_floor_and_nested_windows() {
+        let invalid = WindowConfig {
+            headers: 299,
+            logs: 1,
+            blocks: 1,
+            state: 0,
+        };
+        assert!(matches!(HeaderWindow::new(invalid), Err(ConfigError)));
+        let widened = WindowConfig {
+            blocks: 512,
+            ..invalid
+        };
+        let effective = HeaderWindow::new(widened).unwrap().config();
+        assert_eq!(
+            effective,
+            WindowConfig {
+                headers: 512,
+                logs: 512,
+                ..widened
+            }
+        );
+        assert_eq!(
+            WindowConfig::default(),
+            WindowConfig {
+                headers: 8192,
+                logs: 1024,
+                blocks: 128,
+                state: 120
+            }
+        );
+    }
+
+    #[test]
+    fn canonical_retention_includes_the_configured_boundary() {
+        let config = WindowConfig {
+            headers: MIN_HEADERS_WINDOW,
+            logs: 0,
+            blocks: 0,
+            state: 0,
+        };
+        let mut window = HeaderWindow::new(config).unwrap();
+        let mut parent = [0; 32];
+        for number in 0..=config.headers + 1 {
+            let (claim, wire) = fixture(parent, number, 1);
+            parent = window.observe_head(&claim, &wire).unwrap().hash();
+        }
+        let floor = BlockSelector::Number(1);
+        assert_eq!(window.resolve(floor).unwrap().number(), 1);
+        assert_eq!(
+            window.resolve(BlockSelector::Earliest),
+            Err(ResolveError::OutsideWindow(BlockSelector::Earliest))
+        );
+        assert!(window.backfill_tip().is_none());
+    }
+}

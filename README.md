@@ -31,12 +31,17 @@ Two things live in this repository:
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
 2. **A Rust implementation in `crates/` is under construction.** The aim is the same service, with the same
    answers and the same verification, in a much smaller program that is at least twice as fast, measured
-   against the Go service on one machine with the same peers. **No speed claim is made yet, and there is no
-   Rust service to run yet.** What is here so far:
+   against the Go service on one machine with the same peers. **No speed claim is made yet.** The Rust service
+   starts, follows the head named by the consensus client, and answers block, transaction, receipt, log and
+   fee queries from data it has checked. It refuses balances, storage, code, calls, gas estimates and sending
+   transactions until its state reads are connected to the verification kernel, so it cannot replace the Go
+   service yet. What is here so far:
 
 | Crate | What it is |
 |---|---|
 | [`litepulse-verify`](crates/litepulse-verify) | The verification kernel: RLP, hex-prefix paths, Merkle-Patricia proofs, accounts, storage, code, headers and body commitments. Safe Rust, `no_std`, no runtime dependencies. A value checked against a trusted root is carried in a type that code outside the crate cannot construct. |
+| [`litepulse`](crates/litepulse) | The service. It follows the head through the consensus client's Beacon REST interface, checks headers, block bodies and receipts against it, and serves JSON-RPC over HTTP, with readiness, status and metrics endpoints. State reads refuse for now, as described above. |
+| [`litepulse-peers`](crates/litepulse-peers) | Finds and keeps peers that serve state: discovery, a pool of dial slots, a probe whose answer the kernel checks, and peers remembered between starts. |
 | [`litepulse-wire`](crates/litepulse-wire) | A minimal outbound devp2p client: RLPx, `eth/68` and `eth/69`, `snap/1`, discovery v4 and node records. |
 | [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
 | [`litepulse-netprobe`](crates/litepulse-netprobe), [`litepulse-exec-probe`](crates/litepulse-exec-probe), [`litepulse-cache-probe`](crates/litepulse-cache-probe), [`litepulse-serve-probe`](crates/litepulse-serve-probe) | Measurement probes behind the design choices: request shapes against live peers, EVM execution compared with the Go implementation, cache layouts, and HTTP serving. |
@@ -52,8 +57,8 @@ The toolchain is pinned in `rust-toolchain.toml` (Rust 1.97.1).
 cargo test --locked --workspace
 ```
 
-Three tests are skipped by default: two compare against fixtures produced by the Go implementation, and one is
-a timing harness that needs captured input.
+Six tests are skipped by default. Each needs input that is produced separately: fixtures from the Go
+implementation, a capture from a live network session, or raw data for a timing harness.
 
 ## Repository layout
 

@@ -185,6 +185,10 @@ impl<T: Read + Write> Transport<T> {
         &mut self.stream
     }
 
+    pub(crate) fn io(&self) -> &T {
+        &self.stream
+    }
+
     /// Reads one message, checking the caller's uncompressed payload cap before
     /// allocating a Snappy output buffer. Any error terminates frame processing.
     pub fn read_message_limited(&mut self, max_payload: usize) -> Result<Message, Error> {

@@ -1,13 +1,11 @@
 use std::{fs, path::Path};
 
-use revm::DatabaseRef;
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
-use revm::primitives::{Address, KECCAK_EMPTY, TxKind, U256};
+use litepulse::exec::estimate::{EstimateError, run_estimate};
+use revm::context::result::{EVMError, ExecutionResult};
 use serde::{Deserialize, Serialize};
 
-use crate::estimate::{Affordability, EstimateError, EstimateLimits, Trial, search};
 use crate::fixture::{Dataset, Failure, Input, Memory, encode, word};
-use crate::{Engine, EngineError, ReadKey, block_env, check_precompiles, prepare, run_at, tx_env};
+use crate::{Engine, EngineError, block_env, check_precompiles, prepare, tx_env};
 
 // The previous executor fixture passes this server cap to the Go estimator.
 const EXEC_FIXTURE_RPC_CAP: u64 = 30_000_000;
@@ -125,128 +123,6 @@ struct Replay {
     attempts: Vec<Attempt>,
 }
 
-fn balance_limit(
-    database: &impl DatabaseRef<Error = ReadKey>,
-    caller: Address,
-    value: U256,
-    fee: u128,
-) -> Result<Affordability, ReadKey> {
-    if fee == 0 {
-        return Ok(Affordability::Unlimited);
-    }
-    let balance = database
-        .basic_ref(caller)?
-        .map_or(U256::ZERO, |account| account.balance);
-    if balance <= value {
-        return Ok(Affordability::InsufficientFunds);
-    }
-    let allowed = (balance - value) / U256::from(fee);
-    Ok(Affordability::Limited(
-        allowed.try_into().unwrap_or(u64::MAX),
-    ))
-}
-
-fn trial(
-    result: Result<ExecutionResult, EngineError>,
-    gas: u64,
-    last_success: &mut Option<ExecutionResult>,
-    observe: &mut impl FnMut(Attempt),
-) -> Result<Trial, EngineError> {
-    let mut attempt = Attempt {
-        gas,
-        vm_entered: Some(result.is_ok()),
-        outcome: "refused",
-        charged: None,
-        pre_refund: None,
-    };
-    let trial = match result {
-        Ok(result) => {
-            let charged = result.tx_gas_used();
-            let pre_refund = result.gas().total_gas_spent();
-            attempt.charged = Some(charged);
-            attempt.pre_refund = Some(pre_refund);
-            let (label, trial) = match result {
-                ExecutionResult::Success { .. } => {
-                    *last_success = Some(result);
-                    (
-                        "success",
-                        Trial::Success {
-                            charged,
-                            pre_refund,
-                        },
-                    )
-                }
-                ExecutionResult::Revert { output, .. } => {
-                    ("revert", Trial::Revert(output.to_vec()))
-                }
-                ExecutionResult::Halt {
-                    reason: HaltReason::OutOfGas(_),
-                    ..
-                } => ("out_of_gas", Trial::GasTooLow),
-                ExecutionResult::Halt {
-                    reason: HaltReason::OutOfFunds,
-                    ..
-                } => ("insufficient_funds", Trial::InsufficientFunds),
-                ExecutionResult::Halt { reason, .. } => ("halt", Trial::Halt(reason.to_string())),
-            };
-            attempt.outcome = label;
-            Ok(trial)
-        }
-        Err(EVMError::Transaction(InvalidTransaction::CallGasCostMoreThanGasLimit { .. })) => {
-            attempt.outcome = "intrinsic_gas";
-            Ok(Trial::GasTooLow)
-        }
-        Err(EVMError::Transaction(InvalidTransaction::LackOfFundForMaxFee { .. })) => {
-            attempt.outcome = "insufficient_funds";
-            Ok(Trial::InsufficientFunds)
-        }
-        Err(error @ EVMError::Transaction(_)) => {
-            attempt.outcome = "invalid_transaction";
-            Ok(Trial::Invalid(error.to_string()))
-        }
-        Err(error) => {
-            attempt.vm_entered = None; // The database may have stopped execution before or after VM entry.
-            Err(error)
-        }
-    };
-    observe(attempt);
-    trial
-}
-
-fn run_estimate(
-    evm: &mut Engine<'_>,
-    tx: &revm::context::TxEnv,
-    requested_gas: Option<u64>,
-    rpc_cap: u64,
-    mut observe: impl FnMut(Attempt),
-) -> Result<(u64, ExecutionResult), EstimateError<EngineError>> {
-    let database = &evm.ctx.journaled_state.database;
-    let missing_state = |key| EstimateError::Backend(EVMError::Database(key));
-    let affordability =
-        balance_limit(database, tx.caller, tx.value, tx.gas_price).map_err(missing_state)?;
-    let plain_transfer = match tx.kind {
-        TxKind::Call(address) if tx.data.is_empty() => database
-            .basic_ref(address)
-            .map_err(missing_state)?
-            .is_none_or(|account| account.code_hash == KECCAK_EMPTY),
-        _ => false,
-    };
-    let limits = EstimateLimits {
-        block_gas: evm.ctx.block.gas_limit,
-        rpc_cap,
-        caller_gas: requested_gas,
-        affordability,
-        plain_transfer,
-    };
-    let mut last_success = None;
-    let gas = search(limits, |gas| {
-        trial(run_at(evm, tx, gas), gas, &mut last_success, &mut observe)
-    })?;
-    let result = last_success
-        .ok_or_else(|| EstimateError::Execution("estimate has no successful trial".into()))?;
-    Ok((gas, result))
-}
-
 pub(crate) fn estimate_case(
     evm: &mut Engine<'_>,
     tx: &revm::context::TxEnv,
@@ -310,7 +186,13 @@ pub(crate) fn run(file: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()
         };
         let mut evm = prepare(&state, None, &block, false);
         let observation = run_estimate(&mut evm, &tx, requested_gas, case.rpc_cap, |attempt| {
-            row.attempts.push(attempt);
+            row.attempts.push(Attempt {
+                gas: attempt.gas,
+                vm_entered: attempt.vm_entered,
+                outcome: attempt.outcome,
+                charged: attempt.charged,
+                pre_refund: attempt.pre_refund,
+            });
         });
         let observed = receipt(observation.map(|(gas, _)| gas));
         match observed {
