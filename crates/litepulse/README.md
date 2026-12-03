@@ -56,6 +56,12 @@ Responses pinned to one state block include its hash and number. Call
 responses also report execution passes and logical discovery waves,
 including cache-only waves.
 
+An explicit `--features alloc-profile` build reports allocations and
+requested bytes as `count/bytes` in `x-litepulse-alloc-*` headers. The
+counts cover JSON decoding and encoding, method dispatch, and ordinary
+response telemetry on the handler thread. HTTP framing and the
+allocation report's own headers are outside this scope.
+
 To enable the RPC-mode Engine API, add `--authrpc.listen 127.0.0.1:8551`
 and `--authrpc.jwtsecret /path/to/jwt.hex`. Use the same 32-byte hex secret
 on the consensus client. Engine traffic uses this separate listener and

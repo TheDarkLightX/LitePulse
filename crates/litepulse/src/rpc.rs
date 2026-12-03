@@ -1,3 +1,4 @@
+mod allocations;
 pub(crate) mod envelope;
 
 use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
@@ -20,6 +21,7 @@ use crate::{
     serve::{Request, Response},
     submit,
 };
+use allocations::Counts;
 pub use envelope::BATCH_LIMIT;
 pub(crate) use envelope::PARSE_ERROR_RESPONSE;
 use envelope::RpcError;
@@ -110,11 +112,17 @@ impl Rpc {
             });
         }
         let mut trace = StateTrace::default();
-        let body = envelope::encode(request.body, |method, params| {
-            self.dispatch_in(context, method, params, &mut trace)
+        let mut json = Counts::default();
+        let mut dispatch = Counts::default();
+        let body = json.measure(|| {
+            envelope::encode(request.body, |method, params| {
+                dispatch.measure(|| self.dispatch_in(context, method, params, &mut trace))
+            })
         })?;
         let mut response = Response::json(body);
-        trace.add_headers(&mut response);
+        let mut telemetry = Counts::default();
+        telemetry.measure(|| trace.add_headers(&mut response));
+        allocations::append(&mut response, json, dispatch, telemetry);
         Ok(response)
     }
 
@@ -553,6 +561,43 @@ mod tests {
                 .all(|(key, _)| !key.starts_with("x-litepulse-state-block-"))
         );
     }
+
+    #[cfg(feature = "alloc-profile")]
+    #[test]
+    fn allocation_headers_partition_a_batch() {
+        let response = reply(Request {
+            method: "POST",
+            target: "/",
+            body: br#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},
+                        {"jsonrpc":"2.0","id":2,"method":"net_version"}]"#,
+            authorization: None,
+        })
+        .unwrap();
+        let counts = |name| {
+            let (_, text) = response
+                .headers
+                .iter()
+                .find(|(header, _)| *header == name)
+                .unwrap();
+            let (allocations, bytes) = text.split_once('/').unwrap();
+            (
+                allocations.parse::<u64>().unwrap(),
+                bytes.parse::<u64>().unwrap(),
+            )
+        };
+        let json = counts("x-litepulse-alloc-json");
+        let dispatch = counts("x-litepulse-alloc-dispatch");
+        let telemetry = counts("x-litepulse-alloc-telemetry");
+        assert_eq!(
+            counts("x-litepulse-alloc-rpc"),
+            (
+                json.0 + dispatch.0 + telemetry.0,
+                json.1 + dispatch.1 + telemetry.1
+            )
+        );
+        assert!(json.0 > 0);
+    }
+
     #[test]
     fn transaction_rpc_separates_invalid_params_from_invalid_envelopes() {
         for (params, code) in [
