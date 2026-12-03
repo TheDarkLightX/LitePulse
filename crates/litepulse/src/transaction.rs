@@ -313,13 +313,22 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn mined_json(&self, location: MinedLocation) -> Result<Value, TxError> {
+        self.mined_json_with_identity(location, self.sender()?, self.hash())
+    }
+
+    pub(crate) fn mined_json_with_identity(
+        &self,
+        location: MinedLocation,
+        sender: Address,
+        hash: Digest,
+    ) -> Result<Value, TxError> {
         let mut value = json!({
             "blockHash": data_hex(location.block_hash),
             "blockNumber": format!("{:#x}", location.block_number),
-            "from": data_hex(self.sender()?),
+            "from": data_hex(sender),
             "gas": format!("{:#x}", self.gas_limit()),
             "gasPrice": format!("{:#x}", self.effective_gas_price(location.base_fee)),
-            "hash": data_hex(self.hash()),
+            "hash": data_hex(hash),
             "input": data_hex(self.input),
             "nonce": format!("{:#x}", self.nonce()),
             "to": self.to().map(data_hex),

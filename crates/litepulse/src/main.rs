@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     io,
@@ -13,9 +14,10 @@ use std::{
 };
 
 use litepulse_verify::consensus::HeadAuthority;
+use serde_json::{Value, json};
 
 use litepulse::{
-    Rpc, dashboard,
+    CacheLimits, Rpc, dashboard,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
     engine::Engine,
     follow::Follower,
@@ -23,25 +25,29 @@ use litepulse::{
     jwt::JwtSecret,
     peers::PeerPool,
     read::Keccak,
+    retention::Usage as StoreUsage,
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
     status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
 };
 
-const USAGE: &str = "usage: litepulse --listen <IP:PORT> \
+const USAGE: &str = "usage: litepulse --listen <IP:PORT> --http.max-connections <COUNT> \
     [--beacon <URL> --beacon.max-response-bytes <BYTES> --peers <FILE> --datadir <DIRECTORY>] \
     [--headers.window <BLOCKS>] [--logs.window <BLOCKS>] \
     [--blocks.window <BLOCKS>] [--state.window <BLOCKS>] \
-    [--state.cache-entries <COUNT> --state.code-cache-bytes <BYTES>] \
+    [--headers.cache-bytes <BYTES>] \
+    [--history.body-cache-bytes <BYTES> --history.receipt-cache-bytes <BYTES>] \
+    [--state.cache-entries <COUNT> --state.cache-bytes <BYTES> --state.code-cache-bytes <BYTES>] \
     [--exec.read-set-bytes <BYTES>] \
     [--disk.limit <SIZE>] [--disk.total-limit <SIZE>] [--disk.watch <DIRECTORIES>] \
-    [--authrpc.listen <IP:PORT> --authrpc.jwtsecret <FILE>]";
+    [--authrpc.listen <IP:PORT> --authrpc.jwtsecret <FILE> --authrpc.max-connections <COUNT>]";
 
 struct Settings {
     address: SocketAddr,
     source: Option<Source>,
-    engine: Option<(SocketAddr, JwtSecret)>,
-    state_cache: Option<(NonZeroUsize, NonZeroUsize, NonZeroUsize)>,
+    http_connections: NonZeroUsize,
+    engine: Option<(SocketAddr, JwtSecret, NonZeroUsize)>,
+    cache: Option<CacheLimits>,
 }
 
 struct Source {
@@ -59,6 +65,12 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut datadir = None::<PathBuf>;
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
+    let mut http_connections = None::<NonZeroUsize>;
+    let mut engine_connections = None::<NonZeroUsize>;
+    let mut header_bytes = None::<NonZeroUsize>;
+    let mut body_bytes = None::<NonZeroUsize>;
+    let mut receipt_bytes = None::<NonZeroUsize>;
+    let mut state_bytes = None::<NonZeroUsize>;
     let mut windows = WindowConfig::default();
     let mut state_entries = None;
     let mut code_bytes = None;
@@ -79,6 +91,12 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
                     "--listen" => address = Some(value.parse()?),
+                    "--http.max-connections" => http_connections = Some(value.parse()?),
+                    "--authrpc.max-connections" => engine_connections = Some(value.parse()?),
+                    "--headers.cache-bytes" => header_bytes = Some(value.parse()?),
+                    "--history.body-cache-bytes" => body_bytes = Some(value.parse()?),
+                    "--history.receipt-cache-bytes" => receipt_bytes = Some(value.parse()?),
+                    "--state.cache-bytes" => state_bytes = Some(value.parse()?),
                     "--authrpc.listen" => auth_address = Some(value.parse()?),
                     "--beacon" => beacon = Some(value.to_owned()),
                     "--beacon.max-response-bytes" => response_bytes = Some(value.parse()?),
@@ -104,26 +122,52 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         }
     }
     let address = address.ok_or(USAGE)?;
-    let engine = match (auth_address, jwt_secret) {
-        (None, None) => None,
-        (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?)),
-        _ => return Err(USAGE.into()),
-    };
-    let state_cache = match (state_entries, code_bytes, read_set_bytes) {
-        (Some(entries), Some(bytes), Some(read_sets)) => Some((entries, bytes, read_sets)),
-        (None, None, None) if beacon.is_none() => None,
-        _ => {
-            return Err(
-                "set --state.cache-entries, --state.code-cache-bytes and --exec.read-set-bytes"
+    let http_connections = http_connections.ok_or("set --http.max-connections")?;
+    let engine =
+        match (auth_address, jwt_secret, engine_connections) {
+            (None, None, None) => None,
+            (Some(address), Some(path), Some(connections)) => {
+                Some((address, JwtSecret::read(path)?, connections))
+            }
+            _ => return Err(
+                "set --authrpc.listen, --authrpc.jwtsecret and --authrpc.max-connections together"
                     .into(),
-            );
+            ),
+        };
+    let cache = match (
+        state_entries,
+        state_bytes,
+        code_bytes,
+        read_set_bytes,
+        body_bytes,
+        receipt_bytes,
+    ) {
+        (
+            Some(state_entries),
+            Some(state_bytes),
+            Some(code_bytes),
+            Some(read_set_bytes),
+            Some(body_bytes),
+            Some(receipt_bytes),
+        ) if beacon.is_some() => Some(CacheLimits {
+            state_entries,
+            state_bytes,
+            code_bytes,
+            read_set_bytes,
+            body_bytes,
+            receipt_bytes,
+        }),
+        (None, None, None, None, None, None) if beacon.is_none() && header_bytes.is_none() => None,
+        _ => {
+            return Err("verified mode requires the history byte limits, --state.cache-entries, --state.cache-bytes, --state.code-cache-bytes and --exec.read-set-bytes".into());
         }
     };
     let source = match (beacon, response_bytes, peers, datadir) {
         (None, None, None, None) => None,
         (Some(beacon), Some(response_bytes), Some(peers), Some(datadir)) => {
             let beacon = Beacon::new(&beacon, response_bytes)?;
-            let window = HeaderWindow::with_authority(windows, authority)?;
+            let window = HeaderWindow::with_authority(windows, authority)?
+                .with_byte_cap(header_bytes.ok_or("set --headers.cache-bytes")?)?;
             let disk_limit = disk_limits.execution;
             let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
             std::fs::create_dir_all(&datadir)?;
@@ -145,7 +189,8 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         address,
         source,
         engine,
-        state_cache,
+        cache,
+        http_connections,
     }))
 }
 
@@ -179,7 +224,117 @@ fn disk_size(text: &str) -> Result<u64, io::Error> {
         .ok_or_else(invalid)
 }
 
+struct Retention {
+    ceiling: usize,
+    caps: BTreeMap<&'static str, usize>,
+    public: Shutdown,
+    engine: Option<Shutdown>,
+}
+
+impl Retention {
+    fn new(
+        rpc: &Rpc,
+        source: Option<&Source>,
+        status: &Status,
+        public: Shutdown,
+        engine: Option<Shutdown>,
+    ) -> io::Result<Self> {
+        let mut result = Self {
+            ceiling: 0,
+            caps: BTreeMap::new(),
+            public,
+            engine,
+        };
+        result.caps = result
+            .usage(rpc, source, status)?
+            .into_iter()
+            .map(|(name, value)| (name, value.cap))
+            .collect();
+        result.ceiling = result
+            .caps
+            .values()
+            .copied()
+            .try_fold(0, usize::checked_add)
+            .ok_or_else(retention_overflow)?;
+        Ok(result)
+    }
+
+    fn usage(
+        &self,
+        rpc: &Rpc,
+        source: Option<&Source>,
+        status: &Status,
+    ) -> io::Result<BTreeMap<&'static str, StoreUsage>> {
+        let fixed = |bytes| StoreUsage { bytes, cap: bytes };
+        let http = |shutdown: &Shutdown| {
+            let usage = shutdown.http_retention().ok_or_else(retention_overflow)?;
+            Ok::<_, io::Error>(StoreUsage {
+                bytes: usage.retained_bytes_upper,
+                cap: usage.cap,
+            })
+        };
+        let mut stores: BTreeMap<_, _> = rpc.retention_usage().collect();
+        stores.insert("publicHttp", http(&self.public)?);
+        if let Some(engine) = &self.engine {
+            stores.insert("engineHttp", http(engine)?);
+        }
+        if let Some(source) = source {
+            if let Some(headers) = source.follower.header_retention() {
+                stores.insert("headers", headers);
+            }
+            stores.insert(
+                "sessions",
+                source
+                    .follower
+                    .peers()
+                    .retention_usage()
+                    .ok_or_else(retention_overflow)?,
+            );
+            let beacon = source.follower.beacon();
+            stores.insert(
+                "beacon",
+                fixed(beacon.retained_bytes().ok_or_else(retention_overflow)?),
+            );
+            stores.insert("beaconDiagnostic", status.diagnostic_retention(beacon));
+            stores.insert(
+                "diskConfiguration",
+                fixed(
+                    source
+                        .disk
+                        .retained_bytes()
+                        .ok_or_else(retention_overflow)?,
+                ),
+            );
+        }
+        Ok(stores)
+    }
+
+    fn json(&self, rpc: &Rpc, source: Option<&Source>, status: &Status) -> Value {
+        let usage = self.usage(rpc, source, status).ok();
+        let stores = self
+            .caps
+            .iter()
+            .map(|(&name, &cap)| {
+                let bytes = usage
+                    .as_ref()
+                    .and_then(|usage| usage.get(name))
+                    .map(|store| store.bytes);
+                (name.to_owned(), json!({"bytes": bytes, "cap": cap}))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({"ceilingBytes": self.ceiling, "stores": stores})
+    }
+}
+
+fn retention_overflow() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "retained memory ceiling exceeds the platform size",
+    )
+}
+
 struct Operations {
+    retention: Retention,
     status: Status,
     usage: RwLock<Option<DiskUsage>>,
 }
@@ -228,7 +383,11 @@ impl Operations {
         if matches!(request.method, "GET" | "HEAD")
             && matches!(path, "/ready" | "/api/status" | "/metrics")
         {
-            let mut usage = rpc.operational_usage(follower);
+            let mut usage = if path == "/api/status" {
+                rpc.status_usage(follower)
+            } else {
+                rpc.operational_usage(follower)
+            };
             if let Some(disk) = self.usage.read().ok().and_then(|usage| *usage) {
                 usage.execution_bytes = Some(disk.execution);
                 usage.watched_bytes = Some(disk.watched);
@@ -252,7 +411,9 @@ impl Operations {
                 }
                 response
             } else {
-                Response::json(serde_json::to_vec(&snapshot.status_json())?)
+                let mut status = snapshot.status_json();
+                status["retainedMemory"] = self.retention.json(rpc, source, &self.status);
+                Response::json(serde_json::to_vec(&status)?)
             };
             response.headers.push(("Cache-Control", "no-store".into()));
             return Ok(response);
@@ -324,17 +485,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(());
     };
-    let server = Server::new(TcpListener::bind(settings.address)?)?;
+    let server = Server::with_connection_limit(
+        TcpListener::bind(settings.address)?,
+        settings.http_connections,
+    )?;
     let engine_listener = settings
         .engine
-        .map(|(address, secret)| {
-            Server::new(TcpListener::bind(address)?).map(|listener| (listener, Engine::new(secret)))
+        .map(|(address, secret, connections)| {
+            Server::with_connection_limit(TcpListener::bind(address)?, connections)
+                .map(|listener| (listener, Engine::new(secret)))
         })
         .transpose()?;
     let shutdown = server.shutdown_handle();
     let _signals = shutdown.install_signals()?;
-    let rpc = Arc::new(match settings.state_cache {
-        Some((entries, code_bytes, read_sets)) => Rpc::with_state(entries, code_bytes, read_sets)?,
+    let rpc = Arc::new(match settings.cache {
+        Some(cache) => Rpc::with_cache_limits(cache)?,
         None => Rpc::default(),
     });
     let source = settings.source.map(Arc::new);
@@ -342,8 +507,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|source| source.disk.check())
         .transpose()?;
+    let status = Status::new();
+    let retention = Retention::new(
+        &rpc,
+        source.as_deref(),
+        &status,
+        shutdown.clone(),
+        engine_listener
+            .as_ref()
+            .map(|(server, _)| server.shutdown_handle()),
+    )?;
+    eprintln!(
+        "LitePulse retained memory ceiling: {} bytes",
+        retention.ceiling
+    );
     let operations = Arc::new(Operations {
-        status: Status::new(),
+        retention,
+        status,
         usage: RwLock::new(usage),
     });
     let mut jobs = Vec::new();

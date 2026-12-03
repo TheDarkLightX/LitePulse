@@ -9,7 +9,7 @@
 //! }
 //! ```
 
-use std::{collections::HashMap, fmt, hash::Hash, num::NonZeroUsize, sync::Arc};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use litepulse_verify::{
     consensus::Verified,
@@ -17,9 +17,15 @@ use litepulse_verify::{
     trie::Digest,
 };
 
-use super::CheckedCode;
+use super::{CheckedCode, StateCacheUsage};
+use crate::{
+    CacheUsage,
+    retained_index::{
+        Index, ReserveError, Retained, arc_backing, commit_growth, stage_growth, vec_backing,
+    },
+};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Key {
     Account(Address),
     Storage(Address, Word),
@@ -32,6 +38,7 @@ enum Value {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum StoreError {
+    ByteCapacity { limit: usize },
     Capacity { limit: usize },
     Allocation,
 }
@@ -40,6 +47,9 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capacity { limit } => write!(f, "verified state store is full ({limit} entries)"),
+            Self::ByteCapacity { limit } => {
+                write!(f, "verified state store is full ({limit} backing bytes)")
+            }
             Self::Allocation => f.write_str("could not allocate a verified state store entry"),
         }
     }
@@ -47,47 +57,64 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+impl StoreError {
+    fn reserve(error: ReserveError, limit: usize) -> Self {
+        match error {
+            ReserveError::Limit => Self::ByteCapacity { limit },
+            ReserveError::Allocation => Self::Allocation,
+        }
+    }
+}
+
+impl Retained for Value {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Account(_) => arc_backing::<Verified<Option<Account>>>(),
+            Self::Storage(_) => arc_backing::<Verified<Word>>(),
+        }
+    }
+
+    fn uniquely_owned(&mut self) -> bool {
+        match self {
+            Self::Account(value) => Arc::get_mut(value).is_some(),
+            Self::Storage(value) => Arc::get_mut(value).is_some(),
+        }
+    }
+}
+
+impl Retained for Arc<Verified<Vec<u8>>> {
+    fn bytes(&self) -> usize {
+        arc_backing::<Verified<Vec<u8>>>() + self.value().capacity()
+    }
+
+    fn uniquely_owned(&mut self) -> bool {
+        Arc::get_mut(self).is_some()
+    }
+}
+
 /// The reader supplies the address or slot from its proof request. Each value's
 /// snapshot is selected by the kernel-issued token's root. Lookup takes the
 /// independently resolved request root, including for a request for the latest head.
 pub(super) struct Store {
     arena: Arena<Key, Value>,
-    code: Option<CodeCache<Verified<Vec<u8>>>>,
+    code: Option<CodeCache<Arc<Verified<Vec<u8>>>>>,
 }
 
 struct CodeCache<T> {
-    values: HashMap<Digest, Arc<T>>,
+    values: Index<Digest, T>,
     limit: NonZeroUsize,
-    bytes: usize,
 }
 
-impl<T> CodeCache<T> {
+impl<T: Clone + Retained> CodeCache<T> {
     fn new(limit: NonZeroUsize) -> Self {
         Self {
-            values: HashMap::new(),
+            values: Index::new(),
             limit,
-            bytes: 0,
         }
     }
 
-    fn retain(&mut self, hash: Digest, payload: usize, value: &Arc<T>) {
-        if self.values.contains_key(&hash) {
-            return;
-        }
-        // Charge one map key, shared handle, and owned token alongside the payload.
-        let Some(total) = self
-            .bytes
-            .checked_add(size_of::<(Digest, Arc<T>)>())
-            .and_then(|total| total.checked_add(size_of::<T>()))
-            .and_then(|total| total.checked_add(payload))
-        else {
-            return;
-        };
-        if total > self.limit.get() || self.values.try_reserve(1).is_err() {
-            return;
-        }
-        self.values.insert(hash, Arc::clone(value));
-        self.bytes = total;
+    fn retain(&mut self, hash: Digest, value: &T) {
+        let _ = self.values.insert(hash, value.clone(), self.limit.get());
     }
 }
 
@@ -95,9 +122,31 @@ impl Store {
     /// The caller chooses a limit on live cached values. A request that holds an
     /// `Arc` keeps its value alive across eviction until the request releases it.
     pub(super) fn new(max_entries: NonZeroUsize, code_bytes: Option<NonZeroUsize>) -> Self {
+        Self::with_caps(max_entries, None, code_bytes)
+    }
+
+    pub(super) fn with_caps(
+        max_entries: NonZeroUsize,
+        arena_bytes: Option<NonZeroUsize>,
+        code_bytes: Option<NonZeroUsize>,
+    ) -> Self {
         Self {
-            arena: Arena::new(max_entries),
+            arena: Arena::with_cap(max_entries, arena_bytes),
             code: code_bytes.map(CodeCache::new),
+        }
+    }
+
+    pub(super) fn usage(&mut self) -> StateCacheUsage {
+        self.arena.reap();
+        StateCacheUsage {
+            arena: CacheUsage {
+                bytes: self.arena.bytes,
+                cap: self.arena.max_bytes,
+            },
+            code: self.code.as_ref().map(|code| CacheUsage {
+                bytes: code.values.bytes(),
+                cap: Some(code.limit),
+            }),
         }
     }
 
@@ -168,7 +217,7 @@ impl Store {
         let CheckedCode { hash, token } = code;
         let token = Arc::new(token);
         if let Some(cache) = &mut self.code {
-            cache.retain(hash, token.value().len(), &token);
+            cache.retain(hash, &token);
         }
         token
     }
@@ -183,8 +232,10 @@ impl Store {
         self.arena
             .snapshots
             .iter()
-            .filter(|(prior, _)| **prior != root)
             .filter_map(|(prior, snapshot)| {
+                if *prior == root {
+                    return None;
+                }
                 let Value::Account(account) = snapshot.get(&Key::Account(address))? else {
                     return None;
                 };
@@ -195,7 +246,7 @@ impl Store {
             .filter(|hash| {
                 self.code
                     .as_ref()
-                    .is_none_or(|cache| !cache.values.contains_key(hash))
+                    .is_none_or(|cache| cache.values.get(hash).is_none())
             })
     }
 
@@ -204,56 +255,30 @@ impl Store {
     }
 }
 
-#[cfg_attr(test, derive(Clone))]
-struct Snapshot<K, V> {
-    index: HashMap<K, usize>,
-    values: Vec<V>,
-}
-
-impl<K: Eq + Hash, V> Snapshot<K, V> {
-    fn new() -> Self {
-        Self {
-            index: HashMap::new(),
-            values: Vec::new(),
-        }
-    }
-
-    fn get(&self, key: &K) -> Option<&V> {
-        self.values.get(*self.index.get(key)?)
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.values.get_mut(*self.index.get(key)?)
-    }
-
-    fn append(&mut self, key: K, value: V) -> Result<(), StoreError> {
-        self.index
-            .try_reserve(1)
-            .map_err(|_| StoreError::Allocation)?;
-        self.values
-            .try_reserve(1)
-            .map_err(|_| StoreError::Allocation)?;
-        let offset = self.values.len();
-        self.values.push(value);
-        self.index.insert(key, offset);
-        Ok(())
-    }
-}
-
-#[cfg_attr(test, derive(Clone))]
 struct Arena<K, V> {
-    snapshots: HashMap<Digest, Snapshot<K, V>>,
+    snapshots: Vec<(Digest, Index<K, V>)>,
     max_entries: NonZeroUsize,
+    max_bytes: Option<NonZeroUsize>,
     entries: usize,
+    bytes: usize,
+    retired: bool,
     head: Option<Digest>,
 }
 
-impl<K: Eq + Hash, V> Arena<K, V> {
+impl<K: Ord, V: Retained> Arena<K, V> {
+    #[cfg(test)]
     fn new(max_entries: NonZeroUsize) -> Self {
+        Self::with_cap(max_entries, None)
+    }
+
+    fn with_cap(max_entries: NonZeroUsize, max_bytes: Option<NonZeroUsize>) -> Self {
         Self {
-            snapshots: HashMap::new(),
+            snapshots: Vec::new(),
             max_entries,
+            max_bytes,
             entries: 0,
+            bytes: 0,
+            retired: false,
             head: None,
         }
     }
@@ -266,47 +291,127 @@ impl<K: Eq + Hash, V> Arena<K, V> {
         self.head
     }
 
+    fn root_index(&self, root: Digest) -> Result<usize, usize> {
+        self.snapshots
+            .binary_search_by_key(&root, |(known, _)| *known)
+    }
+
     fn admit(&mut self, root: Digest, key: K, value: V) -> Result<(), StoreError> {
-        if let Some(old) = self
-            .snapshots
-            .get_mut(&root)
-            .and_then(|snapshot| snapshot.get_mut(&key))
-        {
-            *old = value;
-            return Ok(());
+        self.reap();
+        let root_index = self.root_index(root);
+        if let Ok(index) = root_index {
+            let snapshot = &mut self.snapshots[index].1;
+            if snapshot.get(&key).is_some() {
+                // The checked pair (root, key) determines one value. Keeping its
+                // incumbent allocation avoids retiring a duplicate proof token.
+                if self.max_bytes.is_none() {
+                    let before = snapshot.bytes();
+                    let _ = snapshot.replace_unbounded(&key, value);
+                    self.bytes = self.bytes - before + snapshot.bytes();
+                }
+                return Ok(());
+            }
         }
         if self.entries == self.max_entries.get() {
             return Err(StoreError::Capacity {
                 limit: self.max_entries.get(),
             });
         }
-        if let Some(snapshot) = self.snapshots.get_mut(&root) {
-            snapshot.append(key, value)?;
-        } else {
-            self.snapshots
-                .try_reserve(1)
-                .map_err(|_| StoreError::Allocation)?;
-            let mut snapshot = Snapshot::new();
-            snapshot.append(key, value)?;
-            self.snapshots.insert(root, snapshot);
+        let limit = self.max_bytes.map_or(usize::MAX, NonZeroUsize::get);
+        let remaining = limit - self.bytes;
+        match root_index {
+            Ok(index) => {
+                let snapshot = &mut self.snapshots[index].1;
+                let before = snapshot.bytes();
+                snapshot
+                    .insert(key, value, before + remaining)
+                    .map_err(|error| StoreError::reserve(error, limit))?;
+                self.bytes += snapshot.bytes() - before;
+            }
+            Err(index) => {
+                let mut snapshot = Index::new();
+                snapshot
+                    .insert(key, value, remaining)
+                    .map_err(|error| StoreError::reserve(error, limit))?;
+                let snapshot_bytes = snapshot.bytes();
+                let prior_root_backing = vec_backing(&self.snapshots);
+                let staged = stage_growth(&self.snapshots, remaining - snapshot_bytes)
+                    .map_err(|error| StoreError::reserve(error, limit))?;
+                commit_growth(&mut self.snapshots, staged);
+                self.snapshots.insert(index, (root, snapshot));
+                self.bytes += snapshot_bytes + vec_backing(&self.snapshots) - prior_root_backing;
+            }
         }
-        // Replacements do not increase the count, and the capacity check leaves room for one.
         self.entries += 1;
         Ok(())
     }
 
     fn get(&self, root: Digest, key: &K) -> Option<&V> {
-        self.snapshots.get(&root)?.get(key)
+        self.snapshots.get(self.root_index(root).ok()?)?.1.get(key)
     }
 
     fn evict(&mut self, root: Digest) -> usize {
-        let Some(snapshot) = self.snapshots.remove(&root) else {
+        let Ok(index) = self.root_index(root) else {
             return 0;
         };
-        let removed = snapshot.values.len();
-        // The global count is the sum of all snapshot lengths before removal.
+        let snapshot = &mut self.snapshots[index].1;
+        let removed = snapshot.len();
+        if self.max_bytes.is_some() {
+            let before = snapshot.bytes();
+            snapshot.retire_all();
+            self.bytes -= before - snapshot.bytes();
+            self.retired |= snapshot.has_retired();
+        } else {
+            self.bytes -= snapshot.bytes();
+        }
+        if !snapshot.has_retired() {
+            self.snapshots.remove(index);
+        }
         self.entries -= removed;
+        self.release_empty_root_index();
         removed
+    }
+
+    fn reap(&mut self) {
+        if !self.retired {
+            return;
+        }
+        let bytes = &mut self.bytes;
+        let mut retired = false;
+        self.snapshots.retain_mut(|(_, snapshot)| {
+            let before = snapshot.bytes();
+            snapshot.reap();
+            *bytes -= before - snapshot.bytes();
+            retired |= snapshot.has_retired();
+            snapshot.has_retired() || snapshot.len() > 0
+        });
+        self.retired = retired;
+        self.release_empty_root_index();
+    }
+
+    fn release_empty_root_index(&mut self) {
+        if self.snapshots.is_empty() {
+            self.bytes -= vec_backing(&self.snapshots);
+            self.snapshots = Vec::new();
+        }
+    }
+}
+
+#[cfg(test)]
+impl<K: Clone + Ord, V: Clone + Retained> Clone for Arena<K, V> {
+    fn clone(&self) -> Self {
+        let snapshots = self.snapshots.clone();
+        let bytes =
+            vec_backing(&snapshots) + snapshots.iter().map(|(_, row)| row.bytes()).sum::<usize>();
+        Self {
+            snapshots,
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+            entries: self.entries,
+            bytes,
+            retired: self.retired,
+            head: self.head,
+        }
     }
 }
 
@@ -322,28 +427,35 @@ mod tests {
     const LIMIT: usize = 3;
     const MAX_LENGTH: usize = 5;
 
+    impl Retained for Arc<Vec<u8>> {
+        fn bytes(&self) -> usize {
+            arc_backing::<Vec<u8>>() + self.capacity()
+        }
+
+        fn uniquely_owned(&mut self) -> bool {
+            Arc::get_mut(self).is_some()
+        }
+    }
+
     #[test]
-    fn code_retention_charges_the_key_handle_token_and_bytes_once() {
-        let bytes = Arc::new(vec![0x60_u8, 0x00]);
+    fn code_retention_charges_spare_capacity_and_preserves_exact_fit() {
+        let mut payload = Vec::with_capacity(16);
+        payload.push(0x60_u8);
+        let bytes = Arc::new(payload);
         let hash = [1; 32];
-        let charge =
-            size_of::<Digest>() + size_of::<Arc<Vec<u8>>>() + size_of::<Vec<u8>>() + bytes.len();
+        let charge = Index::<Digest, Arc<Vec<u8>>>::entry_bytes(bytes.bytes());
         let mut undersized = CodeCache::new(NonZeroUsize::new(charge - 1).unwrap());
-        undersized.retain(hash, bytes.len(), &bytes);
-        assert!(undersized.values.is_empty());
+        undersized.retain(hash, &bytes);
+        assert_eq!(undersized.values.bytes(), 0);
+        assert!(undersized.values.get(&hash).is_none());
 
         let mut cache = CodeCache::new(NonZeroUsize::new(charge).unwrap());
-        cache.retain(hash, bytes.len(), &bytes);
-        cache.retain(hash, bytes.len(), &Arc::new(bytes.as_ref().clone()));
-        cache.retain([2; 32], bytes.len(), &bytes);
+        cache.retain(hash, &bytes);
+        cache.retain(hash, &Arc::new(bytes.as_ref().clone()));
+        cache.retain([2; 32], &bytes);
         assert!(Arc::ptr_eq(cache.values.get(&hash).unwrap(), &bytes));
-        assert!(!cache.values.contains_key(&[2; 32]));
-        assert_eq!(cache.bytes, charge);
-
-        let mut overflow = CodeCache::new(NonZeroUsize::MAX);
-        overflow.retain(hash, usize::MAX, &bytes);
-        assert!(overflow.values.is_empty());
-        assert_eq!(overflow.bytes, 0);
+        assert!(cache.values.get(&[2; 32]).is_none());
+        assert_eq!(cache.values.bytes(), charge);
     }
 
     // A synthetic token for the private arena. The production adapter derives the
@@ -353,6 +465,24 @@ mod tests {
         root: Digest,
         key: u8,
         second_value: bool,
+    }
+
+    impl Retained for Tagged {
+        fn bytes(&self) -> usize {
+            0
+        }
+        fn uniquely_owned(&mut self) -> bool {
+            true
+        }
+    }
+
+    impl Retained for Arc<Tagged> {
+        fn bytes(&self) -> usize {
+            arc_backing::<Tagged>()
+        }
+        fn uniquely_owned(&mut self) -> bool {
+            Arc::get_mut(self).is_some()
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -485,6 +615,51 @@ mod tests {
             compare_histories(&arena, &Model::default(), &actions, &mut Vec::new()),
             2_000_719
         );
+    }
+
+    #[test]
+    fn exact_fit_eviction_hides_the_key_but_charges_pins_until_retry() {
+        let [first, second] = ROOTS;
+        let key = KEYS[0];
+        let value = |root| {
+            Arc::new(Tagged {
+                root,
+                key,
+                second_value: false,
+            })
+        };
+        let cap = size_of::<(Digest, Index<u8, Arc<Tagged>>)>()
+            + Index::<u8, Arc<Tagged>>::entry_bytes(arc_backing::<Tagged>());
+        let mut undersized = Arena::with_cap(NonZeroUsize::MAX, NonZeroUsize::new(cap - 1));
+        assert_eq!(
+            undersized.admit(first, key, value(first)),
+            Err(StoreError::ByteCapacity { limit: cap - 1 })
+        );
+        assert_eq!(undersized.bytes, 0);
+        assert_eq!(undersized.entries, 0);
+
+        let mut arena = Arena::with_cap(NonZeroUsize::MAX, NonZeroUsize::new(cap));
+        let first_value = value(first);
+        let weak = Arc::downgrade(&first_value);
+        arena.admit(first, key, Arc::clone(&first_value)).unwrap();
+        arena.admit(first, key, value(first)).unwrap();
+        assert!(Arc::ptr_eq(arena.get(first, &key).unwrap(), &first_value));
+        assert_eq!(arena.bytes, cap);
+        assert_eq!(arena.evict(first), 1);
+        assert!(arena.get(first, &key).is_none());
+        assert_eq!(
+            arena.admit(second, key, value(second)),
+            Err(StoreError::ByteCapacity { limit: cap })
+        );
+        drop(first_value);
+        assert_eq!(
+            arena.admit(second, key, value(second)),
+            Err(StoreError::ByteCapacity { limit: cap })
+        );
+        drop(weak);
+        arena.admit(second, key, value(second)).unwrap();
+        assert_eq!(arena.bytes, cap);
+        assert_eq!(arena.get(second, &key).unwrap().root, second);
     }
 
     #[test]

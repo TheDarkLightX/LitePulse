@@ -124,6 +124,14 @@ impl DiskGuard {
         })
     }
 
+    pub fn retained_bytes(&self) -> Option<usize> {
+        let paths = self.watched.capacity() * size_of::<PathBuf>();
+        self.watched.iter().try_fold(
+            self.execution.capacity().checked_add(paths)?,
+            |sum, path| sum.checked_add(path.capacity()),
+        )
+    }
+
     pub fn measure(&self) -> Result<DiskUsage, Error> {
         let _hold = self.writes.lock().map_err(|_| Error::LockUnavailable)?;
         self.scan()

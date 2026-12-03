@@ -15,15 +15,19 @@ mod live_call;
 pub mod peers;
 pub mod read;
 pub mod receipts;
+pub mod retention;
 pub mod runtime;
 pub mod serve;
 pub mod status;
 pub mod submit;
 pub mod transaction;
 
+mod retained_index;
 mod rpc;
+
+pub use retained_index::CacheUsage;
 mod schedule;
 
-pub use rpc::{BATCH_LIMIT, Rpc, reply, reply_with_head};
+pub use rpc::{BATCH_LIMIT, CacheLimits, Rpc, reply, reply_with_head};
 
 mod per_head;

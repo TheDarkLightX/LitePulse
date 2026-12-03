@@ -219,7 +219,7 @@ fn quantity(value: impl fmt::LowerHex) -> Value {
     Value::String(format!("0x{value:x}"))
 }
 
-fn data(bytes: impl AsRef<[u8]>) -> Value {
+pub(crate) fn data(bytes: impl AsRef<[u8]>) -> Value {
     Value::String(format!("0x{}", hex::encode(bytes)))
 }
 
@@ -299,6 +299,15 @@ impl VerifiedBody {
         &self.header
     }
 
+    pub(crate) fn backing_bytes(&self) -> usize {
+        // Vec allocations have a representable layout. Include spare slots.
+        self.transactions.capacity() * size_of::<Box<[u8]>>()
+            + self.transactions.iter().map(|tx| tx.len()).sum::<usize>()
+            + self.withdrawals.as_ref().map_or(0, |withdrawals| {
+                withdrawals.capacity() * size_of::<Withdrawal>()
+            })
+    }
+
     /// Exact consensus envelopes, in their committed order.
     pub fn transactions(&self) -> &[Box<[u8]>] {
         &self.transactions
@@ -313,24 +322,38 @@ impl VerifiedBody {
     }
 
     pub fn block_json(&self, full: bool) -> Result<Value, Error> {
+        self.render_block(|base_fee| {
+            self.transactions
+                .iter()
+                .enumerate()
+                .map(|(index, envelope)| {
+                    if full {
+                        Ok(Transaction::decode(envelope)?.mined_json(MinedLocation {
+                            block_hash: self.header.hash(),
+                            block_number: self.header.number(),
+                            transaction_index: u64::try_from(index)
+                                .map_err(|_| Error::SizeOverflow)?,
+                            base_fee,
+                        })?)
+                    } else {
+                        Ok(data(Keccak.hash(envelope)))
+                    }
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn render_block(
+        &self,
+        transactions: impl FnOnce(Option<U256>) -> Result<Vec<Value>, Error>,
+    ) -> Result<Value, Error> {
         let head = HeaderFields::decode(&self.header)?;
         let mut output = head.json_fields();
-        let mut transactions = Vec::new();
-        for (index, envelope) in self.transactions.iter().enumerate() {
-            let transaction = if full {
-                Transaction::decode(envelope)?.mined_json(MinedLocation {
-                    block_hash: self.header.hash(),
-                    block_number: self.header.number(),
-                    transaction_index: u64::try_from(index).map_err(|_| Error::SizeOverflow)?,
-                    base_fee: head.base_fee(),
-                })?
-            } else {
-                data(Keccak.hash(envelope))
-            };
-            transactions.push(transaction);
-        }
         output.insert("size".to_owned(), quantity(self.block_size));
-        output.insert("transactions".to_owned(), Value::Array(transactions));
+        output.insert(
+            "transactions".to_owned(),
+            Value::Array(transactions(head.base_fee())?),
+        );
         if let Some(withdrawals) = &self.withdrawals {
             output.insert(
                 "withdrawals".to_owned(),
@@ -466,12 +489,20 @@ fn list_size(payload: usize) -> Result<usize, Error> {
 }
 
 #[cfg(test)]
+pub(crate) fn empty_body_fixture() -> Arc<VerifiedBody> {
+    let empty = [0xc0];
+    let wire = tests::fixture_header(&[], &empty, None);
+    let header = crate::head::fixture_header(Keccak.hash(&wire), &wire).unwrap();
+    Arc::new(VerifiedBody::check(header, &tests::list(&[&empty, &empty])).unwrap())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use litepulse_verify::ordered;
     use litepulse_wire::rlp::{encode_bytes, encode_list, encode_uint};
 
-    fn list(fields: &[&[u8]]) -> Vec<u8> {
+    pub(super) fn list(fields: &[&[u8]]) -> Vec<u8> {
         let mut wire = Vec::new();
         encode_list(&mut wire, &fields.concat());
         wire
@@ -483,7 +514,7 @@ mod tests {
         wire
     }
 
-    fn fixture_header(
+    pub(super) fn fixture_header(
         transactions: &[&[u8]],
         ommers: &[u8],
         withdrawals: Option<&[&[u8]]>,

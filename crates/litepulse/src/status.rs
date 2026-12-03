@@ -51,6 +51,37 @@ pub struct Usage {
     pub head_transactions: Option<usize>,
     pub gas_price_gwei: Option<f64>,
     pub(crate) history_prefetch: Option<HistoryPrefetch>,
+    pub(crate) history_coverage: Option<HistoryCoverage>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryCoverage {
+    pub(crate) head_number: u64,
+    pub(crate) head_hash: Digest,
+    pub(crate) expected_blocks: u64,
+    pub(crate) canonical_headers: u64,
+    pub(crate) canonical_bodies: u64,
+    pub(crate) canonical_receipts: u64,
+}
+
+impl HistoryCoverage {
+    fn json(self, head: &Block) -> Option<Value> {
+        let hash = format!("0x{}", hex::encode(self.head_hash));
+        if self.head_number != head.number || hash != head.hash {
+            return None;
+        }
+        Some(json!({
+            "headNumber": self.head_number,
+            "headHash": hash,
+            "expectedBlocks": self.expected_blocks,
+            "canonicalHeaders": self.canonical_headers,
+            "canonicalBodies": self.canonical_bodies,
+            "canonicalReceipts": self.canonical_receipts,
+            "complete": self.canonical_headers == self.expected_blocks
+                && self.canonical_bodies == self.expected_blocks
+                && self.canonical_receipts == self.expected_blocks,
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +119,7 @@ struct SyncSample {
 #[derive(Default)]
 struct BeaconObservation {
     sample: Option<SyncSample>,
-    error: Option<String>,
+    error: Option<Box<str>>,
     down_since: Option<Instant>,
     last_slot: Option<(u64, Instant)>,
 }
@@ -96,7 +127,7 @@ struct BeaconObservation {
 #[derive(Default)]
 struct Consensus {
     sample: Option<SyncSample>,
-    error: Option<String>,
+    error: Option<Box<str>>,
     down: Duration,
     stalled: Duration,
 }
@@ -200,11 +231,24 @@ impl Status {
                 }
                 Err(error) => {
                     state.sample = None;
-                    state.error = Some(error.to_string());
+                    let mut message = error.to_string();
+                    let end =
+                        message.floor_char_boundary(beacon.response_limit().min(message.len()));
+                    message.truncate(end);
+                    state.error = Some(message.into_boxed_str());
                     state.down_since.get_or_insert(now);
                 }
             }
         }
+    }
+
+    pub fn diagnostic_retention(&self, beacon: &Beacon) -> crate::retention::Usage {
+        // Diagnostics share the endpoint's positive caller-supplied input bound.
+        let cap = beacon.response_limit();
+        let bytes = self.beacon.lock().map_or(cap, |state| {
+            state.error.as_ref().map_or(0, |error| error.len())
+        });
+        crate::retention::Usage { bytes, cap }
     }
 
     /// Count one public HTTP RPC request, including a whole JSON-RPC batch.
@@ -701,6 +745,7 @@ impl Snapshot {
             )),
             ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
+            ("historyCoverage".into(), head.and_then(|head| self.usage.history_coverage?.json(head)).unwrap_or(Value::Null)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
             ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
             ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
