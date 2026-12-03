@@ -127,9 +127,11 @@ fn crawl(
                 .as_deref()
                 .map(litepulse_wire::discovery::Record::decode)
                 .transpose()?;
-            let fork = record.as_ref().and_then(|record| record.eth);
+            let fork = record.as_ref().and_then(|record| record.fork_id());
             let correct_fork = fork.is_some_and(|fork| run.target.head.accepts_fork(fork));
-            let snap = record.as_ref().is_some_and(|record| record.snap);
+            let snap = record
+                .as_ref()
+                .is_some_and(|record| record.advertises_snap());
             let selected =
                 advertised.tcp != 0 && is_advertised_public(&peer) && !excluded.contains(&id);
             row(
@@ -141,9 +143,9 @@ fn crawl(
                 "enode": enode_url(&peer)?,
                     "selected": selected, "excluded_control": excluded.contains(&id),
                     "enr": enr.as_ref().map(hex::encode),
-                    "enr_seq": record.as_ref().map(|record| record.sequence),
-                    "enr_ipv4": record.as_ref().and_then(|record| record.v4).map(endpoint_json),
-                    "enr_ipv6": record.as_ref().and_then(|record| record.v6).map(endpoint_json),
+                    "enr_seq": record.as_ref().map(|record| record.sequence()),
+                    "enr_ipv4": record.as_ref().and_then(|record| record.ipv4_endpoint()).map(endpoint_json),
+                    "enr_ipv6": record.as_ref().and_then(|record| record.ipv6_endpoint()).map(endpoint_json),
                     "enr_eth_hash": fork.map(|fork| hex::encode(fork.hash)), "enr_eth_next": fork.map(|fork| fork.next),
                     "enr_snap": snap, "enr_fork_compatible": correct_fork, "enr_predicted": correct_fork && snap,
                 }),
@@ -249,7 +251,7 @@ impl Discovery<'_> {
         };
         let mut bonded = false;
         self.exchange(peer, &ping, |packet, token| {
-            if let Payload::Pong { reply, .. } = packet.payload
+            if let Payload::Pong { reply, .. } = packet.into_payload()
                 && token == reply
             {
                 bonded = true;
@@ -273,9 +275,9 @@ impl Discovery<'_> {
             expires: expiration()?,
         };
         self.exchange(peer, &request, |packet, token| {
-            if let Payload::EnrResponse { reply, record } = packet.payload
+            if let Payload::EnrResponse { reply, record } = packet.into_payload()
                 && reply == token
-                && record.key == peer.key
+                && record.key() == &peer.key
             {
                 enr = Some(record.encode().to_vec());
             }
@@ -296,7 +298,7 @@ impl Discovery<'_> {
             self.exchange(peer, &query, |packet, _| {
                 if let Payload::Neighbors {
                     nodes: advertised, ..
-                } = packet.payload
+                } = packet.into_payload()
                 {
                     let available = BUCKET_SIZE.saturating_sub(nodes.len());
                     nodes.extend(advertised.into_iter().take(available));
@@ -368,22 +370,22 @@ impl Discovery<'_> {
             let Ok(packet) = Packet::decode(bytes) else {
                 continue;
             };
-            if packet.signer != peer.key
+            if packet.signer() != &peer.key
                 || packet
-                    .payload
+                    .payload()
                     .expiry()
                     .is_some_and(|expiry| expiry < timestamp())
             {
                 continue;
             }
-            if let Payload::Ping { from, .. } = packet.payload {
+            if let Payload::Ping { from, .. } = packet.payload() {
                 let reply = Payload::Pong {
                     to: Endpoint {
                         ip: source.ip(),
                         udp: source.port(),
                         tcp: from.tcp,
                     },
-                    reply: packet.hash,
+                    reply: packet.hash(),
                     expires: expiration()?,
                     sequence: None,
                 };

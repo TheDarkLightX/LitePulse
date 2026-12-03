@@ -5,18 +5,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::{
+    messages::{ForkId, Hash},
+    rlp::{self, Item, List, encode_bytes, encode_list, encode_uint},
+};
 use k256::{
     PublicKey, SecretKey,
     ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey, signature::hazmat::PrehashVerifier},
     elliptic_curve::sec1::ToEncodedPoint,
 };
 use sha3::{Digest, Keccak256};
-use thiserror::Error;
-
-use crate::{
-    messages::{ForkId, Hash},
-    rlp::{self, Item, List, encode_bytes, encode_list, encode_uint},
-};
 
 /// Discovery v4 datagram limit from EIP-8.
 pub const MAX_DATAGRAM: usize = 1280;
@@ -28,24 +26,40 @@ const RECOVERY_OFFSET: usize = HASH_LEN + SIG_LEN;
 const KIND_OFFSET: usize = RECOVERY_OFFSET + 1;
 const HEAD_LEN: usize = KIND_OFFSET + 1;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error("invalid discovery packet size")]
     Size,
-    #[error("invalid discovery packet hash")]
     Hash,
-    #[error("invalid discovery or ENR signature")]
     Signature,
-    #[error("invalid secp256k1 key")]
     PublicKey,
-    #[error("unknown discovery message kind {0}")]
     Kind(u8),
-    #[error("invalid discovery endpoint")]
     Endpoint,
-    #[error("invalid ENR identity or key ordering")]
     Record,
-    #[error(transparent)]
-    Rlp(#[from] rlp::Error),
+    Rlp(rlp::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rlp(error) => write!(f, "discovery RLP: {error}"),
+            reason => write!(f, "discovery {reason:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rlp(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rlp::Error> for Error {
+    fn from(error: rlp::Error) -> Self {
+        Self::Rlp(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,34 +193,40 @@ impl Payload<'_> {
                 body.extend_from_slice(record.encode());
             }
         }
-        let mut signed = vec![self.code()];
-        encode_list(&mut signed, &body);
-        if signed.len() > MAX_DATAGRAM - KIND_OFFSET {
-            return Err(Error::Size);
-        }
-        let signing = SigningKey::from(secret);
-        let hash = Keccak256::digest(&signed);
-        let (signature, recovery) = signing
-            .sign_prehash_recoverable(&hash)
-            .map_err(|_| Error::Signature)?;
-        let mut packet = vec![0; HASH_LEN];
-        packet.extend_from_slice(&signature.to_bytes());
-        packet.push(recovery.to_byte());
-        packet.extend_from_slice(&signed);
-        let hash = Keccak256::digest(packet.get(HASH_LEN..).ok_or(Error::Size)?);
-        packet
-            .get_mut(..HASH_LEN)
-            .ok_or(Error::Size)?
-            .copy_from_slice(&hash);
-        Ok(packet)
+        let mut canonical = Vec::new();
+        encode_list(&mut canonical, &body);
+        sign_datagram(self.code(), &canonical, secret)
     }
+}
+
+fn sign_datagram(code: u8, body: &[u8], secret: &SecretKey) -> Result<Vec<u8>, Error> {
+    let mut signed = vec![code];
+    signed.extend_from_slice(body);
+    if signed.len() > MAX_DATAGRAM - KIND_OFFSET {
+        return Err(Error::Size);
+    }
+    let signing = SigningKey::from(secret);
+    let hash = Keccak256::digest(&signed);
+    let (signature, recovery) = signing
+        .sign_prehash_recoverable(&hash)
+        .map_err(|_| Error::Signature)?;
+    let mut packet = vec![0; HASH_LEN];
+    packet.extend_from_slice(&signature.to_bytes());
+    packet.push(recovery.to_byte());
+    packet.extend_from_slice(&signed);
+    let hash = Keccak256::digest(packet.get(HASH_LEN..).ok_or(Error::Size)?);
+    packet
+        .get_mut(..HASH_LEN)
+        .ok_or(Error::Size)?
+        .copy_from_slice(&hash);
+    Ok(packet)
 }
 
 #[derive(Debug)]
 pub struct Packet<'a> {
-    pub hash: Hash,
-    pub signer: PublicKey,
-    pub payload: Payload<'a>,
+    hash: Hash,
+    signer: PublicKey,
+    payload: Payload<'a>,
     bytes: &'a [u8],
 }
 
@@ -287,6 +307,22 @@ impl<'a> Packet<'a> {
         })
     }
 
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+
+    pub fn signer(&self) -> &PublicKey {
+        &self.signer
+    }
+
+    pub fn payload(&self) -> &Payload<'a> {
+        &self.payload
+    }
+
+    pub fn into_payload(self) -> Payload<'a> {
+        self.payload
+    }
+
     pub fn encode(&self) -> &'a [u8] {
         self.bytes
     }
@@ -296,12 +332,12 @@ impl<'a> Packet<'a> {
 /// canonical wire bytes for replay and are never used to choose an endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record<'a> {
-    pub sequence: u64,
-    pub key: PublicKey,
-    pub eth: Option<ForkId>,
-    pub snap: bool,
-    pub v4: Option<Endpoint>,
-    pub v6: Option<Endpoint>,
+    sequence: u64,
+    key: PublicKey,
+    eth: Option<ForkId>,
+    snap: bool,
+    v4: Option<Endpoint>,
+    v6: Option<Endpoint>,
     bytes: &'a [u8],
 }
 
@@ -391,6 +427,30 @@ impl<'a> Record<'a> {
             }),
             bytes,
         })
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn key(&self) -> &PublicKey {
+        &self.key
+    }
+
+    pub fn fork_id(&self) -> Option<ForkId> {
+        self.eth
+    }
+
+    pub fn advertises_snap(&self) -> bool {
+        self.snap
+    }
+
+    pub fn ipv4_endpoint(&self) -> Option<Endpoint> {
+        self.v4
+    }
+
+    pub fn ipv6_endpoint(&self) -> Option<Endpoint> {
+        self.v6
     }
 
     pub fn encode(&self) -> &'a [u8] {
@@ -515,24 +575,96 @@ mod tests {
                 udp: u16::from_be_bytes([a, b]),
                 tcp: u16::from_be_bytes([c, d]),
             };
-            let payload = Payload::Ping {
-                version: 4,
-                from: endpoint,
-                to: endpoint,
-                expires: u64::from(expires),
-                sequence: Some(sample),
-            };
-            let bytes = payload.sign(&key).unwrap();
-            let decoded = Packet::decode(&bytes).unwrap();
-            assert_eq!(decoded.payload, payload);
-            assert_eq!(decoded.signer, key.public_key());
-            assert_eq!(decoded.encode(), bytes);
-            let mut corrupted = bytes;
-            if let Some(last) = corrupted.last_mut() {
-                *last ^= 1;
+            let expires = u64::from(expires);
+            let reply = Keccak256::digest(sample.to_be_bytes()).into();
+            let record_bytes = test_record(&key, sample);
+            let record = Record::decode(&record_bytes).unwrap();
+            assert_eq!(record.sequence(), sample);
+            assert_eq!(record.key(), &key.public_key());
+            assert!(record.advertises_snap());
+            let cases = [
+                Payload::Ping {
+                    version: 4,
+                    from: endpoint,
+                    to: endpoint,
+                    expires,
+                    sequence: Some(sample),
+                },
+                Payload::Pong {
+                    to: endpoint,
+                    reply,
+                    expires,
+                    sequence: None,
+                },
+                Payload::FindNode {
+                    target: key.public_key(),
+                    expires,
+                },
+                Payload::Neighbors {
+                    nodes: vec![Neighbor {
+                        endpoint,
+                        key: key.public_key(),
+                    }],
+                    expires,
+                },
+                Payload::EnrRequest { expires },
+                Payload::EnrResponse { reply, record },
+            ];
+            for payload in cases {
+                let bytes = payload.sign(&key).unwrap();
+                let decoded = Packet::decode(&bytes).unwrap();
+                assert_eq!(decoded.payload(), &payload);
+                assert_eq!(decoded.signer(), &key.public_key());
+                assert_eq!(decoded.encode(), bytes);
+                let mut corrupted = bytes;
+                *corrupted.last_mut().unwrap() ^= 1;
+                assert!(matches!(Packet::decode(&corrupted), Err(Error::Hash)));
             }
-            assert!(matches!(Packet::decode(&corrupted), Err(Error::Hash)));
         }
+    }
+
+    fn test_record(key: &SecretKey, sequence: u64) -> Vec<u8> {
+        // EIP-778 signed content excludes the signature. The unknown last
+        // attribute exercises preserving extensions covered by the signature.
+        let mut values = Vec::new();
+        encode_uint(&mut values, sequence);
+        encode_bytes(&mut values, b"id");
+        encode_bytes(&mut values, b"v4");
+        encode_bytes(&mut values, b"secp256k1");
+        encode_bytes(
+            &mut values,
+            key.public_key().to_encoded_point(true).as_bytes(),
+        );
+        encode_bytes(&mut values, b"snap");
+        encode_list(&mut values, &[]);
+        encode_bytes(&mut values, b"test-field");
+        encode_bytes(&mut values, b"extension");
+        let mut signed = Vec::new();
+        encode_list(&mut signed, &values);
+        let (signature, _) = SigningKey::from(key)
+            .sign_prehash_recoverable(&Keccak256::digest(signed))
+            .unwrap();
+        let mut body = Vec::new();
+        encode_bytes(&mut body, &signature.to_bytes());
+        body.extend(values);
+        let mut record = Vec::new();
+        encode_list(&mut record, &body);
+        record
+    }
+
+    #[test]
+    fn authenticated_malformed_datagrams_are_rejected() {
+        let key = key();
+        // The authenticated ENR request is missing its expiry. The second
+        // body is canonical RLP but belongs to no supported message kind.
+        let empty_list = [0xc0];
+        let missing = sign_datagram(5, &empty_list, &key).unwrap();
+        let unknown = sign_datagram(0, &empty_list, &key).unwrap();
+        assert!(matches!(
+            Packet::decode(&missing),
+            Err(Error::Rlp(rlp::Error::MissingField))
+        ));
+        assert!(matches!(Packet::decode(&unknown), Err(Error::Kind(0))));
     }
 
     fn lcg(sample: u64) -> u64 {

@@ -19,7 +19,6 @@ use litepulse_wire::{
         Session,
     },
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub type Result<T> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
@@ -42,17 +41,6 @@ pub enum Mode {
     Interactive,
 }
 
-#[derive(Deserialize)]
-struct TargetFile {
-    block: u64,
-    time: u64,
-    head: String,
-    root: String,
-    account: String,
-    slot: String,
-    code_hash: Option<String>,
-}
-
 pub struct Target {
     pub head: Head,
     root: Hash,
@@ -63,17 +51,33 @@ pub struct Target {
 
 impl Target {
     pub fn load(path: &Path) -> Result<Self> {
-        let target: TargetFile = serde_json::from_reader(File::open(path)?)?;
+        let target: Value = serde_json::from_reader(File::open(path)?)?;
+        let string = |field| {
+            target
+                .get(field)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing hex field {field}"))
+        };
+        let uint = |field| {
+            target
+                .get(field)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing unsigned field {field}"))
+        };
+        let code_hash = match target.get("code_hash") {
+            Some(Value::Null) | None => None,
+            Some(_) => Some(decode_hex(string("code_hash")?)?),
+        };
         Ok(Self {
             head: Head {
-                number: target.block,
-                timestamp: target.time,
-                hash: decode_hex(&target.head)?,
+                number: uint("block")?,
+                timestamp: uint("time")?,
+                hash: decode_hex(string("head")?)?,
             },
-            root: decode_hex(&target.root)?,
-            account: decode_hex(&target.account)?,
-            slot: decode_hex(&target.slot)?,
-            code_hash: target.code_hash.as_deref().map(decode_hex).transpose()?,
+            root: decode_hex(string("root")?)?,
+            account: decode_hex(string("account")?)?,
+            slot: decode_hex(string("slot")?)?,
+            code_hash,
         })
     }
 }

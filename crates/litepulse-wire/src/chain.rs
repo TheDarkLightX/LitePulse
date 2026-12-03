@@ -119,9 +119,9 @@ impl Head {
                 fork_id,
                 earliest_block,
                 latest_block,
-                ..
+                latest_block_hash,
             } => {
-                if earliest_block > latest_block {
+                if earliest_block > latest_block || *latest_block_hash == [0; 32] {
                     return false;
                 }
                 (network_id, genesis, fork_id)
@@ -134,6 +134,24 @@ impl Head {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_requires_a_known_chain_and_a_nonzero_history_head() {
+        let local = Head {
+            number: 0,
+            timestamp: 0,
+            hash: GENESIS,
+        };
+        let mut status = local.status(crate::session::EthVersion::V69);
+        assert!(local.accepts_status(&status));
+        if let Status::V69 {
+            latest_block_hash, ..
+        } = &mut status
+        {
+            *latest_block_hash = [0; 32];
+        }
+        assert!(!local.accepts_status(&status));
+    }
 
     #[test]
     fn go_pulse_genesis_and_current_forks() {

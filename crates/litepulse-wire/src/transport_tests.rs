@@ -395,61 +395,134 @@ fn partial_write_invalidates_egress_and_ingress() {
 #[test]
 #[ignore = "requires raw payload paths and a sample count from the measurement driver"]
 fn measure_transport_stages() {
-    use std::{env, fs, time::Instant};
+    use crate::messages::{Eth, Snap};
+    use cpu_time::ThreadTime;
+    use std::{env, fs, hint::black_box, time::Instant};
+
+    enum PayloadKind {
+        Eth(u64),
+        Snap(u64),
+    }
+
+    fn time_batch<T>(batch: usize, mut operation: impl FnMut(usize) -> T) -> (u128, u128) {
+        let wall = Instant::now();
+        let cpu = ThreadTime::now();
+        for index in 0..batch {
+            black_box(operation(index));
+        }
+        let cpu = cpu.elapsed().as_nanos();
+        (cpu, wall.elapsed().as_nanos())
+    }
 
     let paths = env::var_os("LITEPULSE_FRAME_BENCH_INPUTS").unwrap();
     let samples: usize = env::var("LITEPULSE_FRAME_BENCH_SAMPLES")
         .unwrap()
         .parse()
         .unwrap();
-    println!(
-        "path,sample,raw,compressed,wire,compress_ns,seal_ns,open_ns,decompress_ns,rlp_decode_ns"
-    );
+    let batch: usize = env::var("LITEPULSE_FRAME_BENCH_BATCH")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(batch > 0 && samples > 0);
+    println!("\npath,sample,stage,ops,raw,compressed,wire,cpu_ns,elapsed_ns");
     for path in env::split_paths(&paths) {
+        let kind = match path.file_name().and_then(|name| name.to_str()) {
+            Some("account.response.rlp") => Some(PayloadKind::Snap(Snap::ACCOUNT_RANGE)),
+            Some("storage.response.rlp") => Some(PayloadKind::Snap(Snap::STORAGE_RANGES)),
+            Some("codes.response.rlp") => Some(PayloadKind::Snap(Snap::BYTE_CODES)),
+            Some("nodes.response.rlp") => Some(PayloadKind::Snap(Snap::TRIE_NODES)),
+            Some("headers.response.rlp") => Some(PayloadKind::Eth(Eth::BLOCK_HEADERS)),
+            Some("bodies.response.rlp") => Some(PayloadKind::Eth(Eth::BLOCK_BODIES)),
+            Some("receipts.response.rlp") => Some(PayloadKind::Eth(Eth::RECEIPTS)),
+            _ => None,
+        };
         let payload = fs::read(&path).unwrap();
         check_payload_len(payload.len(), MAX_MESSAGE_PAYLOAD).unwrap();
         let mut encoder = Encoder::new();
-        let mut sealing = fixture_direction();
-        let mut opening = fixture_direction();
+        let compressed = compress_payload(&mut encoder, &payload).unwrap();
         // RLPx snap/1 AccountRange code when eth/68 is the sole preceding capability.
         let code = [0x22];
+        let data_len = code.len() + compressed.len();
+        let mut preparation = fixture_direction();
+        let frames: Vec<_> = (0..batch)
+            .map(|_| {
+                let mut frame = prepare_frame(&code, &compressed).unwrap();
+                preparation.seal_frame(&mut frame, data_len).unwrap();
+                frame
+            })
+            .collect();
+        let first = fixture_direction()
+            .read_frame(&mut Cursor::new(&frames[0]), MAX_FRAME_DATA)
+            .unwrap();
+        assert_eq!(first[..code.len()], code);
+        assert_eq!(&first[code.len()..], compressed);
+        assert_eq!(
+            decompress_payload(&compressed, MAX_MESSAGE_PAYLOAD).unwrap(),
+            payload
+        );
+        assert_eq!(Item::decode(&payload).unwrap().raw(), payload);
+
         for sample in 0..samples {
-            let start = Instant::now();
-            let compressed = compress_payload(&mut encoder, &payload).unwrap();
-            let compress = start.elapsed().as_nanos();
-            let start = Instant::now();
-            let mut frame = prepare_frame(&code, &compressed).unwrap();
-            sealing
-                .seal_frame(&mut frame, code.len() + compressed.len())
-                .unwrap();
-            let seal = start.elapsed().as_nanos();
-            let start = Instant::now();
-            let frame_data = opening
-                .read_frame(&mut Cursor::new(&frame), MAX_FRAME_DATA)
-                .unwrap();
-            let open = start.elapsed().as_nanos();
-            let start = Instant::now();
-            let decoded =
-                decompress_payload(&frame_data[code.len()..], MAX_MESSAGE_PAYLOAD).unwrap();
-            let decompress = start.elapsed().as_nanos();
-            let start = Instant::now();
-            let item = Item::decode(&decoded).unwrap();
-            let decode = start.elapsed().as_nanos();
-            assert_eq!(decoded, payload);
-            assert_eq!(item.raw(), payload);
-            println!(
-                "{},{},{},{},{},{},{},{},{},{}",
-                path.display(),
-                sample,
-                payload.len(),
-                compressed.len(),
-                frame.len(),
-                compress,
-                seal,
-                open,
-                decompress,
-                decode,
-            );
+            let mut sealing = fixture_direction();
+            let mut opening = fixture_direction();
+            let timings = [
+                (
+                    "compress",
+                    time_batch(batch, |_| {
+                        compress_payload(&mut encoder, black_box(&payload)).unwrap()
+                    }),
+                ),
+                (
+                    "seal",
+                    time_batch(batch, |_| {
+                        let mut frame = prepare_frame(&code, black_box(&compressed)).unwrap();
+                        sealing.seal_frame(&mut frame, data_len).unwrap();
+                        frame
+                    }),
+                ),
+                (
+                    "open",
+                    time_batch(batch, |index| {
+                        opening
+                            .read_frame(&mut Cursor::new(black_box(&frames[index])), MAX_FRAME_DATA)
+                            .unwrap()
+                    }),
+                ),
+                (
+                    "decompress",
+                    time_batch(batch, |_| {
+                        decompress_payload(black_box(&compressed), MAX_MESSAGE_PAYLOAD).unwrap()
+                    }),
+                ),
+                (
+                    "rlp",
+                    time_batch(batch, |_| Item::decode(black_box(&payload)).unwrap()),
+                ),
+            ];
+            let typed = match kind {
+                Some(PayloadKind::Eth(code)) => Some(time_batch(batch, |_| {
+                    Eth::decode(Eth::V69, code, black_box(&payload)).unwrap()
+                })),
+                Some(PayloadKind::Snap(code)) => Some(time_batch(batch, |_| {
+                    Snap::decode(code, black_box(&payload)).unwrap()
+                })),
+                None => None,
+            };
+            for (stage, (cpu, wall)) in timings.into_iter().chain(typed.map(|time| ("typed", time)))
+            {
+                println!(
+                    "{},{},{},{},{},{},{},{},{}",
+                    path.display(),
+                    sample,
+                    stage,
+                    batch,
+                    payload.len(),
+                    compressed.len(),
+                    frames[0].len(),
+                    cpu,
+                    wall
+                );
+            }
         }
     }
 }

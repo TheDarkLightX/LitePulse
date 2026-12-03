@@ -48,44 +48,67 @@ type FrameCipher = ctr::Ctr128BE<Aes256>;
 type EciesCipher = ctr::Ctr128BE<Aes128>;
 type EciesMac = Hmac<Sha256>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error("RLPx I/O: {0}")]
-    Io(#[from] io::Error),
-    #[error("RLPx RLP: {0}")]
-    Rlp(#[from] rlp::Error),
-    #[error("OS randomness unavailable: {0}")]
+    Io(io::Error),
+    Rlp(rlp::Error),
     Random(rand_core::Error),
-    #[error("invalid secp256k1 public key")]
     InvalidPublicKey,
-    #[error("failed to sign the RLPx auth challenge")]
     Signature,
-    #[error("invalid EIP-8 packet size")]
     HandshakeSize,
-    #[error("ECIES key derivation failed")]
     KeyDerivation,
-    #[error("ECIES authentication failed")]
     HandshakeMac,
-    #[error("RLPx header MAC mismatch")]
     HeaderMac,
-    #[error("RLPx frame MAC mismatch")]
     FrameMac,
-    #[error("invalid RLPx frame data size {0}")]
     FrameSize(usize),
-    #[error("nonzero or malformed RLPx header data or padding")]
     HeaderData,
-    #[error("nonzero RLPx frame padding")]
     FramePadding,
-    #[error("RLPx payload length {size} exceeds limit {limit}")]
     PayloadTooLarge { size: usize, limit: usize },
-    #[error("RLPx Snappy: {0}")]
-    Snappy(#[from] snap::Error),
-    #[error("RLPx AES-CTR counter exhausted")]
+    Snappy(snap::Error),
     Cipher,
-    #[error("could not allocate an RLPx buffer of {0} bytes")]
     Allocation(usize),
-    #[error("RLPx stream is unusable after a previous frame error")]
     Failed,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "RLPx I/O: {error}"),
+            Self::Rlp(error) => write!(f, "RLPx RLP: {error}"),
+            Self::Random(error) => write!(f, "RLPx randomness: {error}"),
+            Self::Snappy(error) => write!(f, "RLPx Snappy: {error}"),
+            reason => write!(f, "RLPx {reason:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Rlp(error) => Some(error),
+            Self::Snappy(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rlp::Error> for Error {
+    fn from(error: rlp::Error) -> Self {
+        Self::Rlp(error)
+    }
+}
+
+impl From<snap::Error> for Error {
+    fn from(error: snap::Error) -> Self {
+        Self::Snappy(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

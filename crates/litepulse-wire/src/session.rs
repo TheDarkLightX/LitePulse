@@ -6,17 +6,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
-use thiserror::Error;
-
 use crate::{
     chain::Head,
     messages::{Capability, Eth, Hello, MAX_SUBPROTOCOL_MESSAGE_SIZE, P2p, Snap},
     transport::{Message, MessageSize, Transport},
 };
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 
 // RLPx capability negotiation reserves the first 16 codes for base protocol.
 const CAPABILITY_START: u64 = 0x10;
+// go-pulse p2p/peer.go baseProtocolMaxMsgSize bounds the initial Hello.
+const BASE_MESSAGE_SIZE: usize = 2 * 1024;
 // eth and snap capability lengths from go-pulse eth/protocols/*/protocol.go.
 const ETH68_LENGTH: u64 = 17;
 const ETH69_LENGTH: u64 = 18;
@@ -58,30 +58,60 @@ impl EthVersion {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error("TCP: {0}")]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Transport(#[from] crate::transport::Error),
-    #[error("invalid message: {0}")]
-    Codec(#[from] crate::messages::Error),
-    #[error("peer disconnected, reason {0:?}")]
+    Io(io::Error),
+    Transport(crate::transport::Error),
+    Codec(crate::messages::Error),
     Disconnected(Option<u8>),
-    #[error("peer did not negotiate eth/68 or eth/69")]
     NoEth,
-    #[error("peer did not negotiate snap/1")]
     NoSnap,
-    #[error("unexpected message {code:#x} during {phase}")]
     Unexpected { code: u64, phase: &'static str },
-    #[error("Hello node ID differs from remote key")]
     WrongIdentity,
-    #[error("incompatible eth Status")]
     WrongStatus,
-    #[error("message is not a request")]
     NotRequest,
-    #[error("request ID {0} answered by an unexpected response code {1:#x}")]
     WrongResponse(u64, u64),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "TCP: {error}"),
+            Self::Transport(error) => error.fmt(f),
+            Self::Codec(error) => write!(f, "invalid message: {error}"),
+            Self::Disconnected(reason) => write!(f, "peer disconnected, reason {reason:?}"),
+            reason => write!(f, "peer session {reason:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::Codec(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<crate::transport::Error> for Error {
+    fn from(error: crate::transport::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<crate::messages::Error> for Error {
+    fn from(error: crate::messages::Error) -> Self {
+        Self::Codec(error)
+    }
 }
 
 impl Error {
@@ -341,93 +371,7 @@ impl Session {
             let incoming = self
                 .link
                 .read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?;
-            if handle_control(&mut self.link, &incoming)? {
-                continue;
-            }
-
-            let mut response = None;
-            if let Some(offset) = self.snap_offset
-                && (offset..offset + SNAP_LENGTH).contains(&incoming.code)
-            {
-                let packet = Snap::decode(incoming.code - offset, &incoming.payload)?;
-                match packet {
-                    Snap::GetAccountRange { id, .. } => self.reply_snap(
-                        offset,
-                        Snap::AccountRange {
-                            id,
-                            accounts: vec![],
-                            proof: vec![],
-                        },
-                    )?,
-                    Snap::GetStorageRanges { id, .. } => self.reply_snap(
-                        offset,
-                        Snap::StorageRanges {
-                            id,
-                            slots: vec![],
-                            proof: vec![],
-                        },
-                    )?,
-                    Snap::GetByteCodes { id, .. } => {
-                        self.reply_snap(offset, Snap::ByteCodes { id, codes: vec![] })?
-                    }
-                    Snap::GetTrieNodes { id, .. } => {
-                        self.reply_snap(offset, Snap::TrieNodes { id, nodes: vec![] })?
-                    }
-                    Snap::AccountRange {
-                        id,
-                        accounts,
-                        proof,
-                    } => response = Some((id, accounts.is_empty() && proof.is_empty())),
-                    Snap::StorageRanges { id, slots, proof } => {
-                        response = Some((id, slots.is_empty() && proof.is_empty()))
-                    }
-                    Snap::ByteCodes { id, codes } => response = Some((id, codes.is_empty())),
-                    Snap::TrieNodes { id, nodes } => {
-                        response = Some((id, nodes.iter().all(Option::is_none)))
-                    }
-                }
-            } else if let Some(local_code) = incoming.code.checked_sub(CAPABILITY_START)
-                && local_code < self.version.length()
-            {
-                // eth announcements and broadcasts have no consumer in this client.
-                if matches!(local_code, 0x01 | 0x02 | 0x07 | 0x08 | 0x11) {
-                    continue;
-                }
-                let packet = Eth::decode(self.version.number(), local_code, &incoming.payload)?;
-                match packet {
-                    Eth::BlockRangeUpdate { .. } => continue,
-                    Eth::Status(_) => {
-                        return Err(Error::Unexpected {
-                            code: incoming.code,
-                            phase: "request",
-                        });
-                    }
-                    Eth::GetBlockHeaders { id, .. } => self.reply_eth(Eth::BlockHeaders {
-                        id,
-                        headers: vec![],
-                    })?,
-                    Eth::GetBlockBodies { id, .. } => {
-                        self.reply_eth(Eth::BlockBodies { id, bodies: vec![] })?
-                    }
-                    Eth::GetReceipts { id, .. } => self.reply_eth(Eth::Receipts {
-                        id,
-                        receipts: vec![],
-                    })?,
-                    Eth::GetPooledTransactions { id, .. } => {
-                        self.reply_eth(Eth::PooledTransactions {
-                            id,
-                            transactions: vec![],
-                        })?
-                    }
-                    Eth::PooledTransactions { id, transactions } => {
-                        response = Some((id, transactions.is_empty()))
-                    }
-                    Eth::BlockHeaders { id, headers } => response = Some((id, headers.is_empty())),
-                    Eth::BlockBodies { id, bodies } => response = Some((id, bodies.is_empty())),
-                    Eth::Receipts { id, receipts } => response = Some((id, receipts.is_empty())),
-                }
-            }
-            if let Some((received_id, empty)) = response
+            if let Some((received_id, empty)) = self.handle_incoming(&incoming)?
                 && received_id == id
             {
                 timing.received = Some(incoming.size);
@@ -441,6 +385,133 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Service one inbound message while the caller holds an idle session.
+    ///
+    /// A quiet deadline returns false without consuming bytes or disturbing
+    /// the encrypted ingress state. A partial authenticated frame still uses
+    /// the same terminal read-failure rule as a request.
+    pub fn poll_peer(&mut self, until: Instant) -> Result<bool, Error> {
+        let stream = self.link.io_mut();
+        stream.until = until;
+        let mut first = [0; 1];
+        loop {
+            let remaining = match stream.time_left() {
+                Ok(remaining) => remaining,
+                Err(_) => return Ok(false),
+            };
+            stream.socket.set_read_timeout(Some(remaining))?;
+            match stream.socket.peek(&mut first) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let incoming = self
+            .link
+            .read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?;
+        self.handle_incoming(&incoming)?;
+        Ok(true)
+    }
+
+    fn handle_incoming(&mut self, incoming: &Message) -> Result<Option<(u64, bool)>, Error> {
+        if handle_control(&mut self.link, incoming)? {
+            return Ok(None);
+        }
+
+        let mut response = None;
+        if let Some(offset) = self.snap_offset
+            && (offset..offset + SNAP_LENGTH).contains(&incoming.code)
+        {
+            let packet = Snap::decode(incoming.code - offset, &incoming.payload)?;
+            match packet {
+                Snap::GetAccountRange { id, .. } => self.reply_snap(
+                    offset,
+                    Snap::AccountRange {
+                        id,
+                        accounts: vec![],
+                        proof: vec![],
+                    },
+                )?,
+                Snap::GetStorageRanges { id, .. } => self.reply_snap(
+                    offset,
+                    Snap::StorageRanges {
+                        id,
+                        slots: vec![],
+                        proof: vec![],
+                    },
+                )?,
+                Snap::GetByteCodes { id, .. } => {
+                    self.reply_snap(offset, Snap::ByteCodes { id, codes: vec![] })?
+                }
+                Snap::GetTrieNodes { id, .. } => {
+                    self.reply_snap(offset, Snap::TrieNodes { id, nodes: vec![] })?
+                }
+                Snap::AccountRange {
+                    id,
+                    accounts,
+                    proof,
+                } => response = Some((id, accounts.is_empty() && proof.is_empty())),
+                Snap::StorageRanges { id, slots, proof } => {
+                    response = Some((id, slots.is_empty() && proof.is_empty()))
+                }
+                Snap::ByteCodes { id, codes } => response = Some((id, codes.is_empty())),
+                Snap::TrieNodes { id, nodes } => {
+                    response = Some((id, nodes.iter().all(Option::is_none)))
+                }
+            }
+        } else if let Some(local_code) = incoming.code.checked_sub(CAPABILITY_START)
+            && local_code < self.version.length()
+        {
+            // eth announcements and broadcasts have no consumer in this client.
+            if matches!(local_code, 0x01 | 0x02 | 0x07 | 0x08) {
+                return Ok(None);
+            }
+            let packet = Eth::decode(self.version.number(), local_code, &incoming.payload)?;
+            match packet {
+                Eth::BlockRangeUpdate { .. } => return Ok(None),
+                Eth::Status(_) => {
+                    return Err(Error::Unexpected {
+                        code: incoming.code,
+                        phase: "request",
+                    });
+                }
+                Eth::GetBlockHeaders { id, .. } => self.reply_eth(Eth::BlockHeaders {
+                    id,
+                    headers: vec![],
+                })?,
+                Eth::GetBlockBodies { id, .. } => {
+                    self.reply_eth(Eth::BlockBodies { id, bodies: vec![] })?
+                }
+                Eth::GetReceipts { id, .. } => self.reply_eth(Eth::Receipts {
+                    id,
+                    receipts: vec![],
+                })?,
+                Eth::GetPooledTransactions { id, .. } => {
+                    self.reply_eth(Eth::PooledTransactions {
+                        id,
+                        transactions: vec![],
+                    })?
+                }
+                Eth::PooledTransactions { id, transactions } => {
+                    response = Some((id, transactions.is_empty()))
+                }
+                Eth::BlockHeaders { id, headers } => response = Some((id, headers.is_empty())),
+                Eth::BlockBodies { id, bodies } => response = Some((id, bodies.is_empty())),
+                Eth::Receipts { id, receipts } => response = Some((id, receipts.is_empty())),
+            }
+        }
+        Ok(response)
     }
 
     fn reply_eth(&mut self, message: Eth<'_>) -> Result<(), Error> {
@@ -486,7 +557,7 @@ fn exchange_hello(
         extension: vec![],
     });
     link.write_message(hello.code(), &hello.encode())?;
-    let message = link.read_message_limited(MAX_SUBPROTOCOL_MESSAGE_SIZE)?;
+    let message = link.read_message_limited(BASE_MESSAGE_SIZE)?;
     let parsed = P2p::decode(message.code, &message.payload)?;
     let hello = match parsed {
         P2p::Hello(hello) => hello,
