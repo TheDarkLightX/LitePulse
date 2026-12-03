@@ -1,8 +1,15 @@
 [workspace]
 members = [
     "crates/litepulse-bench",
+    "crates/litepulse-cache-probe",
+    "crates/litepulse-exec-probe",
+    "crates/litepulse-keccak-compat",
     "crates/litepulse-netprobe",
+    "crates/litepulse-serve-probe",
     "crates/litepulse-verify",
     "crates/litepulse-wire",
 ]
 resolver = "3"
+
+[patch.crates-io]
+tiny-keccak = { path = "crates/litepulse-keccak-compat" }

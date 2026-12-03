@@ -1,0 +1,15 @@
+[package]
+# Alloy 0.4's dependency name and version identify this API at its call site.
+name = "tiny-keccak"
+version = "2.0.2"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "LitePulse's sha3-backed Keccak-256 compatibility adapter"
+publish = false
+
+[features]
+keccak = []
+
+[dependencies]
+sha3 = { version = "0.10.9", default-features = false }
