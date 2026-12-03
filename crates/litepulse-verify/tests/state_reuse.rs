@@ -5,7 +5,8 @@ use std::cell::Cell;
 use common::{Keccak, block_fixture, header_wire};
 use litepulse_verify::{
     consensus::{
-        Error, HeadAuthority, TrustedRoot, Verified, VerifiedAccount, VerifiedCode, VerifiedStorage,
+        HeadAuthority, StateValueError, TrustedRoot, Verified, VerifiedAccount, VerifiedCode,
+        VerifiedStorage,
     },
     rlp,
     state::{self, Account, Address, Word},
@@ -57,8 +58,8 @@ fn no_hash<T>(run: impl FnOnce() -> T) -> T {
 }
 
 fn assert_outcome<T: std::fmt::Debug>(
-    actual: Result<T, Error>,
-    predicted: Option<Error>,
+    actual: Result<T, StateValueError>,
+    predicted: Option<StateValueError>,
 ) -> Option<T> {
     match predicted {
         Some(error) => {
@@ -177,6 +178,7 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
                 .unwrap()
                 .into_owned();
             assert_eq!(held.code_hash(), Keccak.hash(fields.code));
+            assert!(held.capacity() >= fields.code.len());
             held
         });
         if original.is_none() {
@@ -185,7 +187,7 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
                     .root
                     .verify_bound_code(source_address, account, &[])
                     .unwrap_err(),
-                Error::State(state::Error::AbsentAccount)
+                StateValueError::State(state::Error::AbsentAccount)
             );
         }
         for (source_slot, slot) in slots.iter().enumerate() {
@@ -219,22 +221,22 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
                 for receiver in [*target, wrong_root] {
                     for expected_addr in addresses {
                         let scope = if receiver.root.digest() != target.root.digest() {
-                            Some(Error::DifferentRoot)
+                            Some(StateValueError::DifferentRoot)
                         } else if expected_addr != *checked_addr {
-                            Some(Error::DifferentAddress)
+                            Some(StateValueError::DifferentAddress)
                         } else {
                             None
                         };
                         for requested_slot in &slots {
                             let expected = scope.or_else(|| {
                                 if expected_addr != *source_address {
-                                    Some(Error::DifferentAddress)
+                                    Some(StateValueError::DifferentAddress)
                                 } else if requested_slot != slot {
-                                    Some(Error::DifferentSlot)
+                                    Some(StateValueError::DifferentSlot)
                                 } else if original.map(|x| x.storage)
                                     != destination.map(|x| x.storage)
                                 {
-                                    Some(Error::DifferentStorageCommitment)
+                                    Some(StateValueError::DifferentStorageCommitment)
                                 } else {
                                     None
                                 }
@@ -272,9 +274,9 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
                         if let (0, Some(held_code)) = (source_slot, &held_code) {
                             let original = original.unwrap();
                             let expected = scope.or_else(|| match destination {
-                                None => Some(Error::State(state::Error::AbsentAccount)),
+                                None => Some(StateValueError::State(state::Error::AbsentAccount)),
                                 Some(f) if f.code != original.code => {
-                                    Some(Error::State(state::Error::CodeHashMismatch))
+                                    Some(StateValueError::State(state::Error::CodeHashMismatch))
                                 }
                                 Some(_) => None,
                             });
@@ -304,9 +306,9 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
                             }
                             let supplied: &[u8] = b"";
                             let expected_issue = scope.or_else(|| match destination {
-                                None => Some(Error::State(state::Error::AbsentAccount)),
+                                None => Some(StateValueError::State(state::Error::AbsentAccount)),
                                 Some(f) if f.code != supplied => {
-                                    Some(Error::State(state::Error::CodeHashMismatch))
+                                    Some(StateValueError::State(state::Error::CodeHashMismatch))
                                 }
                                 Some(_) => None,
                             });
@@ -348,4 +350,19 @@ fn verified_state_reuses_only_matching_scope_and_commitment() {
         size_of::<Verified<Vec<u8>>>(),
         size_of::<VerifiedCode<Vec<u8>>>(),
     );
+}
+
+#[test]
+fn legacy_error_variants_remain_exhaustive() {
+    use litepulse_verify::consensus::Error;
+
+    fn classify(error: Error) -> bool {
+        match error {
+            Error::DifferentRoot => true,
+            Error::State(_) => false,
+        }
+    }
+
+    assert!(classify(Error::DifferentRoot));
+    assert!(!classify(Error::State(state::Error::CodeHashMismatch)));
 }

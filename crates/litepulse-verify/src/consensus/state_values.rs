@@ -1,5 +1,15 @@
-use super::{Account, Address, Digest, Error, Hasher, TrustedRoot, Verified, Word, state};
+use super::{Account, Address, Digest, Hasher, TrustedRoot, Verified, Word, state};
 use alloc::vec::Vec;
+
+/// A proof or binding failure for a key-bound state value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StateValueError {
+    DifferentRoot,
+    DifferentAddress,
+    DifferentSlot,
+    DifferentStorageCommitment,
+    State(state::Error),
+}
 
 /// An account lookup at one state root and full address, including absence.
 ///
@@ -28,12 +38,12 @@ impl VerifiedAccount {
         self.checked.value()
     }
 
-    fn at(&self, root: Digest, address: &Address) -> Result<Option<Account>, Error> {
+    fn at(&self, root: Digest, address: &Address) -> Result<Option<Account>, StateValueError> {
         if self.root() != root {
-            return Err(Error::DifferentRoot);
+            return Err(StateValueError::DifferentRoot);
         }
         if self.address() != address {
-            return Err(Error::DifferentAddress);
+            return Err(StateValueError::DifferentAddress);
         }
         Ok(*self.value())
     }
@@ -100,15 +110,24 @@ impl VerifiedCode<&[u8]> {
     }
 }
 
+impl VerifiedCode<Vec<u8>> {
+    /// Allocated byte capacity for callers that account for cache backing.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
 impl<H: Hasher> TrustedRoot<H> {
     /// Check the account proof and retain the full address used for the lookup.
     pub fn verify_bound_account(
         &self,
         address: &Address,
         proof: &[&[u8]],
-    ) -> Result<VerifiedAccount, Error> {
+    ) -> Result<VerifiedAccount, StateValueError> {
+        let value = state::verify_account(&self.hash, self.digest, address, proof)
+            .map_err(StateValueError::State)?;
         Ok(VerifiedAccount {
-            checked: self.verify_account(address, proof)?,
+            checked: self.checked(value),
             address: *address,
         })
     }
@@ -120,12 +139,11 @@ impl<H: Hasher> TrustedRoot<H> {
         account: &VerifiedAccount,
         slot: &Word,
         proof: &[&[u8]],
-    ) -> Result<VerifiedStorage, Error> {
+    ) -> Result<VerifiedStorage, StateValueError> {
         let storage_root = account.at(self.digest, address)?.map(|a| a.storage_root);
         let value = match storage_root {
-            Some(root) => {
-                state::verify_storage(&self.hash, root, slot, proof).map_err(Error::State)?
-            }
+            Some(root) => state::verify_storage(&self.hash, root, slot, proof)
+                .map_err(StateValueError::State)?,
             None => Word::default(),
         };
         Ok(VerifiedStorage {
@@ -146,16 +164,16 @@ impl<H: Hasher> TrustedRoot<H> {
         account: &VerifiedAccount,
         slot: &Word,
         held: &VerifiedStorage,
-    ) -> Result<VerifiedStorage, Error> {
+    ) -> Result<VerifiedStorage, StateValueError> {
         let storage_root = account.at(self.digest, address)?.map(|a| a.storage_root);
         if held.address() != address {
-            return Err(Error::DifferentAddress);
+            return Err(StateValueError::DifferentAddress);
         }
         if held.slot() != slot {
-            return Err(Error::DifferentSlot);
+            return Err(StateValueError::DifferentSlot);
         }
         if held.storage_root() != storage_root {
-            return Err(Error::DifferentStorageCommitment);
+            return Err(StateValueError::DifferentStorageCommitment);
         }
         Ok(VerifiedStorage {
             checked: self.checked(*held.value()),
@@ -171,11 +189,12 @@ impl<H: Hasher> TrustedRoot<H> {
         address: &Address,
         account: &VerifiedAccount,
         code: &'a [u8],
-    ) -> Result<VerifiedCode<&'a [u8]>, Error> {
+    ) -> Result<VerifiedCode<&'a [u8]>, StateValueError> {
         let fields = account
             .at(self.digest, address)?
-            .ok_or(Error::State(state::Error::AbsentAccount))?;
-        let bytes = state::check_code(&self.hash, fields.code_hash, code).map_err(Error::State)?;
+            .ok_or(StateValueError::State(state::Error::AbsentAccount))?;
+        let bytes = state::check_code(&self.hash, fields.code_hash, code)
+            .map_err(StateValueError::State)?;
         Ok(VerifiedCode {
             hash: fields.code_hash,
             bytes,
@@ -191,12 +210,12 @@ impl<H: Hasher> TrustedRoot<H> {
         address: &Address,
         account: &VerifiedAccount,
         held: &'a VerifiedCode<T>,
-    ) -> Result<Verified<&'a [u8]>, Error> {
+    ) -> Result<Verified<&'a [u8]>, StateValueError> {
         let fields = account
             .at(self.digest, address)?
-            .ok_or(Error::State(state::Error::AbsentAccount))?;
+            .ok_or(StateValueError::State(state::Error::AbsentAccount))?;
         if held.code_hash() != fields.code_hash {
-            return Err(Error::State(state::Error::CodeHashMismatch));
+            return Err(StateValueError::State(state::Error::CodeHashMismatch));
         }
         Ok(self.checked(held.bytes.as_ref()))
     }

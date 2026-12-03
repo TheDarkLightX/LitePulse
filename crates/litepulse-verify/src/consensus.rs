@@ -10,7 +10,7 @@ use crate::{
 };
 
 mod state_values;
-pub use state_values::{VerifiedAccount, VerifiedCode, VerifiedStorage};
+pub use state_values::{StateValueError, VerifiedAccount, VerifiedCode, VerifiedStorage};
 
 /// A root authenticated by the consensus boundary, paired with its hash adapter.
 /// Retaining the adapter prevents a verifier caller from substituting a hash.
@@ -77,9 +77,6 @@ pub struct Body<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     DifferentRoot,
-    DifferentAddress,
-    DifferentSlot,
-    DifferentStorageCommitment,
     State(state::Error),
 }
 
