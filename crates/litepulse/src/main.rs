@@ -174,6 +174,7 @@ impl Operations {
                 last_disk = Instant::now();
             }
             self.status.poll_beacon(source.follower.beacon());
+            self.status.poll_state(&source.follower);
             shutdown.wait_timeout(STATUS_POLL_INTERVAL);
         }
         Ok(())
@@ -281,6 +282,8 @@ fn report_drain(listener: &str, drain: Drain) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "provisional-head")]
+    eprintln!("LitePulse built with provisional-head");
     let Some(settings) = settings()? else {
         println!("{USAGE}");
         return Ok(());

@@ -12,9 +12,11 @@ use std::{
     sync::Arc,
 };
 
-use litepulse_verify::{header, rlp, trie::Digest};
+use litepulse_verify::{consensus::TrustedRoot, header, rlp, trie::Digest};
 use litepulse_wire::chain::Head as WireHead;
 use sha3::{Digest as _, Keccak256};
+
+use crate::read::Keccak;
 
 // README.md:457 and pulselite/internal/config/config.go:112–115 give these defaults.
 const HEADERS_WINDOW: u64 = 8192;
@@ -270,6 +272,7 @@ pub enum ResolveError {
     FinalizedUnknown,
     OutsideWindow(BlockSelector),
     NonCanonical(Digest),
+    RootUnavailable,
 }
 
 impl ResolveError {
@@ -297,6 +300,7 @@ impl fmt::Display for ResolveError {
             Self::NonCanonical(hash) => {
                 write!(f, "hash {} is not currently canonical", hex::encode(hash))
             }
+            Self::RootUnavailable => f.write_str("verified state root unavailable"),
         }
     }
 }
@@ -551,6 +555,42 @@ impl HeaderWindow {
         }
         Ok(Arc::clone(header))
     }
+
+    /// Pin a root at the latest named head or at an in-window, linked ancestor.
+    pub(crate) fn resolve_state(
+        &self,
+        selector: BlockSelector,
+    ) -> Result<(Arc<Header>, TrustedRoot<Keccak>), ResolveError> {
+        let header = self.resolve(selector)?;
+        let (head, _) = self
+            .canonical
+            .last_key_value()
+            .ok_or(ResolveError::NoHead)?;
+        let age = head.checked_sub(header.number);
+        if age.is_none_or(|age| age > self.config.state) {
+            return Err(ResolveError::OutsideWindow(selector));
+        }
+        if self.canonical.get(&header.number) != Some(&header.hash) {
+            return Err(ResolveError::NonCanonical(header.hash));
+        }
+        let root = issue_root(&header)?;
+        Ok((header, root))
+    }
+}
+
+#[cfg(feature = "provisional-head")]
+fn issue_root(header: &Header) -> Result<TrustedRoot<Keccak>, ResolveError> {
+    use litepulse_verify::consensus::AuthenticatedHead;
+
+    // The window publishes a head only after the consensus claim checks its
+    // hash, and publishes ancestors only after checks against their children.
+    let head = AuthenticatedHead::provisional(header.hash, Keccak);
+    TrustedRoot::from_header(&head, header.wire()).map_err(|_| ResolveError::RootUnavailable)
+}
+
+#[cfg(not(feature = "provisional-head"))]
+fn issue_root(_: &Header) -> Result<TrustedRoot<Keccak>, ResolveError> {
+    Err(ResolveError::RootUnavailable)
 }
 
 #[cfg(test)]
@@ -859,5 +899,71 @@ mod tests {
             Err(ResolveError::OutsideWindow(BlockSelector::Earliest))
         );
         assert!(window.backfill_tip().is_none());
+    }
+
+    #[cfg(not(feature = "provisional-head"))]
+    #[test]
+    fn default_build_cannot_issue_a_root_for_an_admitted_head() {
+        let window = fixture_window();
+        assert!(window.resolve(BlockSelector::Latest).is_ok());
+        assert!(matches!(
+            window.resolve_state(BlockSelector::Latest),
+            Err(ResolveError::RootUnavailable)
+        ));
+    }
+
+    #[cfg(feature = "provisional-head")]
+    #[test]
+    fn roots_require_a_named_head_and_checked_in_window_ancestors() {
+        let mut window = HeaderWindow::new(WindowConfig {
+            state: 1, // Exercise both sides of the closest historical boundary.
+            ..WindowConfig::default()
+        })
+        .unwrap();
+        let (old, old_wire) = fixture([0; 32], 0, 3);
+        let (parent, parent_wire) = fixture(old.hash, 1, 4);
+        let (latest, latest_wire) = fixture(parent.hash, 2, 1);
+        let (other, other_wire) = fixture(old.hash, 1, 2);
+        assert_eq!(
+            window.observe_head(&latest, &other_wire),
+            Err(HeaderError::HashMismatch)
+        );
+        assert!(matches!(
+            window.resolve_state(BlockSelector::Latest),
+            Err(ResolveError::NoHead)
+        ));
+        let tip = window.observe_head(&latest, &latest_wire).unwrap();
+        let root = window.resolve_state(BlockSelector::Latest).unwrap().1;
+        assert_eq!(root.digest(), latest.state_root);
+        window.observe_safe(&other, &other_wire).unwrap();
+        assert!(matches!(
+            window.resolve_state(BlockSelector::Safe),
+            Err(ResolveError::NonCanonical(hash)) if hash == other.hash
+        ));
+        assert_eq!(
+            window.backfill_from(&tip, &[&parent_wire, &other_wire]),
+            Err(HeaderError::HashMismatch)
+        );
+        let number = BlockSelector::Number(parent.number);
+        assert!(matches!(
+            window.resolve_state(number),
+            Err(ResolveError::OutsideWindow(_))
+        ));
+        window
+            .backfill_from(&tip, &[&parent_wire, &old_wire])
+            .unwrap();
+        let hash = BlockSelector::Hash {
+            hash: parent.hash,
+            require_canonical: false,
+        };
+        for selector in [number, hash] {
+            let (header, root) = window.resolve_state(selector).unwrap();
+            assert_eq!(header.hash(), parent.hash);
+            assert_eq!(root.digest(), parent.state_root);
+        }
+        assert!(matches!(
+            window.resolve_state(BlockSelector::Number(old.number)),
+            Err(ResolveError::OutsideWindow(_))
+        ));
     }
 }

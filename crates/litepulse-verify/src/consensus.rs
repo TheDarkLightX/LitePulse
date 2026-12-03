@@ -134,6 +134,15 @@ mod channel {
         hash: H,
     }
 
+    #[cfg(feature = "provisional-head")]
+    impl<H> AuthenticatedHead<H> {
+        /// Construct a temporary notification from the service's consensus boundary.
+        /// The caller is responsible for authenticating the named block.
+        pub fn provisional(block_hash: Digest, hash: H) -> Self {
+            Self { block_hash, hash }
+        }
+    }
+
     impl<H: Hasher + Clone> TrustedRoot<H> {
         /// Decode and authenticate the execution header named by the notification.
         ///

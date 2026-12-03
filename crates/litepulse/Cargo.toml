@@ -7,6 +7,9 @@ license = "Apache-2.0"
 description = "Proof-verifying PulseChain JSON-RPC light client"
 publish = false
 
+[features]
+provisional-head = ["litepulse-verify/provisional-head"]
+
 [dependencies]
 base64 = "=0.22.1"
 hex = "0.4"

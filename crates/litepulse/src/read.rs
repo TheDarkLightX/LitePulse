@@ -21,6 +21,7 @@ use sha3::{Digest as _, Keccak256};
 use crate::peers::{PeerPool, PoolError, WaveCounts};
 use store::Store;
 
+#[derive(Clone)]
 pub struct Keccak;
 
 impl Hasher for Keccak {
