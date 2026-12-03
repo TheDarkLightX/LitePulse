@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"sync"
 )
@@ -55,8 +56,25 @@ func (s *Sink) write(r row) {
 }
 
 type capturedBody struct {
-	io.Reader
-	io.Closer
+	io.ReadCloser
+	mu   sync.Mutex
+	data bytes.Buffer
+}
+
+func (b *capturedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.mu.Lock()
+	b.data.Write(p[:n])
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *capturedBody) decode() (json.RawMessage, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var raw json.RawMessage
+	err := json.NewDecoder(&b.data).Decode(&raw)
+	return raw, err
 }
 
 // Wrap observes the bytes the original RPC server chose to read. HTTP
@@ -68,18 +86,20 @@ func (s *Sink) Wrap(endpoint string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		start := now()
 		env := &envelope{calls: make(map[string][]*Call)}
-		var body bytes.Buffer
-		r := req.WithContext(context.WithValue(req.Context(), requestKey{}, env))
-		if r.Body != nil {
-			r.Body = capturedBody{io.TeeReader(r.Body, &body), r.Body}
+		if req.Body == nil {
+			next.ServeHTTP(w, req)
+			return
 		}
+		body := &capturedBody{ReadCloser: req.Body}
+		r := req.WithContext(context.WithValue(req.Context(), requestKey{}, env))
+		r.Body = body
 		next.ServeHTTP(w, r)
 		end := now()
 
 		// The vendor decoder reads the first JSON value and may pre-read
 		// trailing bytes. Decode exactly that first value here too.
-		var raw json.RawMessage
-		if json.NewDecoder(&body).Decode(&raw) != nil {
+		raw, err := body.decode()
+		if err != nil {
 			return
 		}
 		batch := raw[0] == '['
@@ -98,24 +118,30 @@ func (s *Sink) Wrap(endpoint string, next http.Handler) http.Handler {
 		}
 
 		env.mu.Lock()
-		defer env.mu.Unlock()
+		observed := maps.Clone(env.calls)
+		env.mu.Unlock()
 		for _, msg := range msgs {
 			scope := "http"
 			left, right := start, end
 			var c *Call
-			calls := env.calls[msg.Method]
+			calls := observed[msg.Method]
 			if batch {
 				// The upstream HTTP server dispatches batch callbacks in
 				// input order. Partial dispatch of a repeated method
 				// (e.g. invalid arguments) leaves identity ambiguous.
 				scope = "batch_envelope"
-				if len(calls) == counts[msg.Method] {
+				if len(calls) == counts[msg.Method] && calls[0].start <= end {
 					c = calls[0]
-					env.calls[msg.Method] = calls[1:]
+					observed[msg.Method] = calls[1:]
 					counts[msg.Method]--
+					c.mu.Lock()
 					left, right, scope = c.start, c.end, "callback"
+					c.mu.Unlock()
+					if right == 0 || right > end {
+						right, scope = end, "callback_censored"
+					}
 				}
-			} else if len(calls) == 1 {
+			} else if len(calls) == 1 && calls[0].start <= end {
 				c = calls[0]
 			}
 
@@ -131,9 +157,12 @@ func (s *Sink) Wrap(endpoint string, next http.Handler) http.Handler {
 				out.Spans = append(out.Spans, c.spans...)
 				out.Rounds = append(out.Rounds, c.rounds...)
 				if c.cache != nil {
-					out.Cache = c.cache
+					out.Cache = maps.Clone(c.cache)
 				}
 				for _, p := range c.peers {
+					if p.Start > right {
+						continue
+					}
 					attempt := *p
 					if attempt.Outcome == "" || attempt.End > right {
 						attempt.End, attempt.Outcome = right, "in_flight_at_end"
@@ -150,6 +179,9 @@ func (s *Sink) Wrap(endpoint string, next http.Handler) http.Handler {
 // Enter starts one application callback. It is a no-op without a traced HTTP
 // envelope. Child operations use the returned context for their observations.
 func Enter(ctx context.Context, method string) (context.Context, *Call) {
+	if ctx == nil {
+		return ctx, nil
+	}
 	env, _ := ctx.Value(requestKey{}).(*envelope)
 	if env == nil {
 		return ctx, nil
@@ -163,6 +195,9 @@ func Enter(ctx context.Context, method string) (context.Context, *Call) {
 
 func (c *Call) Leave() {
 	if c != nil {
-		c.end = now()
+		end := now()
+		c.mu.Lock()
+		c.end = end
+		c.mu.Unlock()
 	}
 }

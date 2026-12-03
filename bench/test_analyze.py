@@ -21,7 +21,8 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(result["stage_ns"],
                          {"verify": 15, "peer_wait": 40, "evm": 25, "other": 20})
         self.assertEqual(result["evm_raw_per_round_ns"], [80])
-        self.assertEqual(result["peer_round_trips"], 2)
+        self.assertEqual(result["logical_peer_requests"], 2)
+        self.assertEqual(result["peer_round_trips"], 0)
         self.assertEqual(result["closure_ns"], 0)
         self.assertEqual(result["clipped_spans"], 0)
 

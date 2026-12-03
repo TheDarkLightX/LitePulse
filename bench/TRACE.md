@@ -23,13 +23,14 @@ follows normal process shutdown. File errors appear in the service log.
 
 The trace sits inside the HTTP stack and observes the request body as
 the stock RPC server reads it. A single call has `scope=http` from traced
-handler entry through the stock server's return. Trace JSON encoding and
-sink writing follow the recorded end. A normal batch uses one row per
+handler entry through the stock HTTP timeout handler's return. Trace JSON encoding and
+sink writing follow the recorded end, outside the public server's timeout. A normal batch uses one row per
 identifiable item. Each registered application callback has its own
 `scope=callback` span when it can be matched in the vendor's sequential
 dispatch. Repeated methods with partial dispatch, unknown methods, Engine API
 methods without callback hooks, and other requests outside callback hooks
-carry `scope=batch_envelope`. That row shares the HTTP bounds and provides
+carry `scope=batch_envelope`. A callback still running at the server's
+timeout uses `scope=callback_censored`. That row shares the HTTP bounds and provides
 identity only for per-item analysis. A syntactically unreadable envelope
 or item with no method has no method trace. In-process and direct Go callers
 have no HTTP trace context. Unsupported HTTP requests and timeouts retain
@@ -37,8 +38,9 @@ the service's original validation and response path.
 
 `peer_wait` spans start at the logical ETH/SNAP request entry and cover peer
 selection, retry delays and final selection. The number of these spans is the
-number of logical peer requests, including no-peer failures. Actual network
-dispatches appear in `peers` separately. Attempt time starts at launch and
+number of logical peer requests, including no-peer failures. The analyzer
+counts sends only when a payload write succeeds and round trips only when
+that send also has a matching reply. Attempt time starts at launch and
 ends at attempt completion, including its response check. A hedge is a peer
 launched by the hedge timer. Retried peers launched after a failure can overlap
 other attempts and have `hedge=false`. A winner marks completion of the
@@ -56,7 +58,8 @@ receiver and proof admission writes remain in their containing stages.
 EVM spans measure `core.ApplyMessage` or `gasestimator.Estimate`, including
 synchronous state access and estimation search. The analysis uses interval
 union with priority verification, peer wait, EVM, then other so parallel
-or nested work is counted once in the request's wall partition. Verification
+or nested work is counted once in the request's wall partition. H1 and H4 use traces with complete
+peer attempt timing because a cancelled hedge can still be verifying. Verification
 during other parallel peer waits can claim that overlapping wall time.
 The EVM-by-round output also retains unpartitioned wall inside the EVM scope.
 

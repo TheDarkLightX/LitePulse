@@ -13,6 +13,7 @@ pub(crate) const JSON_RPC_VERSION: &str = "2.0";
 const EXECUTION_REVERTED_CODE: i64 = 3;
 const IMPLEMENTATION_ERROR_CODE: i64 = -32000;
 const LEGACY_REVERT_CODE: i64 = -32015;
+const SERVER_TIMEOUT_CODE: i64 = -32002;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +45,10 @@ pub(crate) enum Outcome {
     TransportError {
         detail: String,
     },
-    HttpError,
+    HttpError {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        http_rpc_error_code: Option<i64>,
+    },
     InvalidResponse {
         detail: String,
     },
@@ -278,7 +282,20 @@ pub(crate) async fn exchange(
                 body.extend_from_slice(&chunk);
             }
             Ok(None) if status.is_success() => break Ok(body),
-            Ok(None) => break Err(Outcome::HttpError),
+            Ok(None) => {
+                // net/http.TimeoutHandler can return this marker without an ID.
+                let http_rpc_error_code = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .and_then(|body| body.get("error")?.get("code")?.as_i64())
+                        .filter(|code| *code == SERVER_TIMEOUT_CODE)
+                } else {
+                    None
+                };
+                break Err(Outcome::HttpError {
+                    http_rpc_error_code,
+                });
+            }
             Err(error) => break Err(transport_error(error)),
         }
     };
@@ -344,7 +361,14 @@ mod tests {
             error_class(-32000, "insufficient funds")
         );
         assert!(matches!(
-            compare(&Outcome::HttpError, &Outcome::HttpError),
+            compare(
+                &Outcome::HttpError {
+                    http_rpc_error_code: None
+                },
+                &Outcome::HttpError {
+                    http_rpc_error_code: None
+                }
+            ),
             Comparison::Unavailable
         ));
     }

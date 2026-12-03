@@ -8,7 +8,8 @@ from pathlib import Path
 import statistics as stats
 
 # The stock RPC server uses this class for the server-side time limit.
-SERVER_TIMEOUT = "rpc_code:-32002"
+SERVER_TIMEOUT_CODE = -32002
+SERVER_TIMEOUT = f"rpc_code:{SERVER_TIMEOUT_CODE}"
 
 QUANTILES = {"p50": .50, "p90": .90, "p99": .99}
 ALPHA = .05  # One-sided tail-exposure probability and two-sided CI level.
@@ -33,11 +34,21 @@ ROUTER_REPEATED_ROUNDS = 2
 HEAD_ACQUISITION_ATTEMPTS = 1
 
 
-def read_rows(path):
+def read_rows(path, torn=None):
     if path is None or not path.exists():
         return []
-    with path.open() as stream:
-        return [json.loads(line) for line in stream if line.strip()]
+    rows = []
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if torn is None or line.endswith(b"\n"):
+                    raise
+                torn[str(path)] += 1
+    return rows
 
 
 def quantiles(values):
@@ -101,7 +112,11 @@ def partition(row):
         "inline_fetches": sum(r["inline_fetches"] for r in row["rounds"]),
         "inline_successes": sum(r["inline_success"] for r in row["rounds"]),
         "evm_raw_per_round_ns": [raw_evm[i + 1] for i, _ in enumerate(row["rounds"])],
-        "peer_round_trips": sum(span["kind"] == "peer_wait" for span in row["spans"]),
+        "logical_peer_requests": sum(span["kind"] == "peer_wait" for span in row["spans"]),
+        "peer_sends": sum(p["sent_bytes"] > 0 for p in row["peers"]),
+        "peer_round_trips": sum(p["sent_bytes"] > 0 and p["received_bytes"] > 0
+                                for p in row["peers"]),
+        "unfinished_peer_attempts": sum(p["outcome"] == "in_flight_at_end" for p in row["peers"]),
         "peer_attempts": len(row["peers"]),
         "sent_bytes": sum(p["sent_bytes"] for p in row["peers"]),
         "received_bytes": sum(p["received_bytes"] for p in row["peers"]),
@@ -128,7 +143,8 @@ def trace_quality(rows):
         "max_closure_ns": max((r["closure_ns"] for r in rows), default=None),
         "clipped_spans": sum(r["clipped_spans"] for r in rows),
         **{k: histogram(r[k] for r in rows)
-           for k in ("rounds", "peer_round_trips", "peer_attempts",
+           for k in ("rounds", "logical_peer_requests", "peer_sends", "peer_round_trips",
+                     "peer_attempts", "unfinished_peer_attempts",
                      "inline_fetches", "inline_successes")},
         **{k: quantiles([r[k] for r in rows]) for k in ("sent_bytes", "received_bytes")},
         "evm_raw_ns_by_round": {
@@ -200,13 +216,13 @@ def fixture(args):
 
 def new_group():
     return {"outcomes": Counter(), "rpc_error_classes": Counter(), "latency": defaultdict(list),
-            "traces": [], "trace_status": Counter(), "null_results": 0, "comparisons": Counter()}
+            "traces": [], "trace_status": Counter(), "http_server_timeouts": 0, "null_results": 0, "comparisons": Counter()}
 
 
-def cohort(d):
+def cohort(d, torn):
     settings = json.loads((d / "metadata.json").read_text())
     plan = json.loads((d / "workload.json").read_text())
-    rows = read_rows(d / "rpc.jsonl")
+    rows = read_rows(d / "rpc.jsonl", torn)
     idx = {(r["endpoint"], r["case_id"]): r for r in rows if r["row_type"] == "request"}
     if len(idx) != sum(r["row_type"] == "request" for r in rows):
         raise ValueError(f"duplicate request observation in {d}")
@@ -263,8 +279,9 @@ def live(args):
     peer_groups = defaultdict(list)
     controls = Counter()
     eligible = defaultdict(list)
+    torn = Counter()
     for directory in args.cohort:
-        roles, plan, raw, index, traces = cohort(directory)
+        roles, plan, raw, index, traces = cohort(directory, torn)
         for row in raw:
             if row["row_type"] != "request":
                 controls[row["row_type"], row["endpoint"], row["outcome"]] += 1
@@ -279,7 +296,7 @@ def live(args):
                 group = groups[(role, *key)]
                 row = index.pop((role, cid), None)
                 if row is None:
-                    group["outcomes"]["unstarted"] += 1
+                    group["outcomes"]["unobserved_after_stop"] += 1
                     if role in PRIMARY:
                         ratio_groups[key].append((role, cid, None))
                     continue
@@ -287,6 +304,8 @@ def live(args):
                     raise ValueError(f"schedule/observation disagreement in {directory}: {cid}")
                 outcome = row["outcome"]
                 group["outcomes"][outcome] += 1
+                if row.get("http_rpc_error_code") == SERVER_TIMEOUT_CODE:
+                    group["http_server_timeouts"] += 1
                 if outcome == "rpc_error":
                     group["rpc_error_classes"][row["error_class"]] += 1
                 if outcome == "ok" and row["result"] is None:
@@ -315,18 +334,23 @@ def live(args):
                     group["trace_status"]["scope_mismatch"] += 1
                     continue
                 traced = partition(trace)
-                trace_state = "clipped" if traced["clipped_spans"] else "joined"
+                trace_state = "joined"
+                if traced["clipped_spans"]:
+                    trace_state = "clipped"
+                elif traced["unfinished_peer_attempts"]:
+                    trace_state = "unfinished_peer_attempt"
                 group["trace_status"][trace_state] += 1
                 group["traces"].append((outcome, traced))
                 for attempt in trace["peers"]:
                     peer_groups[(role, *key, attempt["kind"], attempt["hedge"], attempt["outcome"])].append(attempt)
-                if outcome == "ok" and role == "upstream" and trace_state == "joined":
+                if outcome == "ok" and role == "upstream":
                     eligible[key].append(traced)
         if index:
             raise ValueError(f"unexpected request observations in {directory}: {list(index)[:1]}")
 
     successful_state = [t for (phase, _, method), rows in eligible.items()
-                        if phase == "cold" and method in STATE_METHODS for t in rows if t["wall_ns"]]
+                        if phase == "cold" and method in STATE_METHODS for t in rows if t["wall_ns"] and not t["unfinished_peer_attempts"]
+                        and not t["clipped_spans"]]
     def median(values):
         values = list(values)
         return stats.median(values) if values else None
@@ -360,9 +384,9 @@ def live(args):
             "scheduled": sum(outcomes.values()) - outcomes["unsampled"],
             "started": sum(map(len, g["latency"].values())),
             "outcomes": outcomes, "rpc_error_classes": g["rpc_error_classes"],
-            "stopped_or_unstarted": outcomes["unstarted"] + outcomes["stopped"],
-            "right_censored": (outcomes["timeout"] + outcomes["stopped"] + outcomes["unstarted"]
-                               + g["rpc_error_classes"][SERVER_TIMEOUT]),
+            "stopped_or_unobserved": outcomes["unobserved_after_stop"] + outcomes["stopped"],
+            "right_censored": (outcomes["timeout"] + outcomes["stopped"] + outcomes["unobserved_after_stop"]
+                               + g["rpc_error_classes"][SERVER_TIMEOUT] + g["http_server_timeouts"]),
             "ok_null_results": g["null_results"], "comparison": g["comparisons"],
             "latency_ns_by_outcome": {k: quantiles(v) for k, v in sorted(g["latency"].items())},
             "trace_coverage": g["trace_status"],
@@ -392,6 +416,7 @@ def live(args):
         ],
         "comparison": [{"phase": ph, "scenario": s, "method": m, "pair": p, "counts": c}
                        for (ph, s, m, p), c in sorted(comparison.items())],
+        "torn_final_driver_records": torn,
         "controls": [{"row_type": k, "endpoint": e, "outcome": o, "n": n}
                      for (k, e, o), n in sorted(controls.items())],
         "peer_attempts": [

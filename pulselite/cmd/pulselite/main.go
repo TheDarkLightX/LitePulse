@@ -360,7 +360,7 @@ func run() error {
 		st.Peers = p2pNode.PeerCount
 	}
 	publicHTTP := serve("rpc", fmt.Sprintf("%s:%d", cfg.RPCAddr, cfg.RPCPort),
-		st.Wrap(timeoutWrap(node.NewHTTPHandlerStack(traceSink.Wrap("public", psrv), cfg.RPCCors, cfg.RPCVHosts, nil))))
+		st.Wrap(traceSink.Wrap("public", timeoutWrap(node.NewHTTPHandlerStack(psrv, cfg.RPCCors, cfg.RPCVHosts, nil)))))
 
 	// Metrics + health.
 	var metricsHTTP *http.Server
