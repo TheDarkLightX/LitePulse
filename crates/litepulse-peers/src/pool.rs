@@ -1,14 +1,16 @@
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 
-use k256::SecretKey;
+use k256::{PublicKey, SecretKey};
 use litepulse_wire::{
-    discovery::Neighbor,
+    chain::{GENESIS, Head},
+    discovery::{Endpoint, Neighbor},
     messages::{Eth, Snap},
     session::{
         self, ConnectionObservation, RequestTiming, Response, Session, SnapExchange, SocketBytes,
@@ -16,13 +18,20 @@ use litepulse_wire::{
 };
 
 use crate::{
-    Life, PeerId, Probe, ProbeError, Remembered, VerifiedAccount,
+    DialGuard, Life, PeerId, Probe, ProbeError, Remembered, VerifiedAccount, btree_backing,
     discovery::{DiscoveredCandidate, is_public},
-    lifecycle::{Ledger, Resting},
+    lifecycle::{Ledger, Resting, State},
     probe::{Negotiated, Probing},
 };
 
 const CLIENT: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
+// The Go discovery filter uses NewStaticFilter at (block 0, time 0).
+// ETH Status still validates against the active head when the session opens.
+const STATIC_DISCOVERY_HEAD: Head = Head {
+    number: 0,
+    timestamp: 0,
+    hash: GENESIS,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Order {
@@ -112,10 +121,11 @@ pub struct Attempt {
 
 pub struct ServingPeer {
     peer: Neighbor,
+    endpoint: SocketAddr,
     verified_at: SystemTime,
     proof: VerifiedAccount,
     round_trip: Duration,
-    session: Session,
+    session: Option<Session>,
 }
 
 impl ServingPeer {
@@ -135,6 +145,59 @@ impl ServingPeer {
         Remembered {
             peer: self.peer.clone(),
             verified_at: self.verified_at,
+        }
+    }
+}
+
+/// An owned, authenticated session admitted by the account proof check. The
+/// consumer still checks each application reply against the requested root.
+///
+/// ```compile_fail,E0451
+/// fn bypass(peer: litepulse_wire::discovery::Neighbor, endpoint: std::net::SocketAddr,
+///           session: litepulse_wire::session::Session) {
+///     let _ = litepulse_peers::AdmittedSession { peer, endpoint, session };
+/// }
+/// ```
+pub struct AdmittedSession {
+    peer: Neighbor,
+    endpoint: SocketAddr,
+    session: Session,
+}
+
+impl AdmittedSession {
+    pub fn peer(&self) -> &Neighbor {
+        &self.peer
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+}
+
+/// An operator-supplied TCP endpoint, including its IPv6 scope if present.
+#[derive(Clone)]
+pub struct ConfiguredPeer {
+    endpoint: SocketAddr,
+    key: PublicKey,
+}
+
+impl ConfiguredPeer {
+    pub fn new(endpoint: SocketAddr, key: PublicKey) -> Self {
+        Self { endpoint, key }
+    }
+
+    fn neighbor(&self) -> Neighbor {
+        Neighbor {
+            endpoint: Endpoint {
+                ip: self.endpoint.ip(),
+                tcp: self.endpoint.port(),
+                udp: self.endpoint.port(),
+            },
+            key: self.key,
         }
     }
 }
@@ -185,6 +248,7 @@ struct Address {
     predicted: bool,
     fork_only: bool,
     remembered: bool,
+    configured: Option<SocketAddr>,
     sequence: usize,
     attempts: u32,
 }
@@ -192,7 +256,7 @@ struct Address {
 struct Completion {
     id: PeerId,
     attempt: Attempt,
-    serving: Option<ServingPeer>,
+    serving: Option<Box<ServingPeer>>,
     stop: Instant,
 }
 
@@ -203,15 +267,41 @@ pub struct PeerPool {
     key: Arc<SecretKey>,
     policy: DialPolicy,
     limits: Limits,
-    ledger: Ledger<ServingPeer>,
+    ledger: Ledger<Box<ServingPeer>>,
     addresses: BTreeMap<PeerId, Address>,
-    tx: mpsc::Sender<Completion>,
+    tx: mpsc::SyncSender<Completion>,
     rx: mpsc::Receiver<Completion>,
     workers: BTreeMap<PeerId, JoinHandle<()>>,
     attempts: usize,
+    sequence: usize,
     idle_since: Instant,
     discovery_exhausted: bool,
     widened: bool,
+    dial_guard: Option<DialGuard>,
+    capture_payloads: bool,
+}
+
+/// Upper charge for the peer indexes and bounded handoff buffers. Transient
+/// frame decoding and thread stacks belong to the running attempts. This
+/// charge applies to pools constructed without attempt payload captures.
+pub fn pool_backing_ceiling(limits: Limits, hold: usize) -> Option<usize> {
+    let identities = limits.identities.get();
+    let inflight = limits.inflight.get();
+    let addresses = btree_backing::<PeerId, Address>(identities)?;
+    let ledger = btree_backing::<PeerId, State<Box<ServingPeer>>>(identities)?;
+    let workers = btree_backing::<PeerId, JoinHandle<()>>(inflight)?;
+    // snap 1.1.2 src/compress.rs:11,510 and the optional socket counters.
+    const SESSION_BACKING: usize = (1 << 14) * size_of::<u16>() + size_of::<[u64; 4]>();
+    let boxes = hold
+        .checked_add(inflight)?
+        .checked_mul(size_of::<ServingPeer>() + SESSION_BACKING)?;
+    // The sync channel array holds a slot stamp and its compact completion.
+    let completions = inflight.checked_mul(size_of::<(usize, Completion)>())?;
+    addresses
+        .checked_add(ledger)?
+        .checked_add(workers)?
+        .checked_add(boxes)?
+        .checked_add(completions)
 }
 
 impl PeerPool {
@@ -220,6 +310,16 @@ impl PeerPool {
         policy: DialPolicy,
         limits: Limits,
         start: Instant,
+    ) -> Result<Self, PoolError> {
+        Self::new_guarded(key, policy, limits, start, None)
+    }
+
+    pub fn new_guarded(
+        key: Arc<SecretKey>,
+        policy: DialPolicy,
+        limits: Limits,
+        start: Instant,
+        dial_guard: Option<DialGuard>,
     ) -> Result<Self, PoolError> {
         if policy.probe_timeout.is_zero()
             || limits.connect_timeout.is_zero()
@@ -230,7 +330,9 @@ impl PeerPool {
         {
             return Err(PoolError::Limits);
         }
-        let (tx, rx) = mpsc::channel();
+        // Each worker sends one completion before giving up its dial slot.
+        // Even during a join, this capacity lets all workers finish.
+        let (tx, rx) = mpsc::sync_channel(limits.inflight.get());
         Ok(Self {
             key,
             policy,
@@ -241,59 +343,120 @@ impl PeerPool {
             rx,
             workers: BTreeMap::new(),
             attempts: 0,
+            sequence: 0,
             idle_since: start,
             discovery_exhausted: false,
             widened: false,
+            dial_guard,
+            capture_payloads: true,
         })
+    }
+
+    /// Before starting workers, opt out of retaining raw handshake and proof
+    /// payloads in attempt completions. Admission and deadline checks are unchanged.
+    pub fn without_attempt_payloads(mut self) -> Self {
+        self.capture_payloads = false;
+        self
+    }
+
+    /// Refresh the candidate set while preserving active identities and live cooldowns.
+    pub fn start_discovery(&mut self, now: Instant) {
+        self.addresses.retain(|id, address| {
+            address.configured.is_some()
+                || address.remembered
+                || !self.ledger.forget_ready(*id, now)
+        });
+        self.discovery_exhausted = false;
+        self.widened = false;
+        self.idle_since = now;
     }
 
     pub fn discovery_exhausted(&mut self) {
         self.discovery_exhausted = true;
     }
 
-    fn offer(&mut self, address: Address) {
-        if (!is_public(&address.peer)
+    fn offer(&mut self, mut address: Address) {
+        if (address.configured.is_none()
+            && !is_public(&address.peer)
             && address.signed.as_ref().is_none_or(|peer| !is_public(peer)))
             || address.peer.key == self.key.public_key()
+            || address.peer.endpoint.tcp == 0 && address.signed.is_none()
         {
             return;
         }
         let id = address.peer.node_id();
         if let Some(old) = self.addresses.get_mut(&id) {
-            if address.signed.is_some() {
-                if old.remembered {
-                    old.peer = address.signed.as_ref().unwrap_or(&address.peer).clone();
-                } else {
-                    old.peer = address.peer;
+            if address.configured.is_some() && old.configured.is_none() {
+                address.sequence = old.sequence;
+                address.attempts = old.attempts;
+                *old = address;
+            } else if old.configured.is_none() {
+                if address.remembered {
+                    old.remembered = true;
                 }
-                old.signed = address.signed;
-                old.predicted = address.predicted;
-                old.fork_only = address.fork_only;
+                if let Some(signed) = address.signed {
+                    old.peer = if old.remembered {
+                        signed.clone()
+                    } else {
+                        address.peer
+                    };
+                    old.signed = Some(signed);
+                    old.predicted = address.predicted;
+                    old.fork_only = address.fork_only;
+                }
             }
         } else if self.addresses.len() < self.limits.identities.get() {
+            address.sequence = self.sequence;
+            self.sequence = self.sequence.saturating_add(1);
             self.ledger.learn(id, address.remembered);
             self.addresses.insert(id, address);
         }
     }
 
     pub fn offer_remembered(&mut self, record: Remembered) {
+        self.offer_hint(record.peer);
+    }
+
+    /// A remembered candidate still has to complete a fresh proof probe.
+    pub fn offer_hint(&mut self, peer: Neighbor) {
         self.offer(Address {
-            peer: record.peer,
+            peer,
             signed: None,
             predicted: false,
             fork_only: false,
             remembered: true,
-            sequence: self.addresses.len(),
+            configured: None,
+            sequence: 0,
             attempts: 0,
         });
     }
 
-    pub fn offer_discovered(&mut self, candidate: &DiscoveredCandidate, probe: Probe) {
+    pub fn forget_hint(&mut self, id: PeerId) {
+        if let Some(address) = self.addresses.get_mut(&id) {
+            address.remembered = false;
+        }
+    }
+
+    /// Offer an endpoint explicitly authorized by the operator for TCP only.
+    pub fn offer_configured(&mut self, configured: &ConfiguredPeer) {
+        self.offer(Address {
+            peer: configured.neighbor(),
+            signed: None,
+            predicted: false,
+            fork_only: false,
+            remembered: false,
+            configured: Some(configured.endpoint),
+            sequence: 0,
+            attempts: 0,
+        });
+    }
+
+    pub fn offer_discovered(&mut self, candidate: &DiscoveredCandidate) {
         let fork_only = candidate
             .enr
             .as_ref()
             .and_then(|record| record.fork_id())
-            .is_some_and(|fork| probe.head.accepts_fork(fork));
+            .is_some_and(|fork| STATIC_DISCOVERY_HEAD.accepts_fork(fork));
         let signed = candidate.signed_peer();
         self.offer(Address {
             peer: candidate.learned.neighbor.clone(),
@@ -301,7 +464,8 @@ impl PeerPool {
             signed,
             fork_only,
             remembered: false,
-            sequence: self.addresses.len(),
+            configured: None,
+            sequence: 0,
             attempts: 0,
         });
     }
@@ -319,7 +483,7 @@ impl PeerPool {
     }
 
     pub fn serving(&self) -> impl Iterator<Item = (PeerId, &ServingPeer)> {
-        self.ledger.serving()
+        self.ledger.serving().map(|(id, peer)| (id, peer.as_ref()))
     }
 
     /// Obtain request access after inspecting the serving peer's identity and
@@ -327,7 +491,19 @@ impl PeerPool {
     pub fn session(&mut self, id: PeerId) -> Option<SessionRequests<'_>> {
         self.ledger
             .serving_mut(id)
-            .map(|peer| SessionRequests(&mut peer.session))
+            .and_then(|peer| peer.session.as_mut())
+            .map(SessionRequests)
+    }
+
+    /// Transfer the session once. Its identity continues to occupy a hold slot
+    /// until the caller retires it after losing the connection.
+    pub fn take_admitted(&mut self, id: PeerId) -> Option<AdmittedSession> {
+        let held = self.ledger.serving_mut(id)?;
+        Some(AdmittedSession {
+            peer: held.peer.clone(),
+            endpoint: held.endpoint,
+            session: held.session.take()?,
+        })
     }
 
     /// Call after a failed service request or session poll. A disconnect always
@@ -362,22 +538,36 @@ impl PeerPool {
     /// Fill available slots at the current head. An attempt keeps its slot
     /// through connection, SNAP negotiation and proof verification.
     pub fn launch(&mut self, probe: Probe, stop: Instant) -> Result<(), PoolError> {
+        self.launch_at_most(probe, stop, usize::MAX)
+    }
+
+    /// Fill available slots without exceeding the caller's current rate allowance.
+    pub fn launch_at_most(
+        &mut self,
+        probe: Probe,
+        stop: Instant,
+        allowance: usize,
+    ) -> Result<(), PoolError> {
         let target = self.policy.hold;
         let held = self.serving().count();
-        let capacity = if held != 0 && self.policy.adaptive {
+        let available = if held != 0 && self.policy.adaptive {
             self.limits.inflight.get().min(target.saturating_sub(held))
         } else {
             self.limits.inflight.get()
         };
+        let capacity = available.min(self.inflight().saturating_add(allowance));
         if target != 0 && held >= target {
             return Ok(());
         }
         while self.inflight() < capacity && self.attempts < self.limits.attempts.get() {
+            if self.dial_guard.as_ref().is_some_and(DialGuard::exhausted) {
+                break;
+            }
             let now = Instant::now();
             if now >= stop {
                 break;
             }
-            let Some((id, peer)) = self.next(now) else {
+            let Some((id, peer, endpoint)) = self.next(now) else {
                 break;
             };
             if !self.ledger.begin(id, now) {
@@ -385,6 +575,7 @@ impl PeerPool {
             }
             let key = self.key.clone();
             let tx = self.tx.clone();
+            let dial_guard = self.dial_guard.clone();
             let dial_stop = now
                 .checked_add(self.limits.connect_timeout)
                 .unwrap_or(stop)
@@ -394,9 +585,11 @@ impl PeerPool {
                 dial_stop,
                 stop,
                 wait: self.policy.probe_timeout,
+                capture_payloads: self.capture_payloads,
             };
             let worker = thread::Builder::new().spawn(move || {
-                let completion = attempt(id, peer, &key, probe, window);
+                let completion =
+                    attempt(id, peer, endpoint, &key, probe, window, dial_guard.as_ref());
                 let _ = tx.send(completion);
             });
             let worker = match worker {
@@ -417,7 +610,7 @@ impl PeerPool {
         Ok(())
     }
 
-    fn next(&mut self, now: Instant) -> Option<(PeerId, Neighbor)> {
+    fn next(&mut self, now: Instant) -> Option<(PeerId, Neighbor, SocketAddr)> {
         let choose = |widened: bool| {
             self.addresses
                 .iter()
@@ -427,12 +620,14 @@ impl PeerPool {
                     {
                         return None;
                     }
-                    let (rank, endpoint) = if address.remembered && address.attempts == 0 {
+                    let (rank, endpoint) = if address.configured.is_some() {
                         (0, &address.peer)
+                    } else if address.remembered {
+                        (1, &address.peer)
                     } else {
                         match self.policy.order {
                             Order::Any => (
-                                2,
+                                3,
                                 address
                                     .signed
                                     .as_ref()
@@ -440,16 +635,22 @@ impl PeerPool {
                                     .unwrap_or(&address.peer),
                             ),
                             Order::CompatibleFork if address.fork_only => {
-                                (1, address.signed.as_ref()?)
+                                (2, address.signed.as_ref()?)
                             }
                             Order::SignedOnly | Order::SignedFirst(_) if address.predicted => {
-                                (1, address.signed.as_ref()?)
+                                (2, address.signed.as_ref()?)
                             }
-                            Order::SignedFirst(_) if widened => (2, &address.peer),
+                            Order::SignedFirst(_) if widened => (3, &address.peer),
                             _ => return None,
                         }
                     };
-                    is_public(endpoint).then(|| ((rank, address.sequence), (*id, endpoint.clone())))
+                    let socket = address
+                        .configured
+                        .or_else(|| is_public(endpoint).then(|| endpoint.endpoint.tcp_addr()))?;
+                    Some((
+                        (rank, address.attempts, address.sequence),
+                        (*id, endpoint.clone(), socket),
+                    ))
                 })
                 .min_by_key(|(rank, _)| *rank)
                 .map(|(_, next)| next)
@@ -506,7 +707,9 @@ impl PeerPool {
             if self.serving().count() < self.policy.hold {
                 Ok(serving)
             } else {
-                close(serving.session, &mut completion.attempt, completion.stop);
+                if let Some(session) = serving.session {
+                    close(session, &mut completion.attempt, completion.stop);
+                }
                 Err(self.rest(Instant::now(), false, false)?)
             }
         } else {
@@ -533,31 +736,46 @@ struct AttemptWindow {
     dial_stop: Instant,
     stop: Instant,
     wait: Duration,
+    capture_payloads: bool,
 }
 
 fn attempt(
     id: PeerId,
     peer: Neighbor,
+    endpoint: SocketAddr,
     key: &SecretKey,
     probe: Probe,
     window: AttemptWindow,
+    dial_guard: Option<&DialGuard>,
 ) -> Completion {
     let AttemptWindow {
         started,
         dial_stop,
         stop,
         wait,
+        capture_payloads,
     } = window;
     let mut connection = ConnectionObservation::default();
-    let connected = Session::connect_observed(
-        peer.endpoint.tcp_addr(),
-        key,
-        &peer.key,
-        CLIENT,
-        probe.head,
-        dial_stop,
-        &mut connection,
-    );
+    let connected = dial_guard
+        .map_or(Ok(()), DialGuard::reserve)
+        .map_err(session::Error::from)
+        .and_then(|()| {
+            Session::connect_observed(
+                endpoint,
+                key,
+                &peer.key,
+                CLIENT,
+                probe.head,
+                dial_stop,
+                &mut connection,
+            )
+        });
+    if !capture_payloads {
+        connection.exchange.client = None;
+        connection.exchange.capabilities = Vec::new();
+        connection.exchange.hello_payload = None;
+        connection.exchange.status_payload = None;
+    }
     let connected_at = Instant::now();
     let mut attempt = Attempt {
         peer: peer.clone(),
@@ -601,20 +819,23 @@ fn attempt(
     attempt.ended = Instant::now();
     attempt.measured_bytes = session.socket_bytes();
     attempt.probe_elapsed = result.elapsed;
-    attempt.probe_answer = result.answer;
+    if capture_payloads {
+        attempt.probe_answer = result.answer;
+    }
     attempt.cutoff = attempt.ended >= stop;
     let serving = match result.verified {
         Ok(_) if attempt.cutoff => {
             attempt.outcome = AttemptOutcome::Censored;
             None
         }
-        Ok(proof) => Some(ServingPeer {
+        Ok(proof) => Some(Box::new(ServingPeer {
             peer,
+            endpoint,
             verified_at: SystemTime::now(),
             proof,
             round_trip: result.elapsed.unwrap_or_default(),
-            session,
-        }),
+            session: Some(session),
+        })),
         Err(error) => {
             let disconnected = matches!(error, ProbeError::Wire(session::Error::Disconnected(_)));
             attempt.outcome = AttemptOutcome::Probe(error);
@@ -645,4 +866,63 @@ fn close(session: Session, attempt: &mut Attempt, stop: Instant) {
     let (_, total) = session.close_observed(until);
     attempt.close_bytes.written = total.written.saturating_sub(attempt.measured_bytes.written);
     attempt.close_bytes.read = total.read.saturating_sub(attempt.measured_bytes.read);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_discovery_uses_the_static_head() {
+        // The first PulseChain block is at Shanghai activation. From block
+        // zero that checksum is a recognized future lineage under rule 3.
+        let current = Head {
+            number: 17_233_000,
+            timestamp: 1_683_786_515,
+            hash: GENESIS,
+        };
+        let mut fork = current.fork_id();
+        fork.next = 1;
+        assert!(STATIC_DISCOVERY_HEAD.accepts_fork(fork));
+        assert!(!current.accepts_fork(fork));
+        assert!(
+            !STATIC_DISCOVERY_HEAD.accepts_fork(litepulse_wire::messages::ForkId {
+                hash: [0; 4],
+                next: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn configured_scope_survives_candidate_selection_and_frontier_refresh() {
+        let start = Instant::now();
+        let local = Arc::new(SecretKey::from_slice(&[1; 32]).unwrap());
+        let remote = SecretKey::from_slice(&[2; 32]).unwrap().public_key();
+        let endpoint = "[fe80::1%2]:30303".parse().unwrap();
+        let delay = session::RANGE_TIMEOUT;
+        let mut pool = PeerPool::new(
+            local,
+            DialPolicy {
+                order: Order::CompatibleFork,
+                adaptive: false,
+                probe_timeout: delay,
+                hold: 1,
+            },
+            Limits {
+                inflight: NonZeroUsize::MIN,
+                identities: NonZeroUsize::MIN,
+                attempts: NonZeroUsize::MIN,
+                attempts_per_identity: NonZeroU32::MIN,
+                connect_timeout: delay,
+                retry_delay: delay,
+                refusal_delay: delay,
+            },
+            start,
+        )
+        .unwrap();
+        pool.offer_configured(&ConfiguredPeer::new(endpoint, remote));
+        pool.start_discovery(start);
+        let (_, _, selected_endpoint) = pool.next(start).unwrap();
+        assert_eq!(selected_endpoint, endpoint);
+    }
 }

@@ -12,6 +12,7 @@ pub mod head;
 pub mod history;
 pub mod jwt;
 mod live_call;
+pub mod managed_peers;
 pub mod peers;
 pub mod read;
 pub mod receipts;

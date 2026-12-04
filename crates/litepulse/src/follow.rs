@@ -111,7 +111,7 @@ impl Follower {
         let claim = self.beacon.head()?;
         // The handshake uses the consensus announcement as its view. Header
         // admission still requires the bytes and hash check in the head module.
-        self.peers.set_head(claim.wire_head())?;
+        self.peers.set_head_claim(&claim)?;
         self.adopt_head(&claim, until)?;
         self.backfill(until)?;
         let finalized = self.beacon.finalized()?;

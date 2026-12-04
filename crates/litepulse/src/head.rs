@@ -21,12 +21,12 @@ use crate::{
     retention::{Budget, Index, Lease, Usage, shared_bytes},
 };
 
-// README.md:457 and pulselite/internal/config/config.go:112–115 give these defaults.
+// Go RPC windows in pulselite/internal/config/config.go:116–119.
 const HEADERS_WINDOW: u64 = 8192;
 const LOGS_WINDOW: u64 = 1024;
 const BLOCKS_WINDOW: u64 = 128;
 const STATE_WINDOW: u64 = 120;
-// pulselite/internal/config/config.go:214–215 leaves space for BLOCKHASH's 256 ancestors.
+// pulselite/internal/config/config.go:219–220 leaves space for BLOCKHASH's 256 ancestors.
 const MIN_HEADERS_WINDOW: u64 = 300;
 
 // Zero-based execution-header RLP field position from the kernel header codec.
@@ -363,6 +363,8 @@ pub enum BlockSelector {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResolveError {
     NoHead,
+    StaleHead,
+    NoServingPeers,
     SafeUnknown,
     FinalizedUnknown,
     OutsideWindow(BlockSelector),
@@ -382,6 +384,8 @@ impl fmt::Display for ResolveError {
         const OUTSIDE: &str = "not available in lite node: outside the recent block window";
         match self {
             Self::NoHead => f.write_str("no head yet: waiting for the consensus client"),
+            Self::StaleHead => f.write_str("latest verified head is stale"),
+            Self::NoServingPeers => f.write_str("no verified serving peers"),
             Self::SafeUnknown => f.write_str("safe block not known yet"),
             Self::FinalizedUnknown => f.write_str("finalized block not known yet"),
             Self::OutsideWindow(BlockSelector::Hash { hash, .. }) => {

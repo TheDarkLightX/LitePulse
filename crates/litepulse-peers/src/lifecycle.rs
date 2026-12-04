@@ -85,6 +85,14 @@ impl<T> Ledger<T> {
         self.states.get(&id).is_some_and(|state| state.ready(now))
     }
 
+    pub(crate) fn forget_ready(&mut self, id: PeerId, now: Instant) -> bool {
+        if self.ready(id, now) {
+            self.states.remove(&id);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn inflight(&self) -> usize {
         self.states
             .values()

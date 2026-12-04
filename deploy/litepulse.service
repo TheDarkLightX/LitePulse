@@ -1,0 +1,22 @@
+[Unit]
+Description=LitePulse proof-verifying PulseChain JSON-RPC
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=litepulse
+WorkingDirectory=/var/lib/litepulse
+Environment=LITEPULSE_BEACON_URL=http://127.0.0.1:3500
+EnvironmentFile=-/etc/litepulse.env
+ExecStart=/usr/local/bin/litepulse --beacon ${LITEPULSE_BEACON_URL} --listen 127.0.0.1:8546 --datadir /var/lib/litepulse
+Restart=on-failure
+# Match the incumbent's dial history window between process starts.
+RestartSec=35s
+KillSignal=SIGTERM
+# Two application shutdown windows, one to drain and one to reap.
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

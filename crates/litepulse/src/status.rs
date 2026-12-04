@@ -24,6 +24,15 @@ pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
 const RECENT_BLOCKS: usize = 12;
 const MAX_HEAD_AGE: i64 = 90;
+
+pub(crate) fn head_age(now: u64, timestamp: u64) -> i64 {
+    (i128::from(now) - i128::from(timestamp)).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+        as i64
+}
+
+pub(crate) fn head_age_is_fresh(age: i64) -> bool {
+    age <= MAX_HEAD_AGE
+}
 const MAX_HEAD_LAG: u64 = 3;
 const MAX_PROBE_LAG: u64 = 6;
 const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
@@ -34,7 +43,7 @@ const SYNC_STALL: Duration = Duration::from_secs(5 * 60);
 const MAX_SYNC_DISTANCE: u64 = 2;
 const WEI_PER_GWEI: f64 = 1_000_000_000.0;
 // The incumbent's WPLS readiness account, pulselite/internal/status/status.go:30–32.
-const STATE_PROBE_ACCOUNT: Address = [
+pub(crate) const STATE_PROBE_ACCOUNT: Address = [
     0xa1, 0x07, 0x7a, 0x29, 0x4d, 0xde, 0x1b, 0x09, 0xbb, 0x07, 0x88, 0x44, 0xdf, 0x40, 0x75, 0x8a,
     0x5d, 0x0f, 0x9a, 0x27,
 ];
@@ -143,6 +152,7 @@ struct StateProbe {
     block: u64,
     hash: Digest,
     at: u64,
+    completed: Instant,
     latency: Duration,
     ok: bool,
 }
@@ -269,7 +279,13 @@ impl Status {
             return;
         };
         drop(window);
-        if last.is_some_and(|probe| probe.hash == header.hash()) {
+        // Recheck a quiet chain after one normal head poll interval so a
+        // half-open serving socket cannot mask a failed state check.
+        if last.is_some_and(|probe| {
+            probe.ok
+                && probe.hash == header.hash()
+                && probe.completed.elapsed() < crate::follow::POLL_INTERVAL
+        }) {
             return;
         }
         let start = Instant::now();
@@ -288,6 +304,7 @@ impl Status {
                 block: header.number(),
                 hash: header.hash(),
                 at: unix_now(),
+                completed: Instant::now(),
                 latency: start.elapsed(),
                 ok,
             });
@@ -356,7 +373,7 @@ impl Status {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -427,7 +444,7 @@ struct Block {
 impl Block {
     fn from_header(header: &Header, now: u64, transactions: Option<usize>) -> Self {
         let timestamp = header.timestamp();
-        let age = i128::from(now) - i128::from(timestamp);
+        let age = head_age(now, timestamp);
         let fields = HeaderFields::decode(header).ok();
         let base_fee_gwei = fields.as_ref().map(|fields| {
             fields.base_fee().map_or(0.0, |value| {
@@ -442,7 +459,7 @@ impl Block {
             number: header.number(),
             hash: format!("0x{}", hex::encode(header.hash())),
             timestamp,
-            age: age.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            age,
             transactions,
             gas_used: fields.as_ref().map(HeaderFields::gas_used),
             gas_limit: fields.as_ref().map(HeaderFields::gas_limit),
@@ -570,7 +587,7 @@ fn evaluate(
         ),
         Some(head) => {
             let lag = network_head.saturating_sub(head.number);
-            let state = if head.age <= MAX_HEAD_AGE && lag <= MAX_HEAD_LAG {
+            let state = if head_age_is_fresh(head.age) && lag <= MAX_HEAD_LAG {
                 Ok
             } else {
                 pending_or_fail(!synced || head.age <= HEAD_STALL)
@@ -1001,6 +1018,7 @@ mod tests {
             block: tip.number(),
             hash: tip.hash(),
             at: 1,
+            completed: Instant::now(),
             latency: Duration::ZERO,
             ok: true,
         };

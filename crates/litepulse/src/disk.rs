@@ -8,7 +8,7 @@ use std::{
 };
 
 // RPC mode's defaults in pulselite/internal/config/config.go:40–43 and
-// disk.interval at line 119. GiB is binary and GB is decimal there.
+// disk.interval at line 123. GiB is binary and GB is decimal there.
 pub const DEFAULT_EXECUTION_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
 pub const DEFAULT_TOTAL_LIMIT: u64 = 8 * 1000 * 1000 * 1000;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
