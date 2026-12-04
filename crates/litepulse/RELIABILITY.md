@@ -76,11 +76,11 @@ scripts' 10-second grace periods, and 55 s is their recovery limit: a
 
 | Fault | Behavior | Recovers within | Evidence |
 | --- | --- | --- | --- |
-| Stall inside the request body | `408 Request Timeout` at the body deadline, then the connection closes. | 25 s (25.1 s measured), then the slot is free | unit: `serve::tests::a_caller_that_stalls_inside_its_body_gets_a_timeout_reply`; loopback: `stalled-bodies-hold-every-slot` |
-| Stop reading replies | The connection is released at the write deadline, for the interim `100 Continue` reply as for every other reply. | 25 s after the last byte the service accepted (25.5 s measured) | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`, `serve::tests::a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
+| Stall inside the request body | `408 Request Timeout` at the body deadline, then the connection closes. | 25 s on the test clock; on loopback 25 s plus the 10-second grace a worker has after its socket deadline (25.1 and 25.3 s measured), then the slot is free | unit: `serve::tests::a_caller_that_stalls_inside_its_body_gets_a_timeout_reply`; loopback: `stalled-bodies-hold-every-slot` |
+| Stop reading replies | The connection is released at the write deadline, for the interim `100 Continue` reply as for every other reply. | 25 s after the last byte the service accepted on the test clock; on loopback that plus the 10-second grace (25.5 s measured) | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`, `serve::tests::a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
 | Leave mid-body | The connection slot is released at once. | 10 s (at once measured) | loopback: `departure-mid-body` |
 | Oversize body | `413` without reading the body. | at once | loopback: `oversize-body` |
-| Many callers at once | Each is answered correctly or turned away; the service serves afterwards. With four connection slots, 14 of 128 simultaneous callers were answered and 114 turned away. | 10 s after the burst | loopback: `burst` |
+| Many callers at once | Each is answered correctly or turned away; the service serves afterwards. With four connection slots, 14 and 11 of 128 simultaneous callers were answered in two runs and the rest turned away. | 10 s after the burst | loopback: `burst` |
 | Service paused across a caller's deadline | No reply while paused; `408` after resume. | at resume (under 1 ms measured) | loopback: `paused-across-the-body-deadline` |
 
 ## Running the checks again
