@@ -40,6 +40,13 @@ pub(crate) fn head_age_is_fresh(age: i64) -> bool {
 /// clock stepped back after acceptance cannot make the head look younger, and
 /// no head looks fresh for more than `MAX_HEAD_AGE` of monotonic time after it
 /// was accepted, whatever the wall clock says.
+///
+/// Reason: promise S2 in RELIABILITY.md refuses `latest` and clears readiness
+/// once the checked head is older than `MAX_HEAD_AGE`, the 90 seconds of Go
+/// readiness. Read from the wall clock alone, a clock stepped back during a
+/// Beacon stall kept a 101-second-old head answering. A head stamped ahead of
+/// the wall clock is read from its timestamp, so its age never starts below
+/// zero.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Acceptance {
     unix_ms: u128,
@@ -1319,6 +1326,83 @@ mod tests {
         let next = ACCEPTED_AT + 5;
         let accepted = Acceptance::new(next, corrected, at + held);
         assert_eq!(age(Some(accepted), corrected, at + held, next), 5);
+    }
+
+    #[test]
+    fn a_head_stamped_ahead_of_the_wall_clock_at_acceptance_ages_from_its_timestamp() {
+        let at = Instant::now();
+        // The wall clock is 30 seconds behind the head's timestamp when the
+        // head is accepted, and stays behind.
+        let lead = Duration::from_secs(30);
+        let behind = wall(ACCEPTED_AT) - lead;
+        let acceptance = Some(Acceptance::new(ACCEPTED_AT, behind, at));
+        assert_eq!(age(acceptance, behind, at, ACCEPTED_AT), 0);
+        // The wall clock alone would read a negative age.
+        assert_eq!(age(None, behind, at, ACCEPTED_AT), -30);
+        let limit = Duration::from_secs(MAX_HEAD_AGE.unsigned_abs());
+        assert_eq!(
+            age(acceptance, behind + limit, at + limit, ACCEPTED_AT),
+            MAX_HEAD_AGE
+        );
+        let past = limit + Duration::from_secs(1);
+        assert!(!head_age_is_fresh(age(
+            acceptance,
+            behind + past,
+            at + past,
+            ACCEPTED_AT
+        )));
+        // The wall clock alone would keep the head fresh 30 seconds longer.
+        assert!(head_age_is_fresh(age(
+            None,
+            behind + past,
+            at + past,
+            ACCEPTED_AT
+        )));
+    }
+
+    #[test]
+    fn a_backward_step_followed_by_a_new_head_reads_the_new_head_from_its_acceptance() {
+        let at = Instant::now();
+        // The first head, accepted ten seconds after its timestamp by a correct clock.
+        let first = ACCEPTED_AT - 10;
+        let first_acceptance = Acceptance::new(first, wall(ACCEPTED_AT), at);
+        // The clock steps back an hour; twelve seconds later the next head,
+        // stamped ten seconds after the first acceptance, is accepted.
+        let arrived = Duration::from_secs(12);
+        let next = ACCEPTED_AT + 10;
+        let stepped = |held: Duration| wall(ACCEPTED_AT) - STEP + held;
+        assert_eq!(
+            age(
+                Some(first_acceptance),
+                stepped(arrived),
+                at + arrived,
+                first
+            ),
+            22
+        );
+        let acceptance = Some(Acceptance::new(next, stepped(arrived), at + arrived));
+        // The new head is read from its own timestamp, not from the stepped
+        // clock and not from the first head's acceptance.
+        assert_eq!(age(acceptance, stepped(arrived), at + arrived, next), 0);
+        let limit = Duration::from_secs(MAX_HEAD_AGE.unsigned_abs());
+        let held = arrived + limit;
+        assert_eq!(
+            age(acceptance, stepped(held), at + held, next),
+            MAX_HEAD_AGE
+        );
+        let past = held + Duration::from_secs(1);
+        assert!(!head_age_is_fresh(age(
+            acceptance,
+            stepped(past),
+            at + past,
+            next
+        )));
+        // Once the clock is corrected, the reading is the true age.
+        let corrected = wall(ACCEPTED_AT) + past;
+        assert_eq!(
+            age(acceptance, corrected, at + past, next),
+            head_age(ACCEPTED_AT + past.as_secs(), next)
+        );
     }
 
     fn splitmix(state: u64) -> u64 {
