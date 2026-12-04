@@ -499,12 +499,12 @@ impl PeerPool {
         let dial_guard = std::env::var_os("LITEPULSE_DIAL_JOURNAL")
             .map(DialGuard::open)
             .transpose()?;
-        let fallback = managed_peers::DEFAULT_ORDER;
+        let default = managed_peers::DEFAULT_POLICY;
         let (order, adaptive) = match std::env::var("LITEPULSE_PEER_POLICY") {
-            Err(std::env::VarError::NotPresent) => (fallback, false),
-            Ok(value) if value == "signed" => (fallback, false),
+            Err(std::env::VarError::NotPresent) => default,
+            Ok(value) if value == "signed" => (default.0, false),
             Ok(value) if value == "fork" => (Order::CompatibleFork, false),
-            Ok(value) if value == "adaptive" => (fallback, true),
+            Ok(value) if value == "adaptive" => default,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

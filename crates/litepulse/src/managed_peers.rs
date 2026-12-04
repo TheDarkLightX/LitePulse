@@ -38,7 +38,7 @@ use crate::{
 // Two independently admitted peers make replacement of one possible without
 // losing every serving session. Requests still validate each exchange.
 const HOLD: usize = 2;
-pub const DEFAULT_ORDER: Order = Order::SignedFirst(Widen::Idle(RANGE_TIMEOUT));
+pub const DEFAULT_POLICY: (Order, bool) = (Order::SignedFirst(Widen::Idle(RANGE_TIMEOUT)), true);
 
 // Maximum discovery table size from the incumbent's vendor
 // p2p/discover/table.go:43–49. Each discovery pass queries an identity once.

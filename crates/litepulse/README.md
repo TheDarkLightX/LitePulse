@@ -100,7 +100,8 @@ SNAP. It widens at discovery exhaustion or after the SNAP response interval
 without an eligible preferred candidate. The fork policy uses the Go
 [static fork filter](../../pulselite/internal/p2pnet/node.go#L288).
 Session Status is checked again against the active head.
-The adaptive policy reduces the number of new attempts when a peer is held.
+The default adaptive policy reduces the number of new attempts when a peer is
+held. Set `LITEPULSE_PEER_POLICY=signed` to retain the fixed fan-out.
 
 At most 16 outbound attempts can be in flight. The service also permits at most
 16 launches per rolling 35-second interval. The Go settings behind these bounds
