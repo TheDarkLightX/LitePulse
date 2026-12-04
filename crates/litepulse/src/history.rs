@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc, time::Instant};
 
 use litepulse_verify::{
+    consensus::{Body, Verified},
     header as kernel,
     state::{Address, Word},
     trie::{Digest, Hasher},
@@ -35,6 +36,7 @@ pub enum Error {
     Header(kernel::Error),
     Transaction(TxError),
     BodyCount,
+    UntrustedHeader,
     OmmersHash,
     SizeOverflow,
 }
@@ -65,6 +67,7 @@ impl fmt::Display for Error {
             Self::Header(error) => write!(f, "history commitment: {error:?}"),
             Self::Transaction(error) => error.fmt(f),
             Self::BodyCount => f.write_str("unexpected body response count"),
+            Self::UntrustedHeader => f.write_str("body requires a consensus-linked header"),
             Self::OmmersHash => f.write_str("ommers hash mismatch"),
             Self::SizeOverflow => f.write_str("encoded block size is out of range"),
         }
@@ -272,27 +275,82 @@ impl Withdrawal {
 /// ```compile_fail,E0451
 /// use std::sync::Arc;
 /// use litepulse::{head::Header, history::VerifiedBody};
-/// fn forged(header: Arc<Header>) -> VerifiedBody {
-///     VerifiedBody { header, transactions: vec![], withdrawals: None, block_size: 0 }
+/// use litepulse_verify::consensus::Verified;
+/// fn forged(header: Arc<Header>, transactions: Verified<Vec<Box<[u8]>>>) -> VerifiedBody {
+///     VerifiedBody { header, transactions, withdrawals: None, block_size: 0 }
 /// }
 /// ```
 #[derive(Debug)]
 pub struct VerifiedBody {
     header: Arc<Header>,
-    transactions: Vec<Box<[u8]>>,
+    transactions: Verified<Vec<Box<[u8]>>>,
     withdrawals: Option<Vec<Withdrawal>>,
     block_size: usize,
 }
 
 impl VerifiedBody {
     pub fn check(header: Arc<Header>, raw_body: &[u8]) -> Result<Self, Error> {
-        let body = check_body(header.wire(), raw_body)?;
+        let trusted = header.trusted().ok_or(Error::UntrustedHeader)?;
+        let mut fields = ListItem::decode(raw_body)?.list();
+        let transactions = fields.required()?.as_list()?;
+        let ommers = fields.required()?.as_list()?;
+        let withdrawals = fields.next()?.map(Item::as_list).transpose()?;
+        fields.finish()?;
+
+        let mut values = Vec::new();
+        let mut items = transactions.list();
+        while let Some(item) = items.next()? {
+            values.push(body_envelope(item)?);
+        }
+        let (withdrawal_values, withdrawals, withdrawal_size) = match withdrawals {
+            Some(list) => {
+                let mut items = list.list();
+                let mut values = Vec::new();
+                let mut decoded = Vec::new();
+                while let Some(item) = items.next()? {
+                    let withdrawal = item.as_list()?;
+                    values.push(withdrawal.raw());
+                    decoded.push(Withdrawal::decode(withdrawal)?);
+                }
+                (Some(values), Some(decoded), list.raw().len())
+            }
+            None if trusted.has_withdrawals() => {
+                // A peer may omit the field when the committed list is empty.
+                (Some(Vec::new()), Some(Vec::new()), RLP_EMPTY_LIST_BYTES)
+            }
+            None => (None, None, 0),
+        };
+        let checked = trusted
+            .verify_body(Body {
+                transactions: &values,
+                ommers: ommers.raw(),
+                withdrawals: withdrawal_values.as_deref(),
+            })
+            .map_err(|error| match error {
+                kernel::Error::OmmersHashMismatch => Error::OmmersHash,
+                other => Error::Header(other),
+            })?;
+        let payload = [
+            header.wire().len(),
+            transactions.raw().len(),
+            ommers.raw().len(),
+            withdrawal_size,
+        ]
+        .into_iter()
+        .try_fold(0_usize, usize::checked_add)
+        .ok_or(Error::SizeOverflow)?;
+        let block_size = list_size(payload)?;
+        let transactions = checked.into_owned_transactions();
         Ok(Self {
             header,
-            transactions: body.transactions.into_iter().map(Box::from).collect(),
-            withdrawals: body.withdrawals,
-            block_size: body.block_size,
+            transactions,
+            withdrawals,
+            block_size,
         })
+    }
+
+    pub(crate) fn block_hash(&self) -> Digest {
+        self.transactions.root()
     }
 
     pub fn header(&self) -> &Header {
@@ -301,8 +359,8 @@ impl VerifiedBody {
 
     pub(crate) fn backing_bytes(&self) -> usize {
         // Vec allocations have a representable layout. Include spare slots.
-        self.transactions.capacity() * size_of::<Box<[u8]>>()
-            + self.transactions.iter().map(|tx| tx.len()).sum::<usize>()
+        self.transactions.value().capacity() * size_of::<Box<[u8]>>()
+            + self.transactions().iter().map(|tx| tx.len()).sum::<usize>()
             + self.withdrawals.as_ref().map_or(0, |withdrawals| {
                 withdrawals.capacity() * size_of::<Withdrawal>()
             })
@@ -310,7 +368,7 @@ impl VerifiedBody {
 
     /// Exact consensus envelopes, in their committed order.
     pub fn transactions(&self) -> &[Box<[u8]>] {
-        &self.transactions
+        self.transactions.value()
     }
 
     pub fn withdrawals(&self) -> Option<&[Withdrawal]> {
@@ -323,7 +381,7 @@ impl VerifiedBody {
 
     pub fn block_json(&self, full: bool) -> Result<Value, Error> {
         self.render_block(|base_fee| {
-            self.transactions
+            self.transactions()
                 .iter()
                 .enumerate()
                 .map(|(index, envelope)| {
@@ -408,74 +466,6 @@ pub fn fetch_body_observed(
     )
 }
 
-struct CheckedBody<'a> {
-    transactions: Vec<&'a [u8]>,
-    withdrawals: Option<Vec<Withdrawal>>,
-    block_size: usize,
-}
-
-fn check_body<'a>(header_wire: &[u8], raw_body: &'a [u8]) -> Result<CheckedBody<'a>, Error> {
-    let header = kernel::Header::decode(header_wire)?;
-    let mut header_fields = ListItem::decode(header_wire)?.list();
-    header_fields.required()?; // Parent hash precedes the ommers commitment.
-    let ommers_hash: Digest = header_fields.required()?.fixed()?;
-    let mut body_fields = ListItem::decode(raw_body)?.list();
-    let transactions = body_fields.required()?.as_list()?;
-    let ommers = body_fields.required()?.as_list()?;
-    let withdrawals = body_fields.next()?.map(Item::as_list).transpose()?;
-    body_fields.finish()?;
-    if Keccak.hash(ommers.raw()) != ommers_hash {
-        return Err(Error::OmmersHash);
-    }
-    let mut values = Vec::new();
-    let mut items = transactions.list();
-    while let Some(item) = items.next()? {
-        values.push(body_envelope(item)?);
-    }
-    header.check_transactions(&Keccak, &values)?;
-    let (withdrawal_values, withdrawal_size) = check_withdrawals(&header, withdrawals)?;
-    let payload = [
-        header_wire.len(),
-        transactions.raw().len(),
-        ommers.raw().len(),
-        withdrawal_size,
-    ]
-    .into_iter()
-    .try_fold(0_usize, usize::checked_add)
-    .ok_or(Error::SizeOverflow)?;
-    Ok(CheckedBody {
-        transactions: values,
-        withdrawals: withdrawal_values,
-        block_size: list_size(payload)?,
-    })
-}
-
-fn check_withdrawals(
-    header: &kernel::Header<'_>,
-    withdrawals: Option<ListItem<'_>>,
-) -> Result<(Option<Vec<Withdrawal>>, usize), Error> {
-    if let Some(list) = withdrawals {
-        let mut items = list.list();
-        let mut values = Vec::new();
-        let mut decoded = Vec::new();
-        while let Some(item) = items.next()? {
-            let withdrawal = item.as_list()?;
-            values.push(withdrawal.raw());
-            decoded.push(Withdrawal::decode(withdrawal)?);
-        }
-        header.check_withdrawals(&Keccak, Some(&values))?;
-        return Ok((Some(decoded), list.raw().len()));
-    }
-    if header.withdrawals_root().is_some() {
-        // The incumbent normalizes an omitted withdrawal list to an empty list
-        // when the Shanghai header commits to it (internal/p2pnet/backend.go:459).
-        header.check_withdrawals(&Keccak, Some(&[]))?;
-        return Ok((Some(Vec::new()), RLP_EMPTY_LIST_BYTES));
-    }
-    header.check_withdrawals(&Keccak, None)?;
-    Ok((None, 0))
-}
-
 fn list_size(payload: usize) -> Result<usize, Error> {
     let length_bytes = if payload > RLP_SHORT_LIST_BYTES {
         (usize::BITS - payload.leading_zeros()).div_ceil(u8::BITS) as usize
@@ -501,6 +491,11 @@ mod tests {
     use super::*;
     use litepulse_verify::ordered;
     use litepulse_wire::rlp::{encode_bytes, encode_list, encode_uint};
+
+    fn check_fixture(header: &[u8], wire: &[u8]) -> Result<VerifiedBody, Error> {
+        let header = crate::head::fixture_header(Keccak.hash(header), header).unwrap();
+        VerifiedBody::check(header, wire)
+    }
 
     pub(super) fn list(fields: &[&[u8]]) -> Vec<u8> {
         let mut wire = Vec::new();
@@ -583,8 +578,9 @@ mod tests {
         let transactions = list(&[&legacy, &typed_wire]);
         let header = fixture_header(&[&legacy, &typed], &ommers, None);
         let body = list(&[&transactions, &ommers]);
-        let verified = check_body(&header, &body).unwrap();
-        assert_eq!(verified.transactions, [legacy.as_slice(), typed.as_slice()]);
+        let verified = check_fixture(&header, &body).unwrap();
+        let envelopes: Vec<_> = verified.transactions().iter().map(Box::as_ref).collect();
+        assert_eq!(envelopes, [legacy.as_slice(), typed.as_slice()]);
         assert_eq!(verified.withdrawals, None);
         assert_eq!(
             verified.block_size,
@@ -594,13 +590,13 @@ mod tests {
         let reordered = list(&[&typed_wire, &legacy]);
         let wrong_tx = list(&[&reordered, &ommers]);
         assert!(matches!(
-            check_body(&header, &wrong_tx),
+            check_fixture(&header, &wrong_tx),
             Err(Error::Header(kernel::Error::TransactionsRootMismatch))
         ));
         let changed_ommers = list(&[&list(&[])]);
         let wrong_ommers = list(&[&transactions, &changed_ommers]);
         assert!(matches!(
-            check_body(&header, &wrong_ommers),
+            check_fixture(&header, &wrong_ommers),
             Err(Error::OmmersHash)
         ));
     }
@@ -613,7 +609,7 @@ mod tests {
         let withdrawals = list(&[&withdrawal]);
         let shanghai_header = fixture_header(&[], &empty, Some(&[&withdrawal]));
         let body = list(&[&empty, &empty, &withdrawals]);
-        let checked = check_body(&shanghai_header, &body).unwrap();
+        let checked = check_fixture(&shanghai_header, &body).unwrap();
         assert_eq!(
             checked.withdrawals.unwrap(),
             [Withdrawal {
@@ -625,12 +621,12 @@ mod tests {
         );
         let omitted = list(&[&empty, &empty]);
         assert!(matches!(
-            check_body(&shanghai_header, &omitted),
+            check_fixture(&shanghai_header, &omitted),
             Err(Error::Header(kernel::Error::WithdrawalsRootMismatch))
         ));
 
         let empty_shanghai = fixture_header(&[], &empty, Some(&[]));
-        let checked = check_body(&empty_shanghai, &omitted).unwrap();
+        let checked = check_fixture(&empty_shanghai, &omitted).unwrap();
         assert_eq!(checked.withdrawals, Some(Vec::new()));
         assert_eq!(
             checked.block_size,
@@ -638,7 +634,7 @@ mod tests {
         );
         let legacy_header = fixture_header(&[], &empty, None);
         assert!(matches!(
-            check_body(&legacy_header, &body),
+            check_fixture(&legacy_header, &body),
             Err(Error::Header(kernel::Error::WithdrawalsPresence))
         ));
     }
@@ -653,7 +649,7 @@ mod tests {
             list(&[&empty]),
             list(&[&empty, &empty, &empty, &empty]),
         ] {
-            assert!(matches!(check_body(&header, &wire), Err(Error::Rlp(_))));
+            assert!(matches!(check_fixture(&header, &wire), Err(Error::Rlp(_))));
         }
         assert!(matches!(list_size(usize::MAX), Err(Error::SizeOverflow)));
     }

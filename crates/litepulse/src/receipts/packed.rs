@@ -93,7 +93,7 @@ impl PackedReceipts {
         hash: Digest,
     ) -> Result<Value, Error> {
         let header = body.header();
-        if header.hash() != self.hash {
+        if body.block_hash() != self.hash {
             return Err(Error::Shape);
         }
         let receipt = self.get(index).ok_or(Error::Shape)?;

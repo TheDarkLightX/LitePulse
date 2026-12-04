@@ -271,6 +271,8 @@ fn trusted_block_values_matrix() {
     let ommers_lists: &[&[u8]] = &[&[0xc0], &[0xc1, 0xc0]];
     let mut bodies = 0;
     let mut receipt_lists = 0;
+    let mut owned_bodies = 0;
+    let mut owned_receipts = 0;
     for &committed in lists {
         for &committed_withdrawals in &withdrawals {
             for &committed_ommers in ommers_lists {
@@ -289,12 +291,30 @@ fn trusted_block_values_matrix() {
                 }
                 .wire();
                 let header = TrustedHeader::from_head(&name(&wire), &wire).expect("named block");
+                assert_eq!(header.has_withdrawals(), committed_withdrawals.is_some());
                 for &values in lists {
                     let receipts = header.verify_receipts(values);
                     if values == committed {
                         let receipts = receipts.expect("exact receipt list");
                         assert_eq!(receipts.root(), Keccak.hash(&wire));
-                        assert_eq!(receipts.into_value(), committed);
+                        assert_eq!(*receipts.value(), committed);
+                        let owned = {
+                            // Keep the token after the peer's receipt buffers are dropped.
+                            let submitted: Vec<_> =
+                                values.iter().map(|value| value.to_vec()).collect();
+                            let refs: Vec<_> = submitted.iter().map(Vec::as_slice).collect();
+                            header.verify_receipts(&refs).unwrap().into_owned()
+                        };
+                        assert_eq!(owned.root(), Keccak.hash(&wire));
+                        assert!(
+                            owned
+                                .value()
+                                .receipts
+                                .iter()
+                                .map(Box::as_ref)
+                                .eq(committed.iter().copied())
+                        );
+                        owned_receipts += 1;
                     } else {
                         assert_eq!(receipts.unwrap_err(), Error::ReceiptsRootMismatch);
                     }
@@ -321,6 +341,49 @@ fn trusted_block_values_matrix() {
                                 assert_eq!(value.transactions, committed);
                                 assert_eq!(value.ommers, committed_ommers);
                                 assert_eq!(value.withdrawals, committed_withdrawals);
+
+                                let (owned, transactions) = {
+                                    // Drop the wire buffers, including all nested borrows.
+                                    let tx: Vec<_> =
+                                        values.iter().map(|value| value.to_vec()).collect();
+                                    let ommers = ommers.to_vec();
+                                    let withdrawals = withdrawals.map(|list| {
+                                        list.iter().map(|value| value.to_vec()).collect::<Vec<_>>()
+                                    });
+                                    let tx_refs: Vec<_> = tx.iter().map(Vec::as_slice).collect();
+                                    let wd_refs = withdrawals.as_ref().map(|values| {
+                                        values.iter().map(Vec::as_slice).collect::<Vec<_>>()
+                                    });
+                                    let body = || Body {
+                                        transactions: &tx_refs,
+                                        ommers: &ommers,
+                                        withdrawals: wd_refs.as_deref(),
+                                    };
+                                    (
+                                        header.verify_body(body()).unwrap().into_owned(),
+                                        header
+                                            .verify_body(body())
+                                            .unwrap()
+                                            .into_owned_transactions(),
+                                    )
+                                };
+                                assert_eq!(owned.root(), Keccak.hash(&wire));
+                                assert_eq!(transactions.root(), Keccak.hash(&wire));
+                                let owned = owned.into_value();
+                                assert!(
+                                    owned
+                                        .transactions
+                                        .iter()
+                                        .map(Box::as_ref)
+                                        .eq(committed.iter().copied())
+                                );
+                                assert_eq!(owned.ommers.as_ref(), committed_ommers);
+                                let owned_withdrawals = owned.withdrawals.as_ref().map(|values| {
+                                    values.iter().map(Box::as_ref).collect::<Vec<_>>()
+                                });
+                                assert_eq!(owned_withdrawals.as_deref(), committed_withdrawals);
+                                assert_eq!(transactions.into_value(), owned.transactions);
+                                owned_bodies += 1;
                             }
                             bodies += 1;
                         }
@@ -331,7 +394,10 @@ fn trusted_block_values_matrix() {
     }
     assert_eq!(bodies, 3_600);
     assert_eq!(receipt_lists, 300);
-    println!("bodies={bodies} receipt_lists={receipt_lists}");
+    assert_eq!((owned_bodies, owned_receipts), (60, 60));
+    println!(
+        "bodies={bodies} receipt_lists={receipt_lists} owned_bodies={owned_bodies} owned_receipts={owned_receipts}"
+    );
 }
 
 #[test]

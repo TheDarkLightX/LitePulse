@@ -9,6 +9,9 @@ use crate::{
     trie::{self, Digest, Hasher},
 };
 
+mod state_values;
+pub use state_values::{StateValueError, VerifiedAccount, VerifiedCode, VerifiedStorage};
+
 /// A root authenticated by the consensus boundary, paired with its hash adapter.
 /// Retaining the adapter prevents a verifier caller from substituting a hash.
 ///
@@ -57,6 +60,9 @@ impl Verified<&[u8]> {
         }
     }
 }
+
+mod owned_history;
+pub use owned_history::{OwnedBody, OwnedReceipts};
 
 /// A block body in the encodings used by its header commitments.
 pub struct Body<'a> {
@@ -271,6 +277,11 @@ mod channel {
         /// Identify this block in a number-indexed window.
         pub fn number(&self) -> u64 {
             self.number
+        }
+
+        /// Whether a body at this header must include a withdrawals list.
+        pub fn has_withdrawals(&self) -> bool {
+            self.withdrawals_root.is_some()
         }
 
         fn checked<T>(&self, value: T) -> Verified<T> {

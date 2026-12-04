@@ -133,17 +133,19 @@ impl VerifiedReceipts {
             receipts.push(receipt);
         }
         list.finish()?;
-        let parsed = header::Header::decode(header.wire()).map_err(Error::Commitment)?;
+        let trusted = header
+            .trusted()
+            .ok_or(Error::Header(crate::history::Error::UntrustedHeader))?;
         let values: Vec<_> = values.iter().map(Vec::as_slice).collect();
-        parsed
-            .check_receipts(&Keccak, &values)
+        let checked = trusted
+            .verify_receipts(&values)
             .map_err(Error::Commitment)?;
         let fields = HeaderFields::decode(header).map_err(Error::Header)?;
         if fields.gas_used() != previous_gas {
             return Err(Error::Gas);
         }
         Ok(Self {
-            hash: header.hash(),
+            hash: checked.root(),
             receipts,
         })
     }
@@ -184,7 +186,7 @@ impl VerifiedReceipts {
 
     fn base_fee(&self, body: &VerifiedBody) -> Result<Option<U256>, Error> {
         let header = body.header();
-        if header.hash() != self.hash || body.transactions().len() != self.receipts.len() {
+        if body.block_hash() != self.hash || body.transactions().len() != self.receipts.len() {
             return Err(Error::Shape);
         }
         Ok(HeaderFields::decode(header)

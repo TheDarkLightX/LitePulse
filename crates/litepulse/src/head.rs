@@ -196,6 +196,10 @@ impl Header {
         Ok(())
     }
 
+    pub(crate) fn trusted(&self) -> Option<&TrustedHeader<Keccak>> {
+        self.trust.as_ref().map(|trust| &trust.header)
+    }
+
     pub fn wire(&self) -> &[u8] {
         &self.wire
     }
@@ -222,9 +226,21 @@ impl Header {
 }
 
 #[cfg(test)]
+fn fixture_authority() -> std::sync::MutexGuard<'static, Option<HeadAuthority<Keccak>>> {
+    static AUTHORITY: std::sync::Mutex<Option<HeadAuthority<Keccak>>> = std::sync::Mutex::new(None);
+    let mut authority = AUTHORITY.lock().unwrap();
+    authority.get_or_insert_with(|| HeadAuthority::take(Keccak).unwrap());
+    authority
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
-    let decoded = header::Header::decode(wire).map_err(HeaderError::InvalidHeader)?;
-    Ok(Arc::new(Header::check(wire, hash, decoded.number())?))
+    let nomination = Arc::new(fixture_authority().as_mut().unwrap().authenticate(hash));
+    let header = TrustedHeader::from_head(&nomination, wire).map_err(kernel_error)?;
+    Ok(Arc::new(Header::from_trusted(
+        wire,
+        TrustedLink { nomination, header },
+    )?))
 }
 
 #[cfg(test)]
@@ -1144,14 +1160,28 @@ mod tests {
     }
 
     #[test]
+    fn body_refuses_a_hash_checked_header_without_consensus_link() {
+        use crate::history::{Error, VerifiedBody, empty_body_fixture};
+
+        let body = empty_body_fixture();
+        let header = body.header();
+        let untrusted = Header::check(header.wire(), header.hash(), header.number()).unwrap();
+        let empty_body = [0xc2, 0xc0, 0xc0]; // RLP list of empty transactions and ommers.
+        assert!(matches!(
+            VerifiedBody::check(Arc::new(untrusted), &empty_body),
+            Err(Error::UntrustedHeader)
+        ));
+    }
+
+    #[test]
     fn roots_require_a_named_head_and_checked_in_window_ancestors() {
-        let authority = HeadAuthority::take(Keccak).unwrap();
+        let mut authority = fixture_authority();
         let mut window = HeaderWindow::with_authority(
             WindowConfig {
                 state: 1, // Exercise both sides of the closest historical boundary.
                 ..WindowConfig::default()
             },
-            authority,
+            authority.take().unwrap(),
         )
         .unwrap();
         let (old, old_wire) = fixture([0; 32], 0, 3);
@@ -1218,5 +1248,6 @@ mod tests {
                 .digest(),
             latest.state_root
         );
+        *authority = window.authority.take();
     }
 }
