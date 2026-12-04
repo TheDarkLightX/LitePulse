@@ -947,9 +947,28 @@ impl PeerPool {
         max_attempts: usize,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
+        self.exchange_with(
+            protocol,
+            deadline,
+            max_attempts,
+            Instant::now,
+            |peer, slot, head, until| {
+                self.attempt(peer, slot, head, protocol, until, &mut exchange)
+            },
+        )
+    }
+
+    fn exchange_with<T, E>(
+        &self,
+        protocol: Protocol,
+        deadline: Instant,
+        max_attempts: usize,
+        now: impl Fn() -> Instant,
+        mut attempt: impl FnMut(&Peer, &mut Slot, Head, Instant) -> Result<T, AttemptError<E>>,
+    ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(PoolError::Deadline(Vec::new()));
         }
         let peers = self.slots()?;
@@ -964,7 +983,7 @@ impl PeerPool {
         for peer in peers {
             match peer.slot.try_lock() {
                 Ok(slot)
-                    if slot.can_exchange(Instant::now())
+                    if slot.can_exchange(now())
                         && (!self.is_managed() || slot.session.is_some()) =>
                 {
                     eligible.push((protocol.score(&slot), Arc::clone(&peer)));
@@ -986,7 +1005,7 @@ impl PeerPool {
         let mut failures = Vec::new();
         let count = u32::try_from(eligible.len()).map_err(|_| PoolError::InvalidRequest)?;
         for ((_, peer), untried) in eligible.into_iter().zip((1..=count).rev()) {
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 break;
             }
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
@@ -997,15 +1016,15 @@ impl PeerPool {
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
-            let now = Instant::now();
-            if now >= deadline {
+            let started = now();
+            if started >= deadline {
                 break;
             }
-            if !slot.can_exchange(now) {
+            if !slot.can_exchange(started) {
                 continue;
             }
-            let until = attempt_deadline(now, deadline, untried);
-            let answer = self.attempt(&peer, &mut slot, head, protocol, until, &mut exchange);
+            let until = attempt_deadline(started, deadline, untried);
+            let answer = attempt(&peer, &mut slot, head, until);
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
             if let Some(shutdown) = control.shutdown {
                 drop(control);
@@ -1030,7 +1049,7 @@ impl PeerPool {
         }
         if let Some(answer) = verified {
             Ok(answer)
-        } else if Instant::now() >= deadline {
+        } else if now() >= deadline {
             Err(PoolError::Deadline(failures))
         } else if failures.is_empty() {
             Err(PoolError::Busy)
@@ -1526,9 +1545,149 @@ fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        fault_schedule::{Clock, cases},
+        head::fixture_state_root,
+        per_head::RPC_DEADLINE,
+    };
     use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use litepulse_verify::trie::EMPTY_TRIE;
     use litepulse_wire::{MessageSize, session::Response};
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn seeded_peer_fault_schedules() {
+        #[derive(Debug, Clone, Copy)]
+        enum Fault {
+            Refuse,
+            Silent,
+            Stall,
+            Close,
+            Slow,
+            Invalid,
+            Empty,
+            Oversize,
+            OtherRoot,
+            Honest,
+        }
+        use Fault::*;
+        const FAULTS: &[Fault] = &[
+            Refuse, Silent, Stall, Close, Slow, Invalid, Empty, Oversize, OtherRoot, Honest,
+        ];
+        const ADDRESS: [u8; 20] = [0; 20];
+        let expected_root = Keccak.hash(EMPTY_TRIE);
+        let (claim, root) = fixture_state_root(expected_root);
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        // The first slot supplies the fault. A second slot lets the actual
+        // scheduling loop demonstrate that an honest retry has time left.
+        let peers = [1, 2].map(|port| {
+            Arc::new(Peer {
+                address: Enode {
+                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                    key: SecretKey::from_slice(&[port as u8; 32])
+                        .unwrap()
+                        .public_key(),
+                },
+                slot: Mutex::default(),
+                connected: AtomicBool::new(false),
+            })
+        });
+        let attempts = peers.len();
+        let pool = PeerPool {
+            secret: Some(key),
+            peers: RwLock::new(peers.into()),
+            control: RwLock::new(Control {
+                head: Some(claim.wire_head()),
+                ..Control::default()
+            }),
+            bootstrapped: AtomicBool::new(true),
+            remembered: None,
+        };
+        cases(FAULTS.len(), |seed| {
+            let fault = FAULTS[(seed % FAULTS.len() as u64) as usize];
+            let clock = Clock::new();
+            let deadline = clock.now() + RPC_DEADLINE;
+            let mut ports = Vec::new();
+            let protocol = Protocol::Snap {
+                timeout: NODE_TIMEOUT,
+            };
+            let (value, _) = pool
+                .exchange_with(
+                    protocol,
+                    deadline,
+                    attempts,
+                    || clock.now(),
+                    |peer, _, _, until| {
+                        let port = peer.address.endpoint.port();
+                        ports.push(port);
+                        clock.arrive(match (port, fault) {
+                            (1, Silent | Stall) => until,
+                            (1, Slow) => until - Duration::from_nanos(1),
+                            _ => clock.before(until, seed ^ u64::from(port)),
+                        });
+                        let wire = |kind| AttemptError::Wire(io::Error::from(kind).into());
+                        match (port, fault) {
+                            (1, Refuse) => Err(wire(io::ErrorKind::ConnectionRefused)),
+                            (1, Silent | Stall) => Err(wire(io::ErrorKind::TimedOut)),
+                            (1, Close) => Err(wire(io::ErrorKind::UnexpectedEof)),
+                            (1, Empty) => Err(AttemptError::Empty),
+                            (1, Oversize) => Err(AttemptError::Wire(session::Error::Codec(
+                                litepulse_wire::messages::Error::MessageTooLarge,
+                            ))),
+                            (1, Invalid) => root
+                                .verify_account(&ADDRESS, &[&[0x81]])
+                                .map_err(AttemptError::Invalid),
+                            (1, OtherRoot) => root
+                                .verify_account(&ADDRESS, &[b"another root"])
+                                .map_err(AttemptError::Invalid),
+                            _ => root
+                                .verify_account(&ADDRESS, &[EMPTY_TRIE])
+                                .map_err(AttemptError::Invalid),
+                        }
+                    },
+                )
+                .unwrap_or_else(|error| panic!("fault {fault:?}, attempts {ports:?}: {error:?}"));
+            assert_eq!(value.root(), expected_root);
+            assert_eq!(value.value(), &None);
+            assert!(clock.now() < deadline);
+            let expected: &[u16] = if matches!(fault, Honest | Slow) {
+                &[1]
+            } else {
+                &[1, 2]
+            };
+            assert_eq!(ports, expected, "{fault:?}");
+
+            // A value that passed the kernel's checks as its attempt's
+            // deadline expired is still the request's answer: the deadline
+            // stops new attempts, it does not discard checked work.
+            let (late, _) = pool
+                .exchange_with(
+                    protocol,
+                    deadline,
+                    1,
+                    || clock.now(),
+                    |_, _, _, until| {
+                        clock.arrive(until);
+                        root.verify_account(&ADDRESS, &[EMPTY_TRIE])
+                            .map_err(AttemptError::Invalid)
+                    },
+                )
+                .unwrap();
+            assert_eq!(late.root(), expected_root);
+            assert_eq!(clock.now(), deadline);
+            // No attempt starts at or after the deadline.
+            let expired = pool.exchange_with(
+                protocol,
+                deadline,
+                attempts,
+                || clock.now(),
+                |_, _, _, _| -> Result<(), AttemptError<()>> {
+                    panic!("an attempt started after the request deadline")
+                },
+            );
+            assert!(matches!(expired, Err(PoolError::Deadline(failures)) if failures.is_empty()));
+        });
+    }
 
     #[test]
     fn peer_redial_cooldown_expires_at_thirty_five_seconds() {

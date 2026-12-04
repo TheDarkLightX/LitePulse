@@ -31,4 +31,6 @@ mod schedule;
 
 pub use rpc::{BATCH_LIMIT, CacheLimits, Rpc, reply, reply_with_head};
 
+#[cfg(test)]
+mod fault_schedule;
 mod per_head;
