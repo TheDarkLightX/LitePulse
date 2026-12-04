@@ -9,8 +9,10 @@ child, and issues the same method. The test checks the result and destination
 block pin.
 
 The workload covers unchanged and changed storage commitments and unchanged
-and changed bytecode hashes. The final case changes the address while keeping
-the code hash. The peer stays connected for each chunk. The first untimed
+and changed bytecode hashes. Two additional storage cases use an untimed
+`eth_getBalance` at the destination to verify and cache its account before
+the measured slot read. The bytecode sharing case changes the address while
+keeping the code hash. The peer stays connected for each chunk. The first untimed
 SNAP reply waits 50 ms to give the production peer deadline estimator room
 for shared-runner jitter. State and code backing
 use the same 64 KiB and 16 KiB caps in both arms, with a 128-entry state cap.

@@ -163,3 +163,26 @@ fn eviction_charges_pinned_accounts_and_retains_the_slot_under_one_cap() {
     assert_eq!(reused.root(), next.digest());
     assert_eq!(reused.value(), word.value());
 }
+
+#[test]
+fn batched_read_checks_the_reply_when_the_commitment_cache_is_busy() {
+    let (original, wire) = present(ADDRESS, 1, &[7], CODE);
+    let original_account = account(&original, ADDRESS, Some(&wire));
+    let retained = Arc::new(storage(&original, &original_account));
+    let cache = std::sync::Mutex::new(Store::new(NonZeroUsize::new(4).unwrap(), None));
+    cache.lock().unwrap().admit_storage(retained).unwrap();
+
+    let (next, wire) = present(ADDRESS, 2, &[7], CODE);
+    let account = account(&next, ADDRESS, Some(&wire));
+    let check =
+        |reply: &_| super::storage_from_reply(&next, &ADDRESS, &account, &SLOT, reply, &cache);
+    let wrong = super::group::tests::storage_reply(1, &[9]);
+    let correct = super::group::tests::storage_reply(1, &[7]);
+    assert_eq!(check(&wrong).unwrap().value()[31], 7);
+
+    let _busy = cache.lock().unwrap();
+    assert!(check(&wrong).is_err());
+    let checked = check(&correct).unwrap();
+    assert_eq!(checked.root(), next.digest());
+    assert_eq!(checked.value()[31], 7);
+}

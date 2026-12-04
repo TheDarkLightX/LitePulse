@@ -213,12 +213,6 @@ impl Store {
         self.storage.get(&(address, slot, commitment)).cloned()
     }
 
-    /// A hint to defer the wire request until an account has been checked.
-    pub(super) fn has_prior_storage(&self, address: Address, slot: Word) -> bool {
-        self.storage
-            .contains_by(|key| (key.0, key.1).cmp(&(address, slot)))
-    }
-
     pub(super) fn code(&self, hash: Digest) -> Option<Arc<VerifiedCode<Vec<u8>>>> {
         self.code.as_ref()?.values.get(&hash).cloned()
     }

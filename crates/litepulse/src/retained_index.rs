@@ -109,13 +109,6 @@ impl<K: Ord, V: Retained> Index<K, V> {
         self.slots[..self.active].binary_search_by(|entry| entry.key.as_ref().unwrap().cmp(key))
     }
 
-    /// Test for a key or an ordered prefix without storing a second index.
-    pub(crate) fn contains_by(&self, compare: impl Fn(&K) -> std::cmp::Ordering) -> bool {
-        self.slots[..self.active]
-            .binary_search_by(|entry| compare(entry.key.as_ref().unwrap()))
-            .is_ok()
-    }
-
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
         self.search(key)
             .ok()

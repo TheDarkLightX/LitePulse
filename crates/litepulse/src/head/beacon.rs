@@ -170,7 +170,7 @@ impl Beacon {
     }
 
     pub fn head_until(&self, until: Instant) -> Result<HeadClaim, BeaconError> {
-        parse_claim(&self.json_body(&format!("{BLINDED_BLOCKS}head"), until)?)
+        self.head_with(until, Instant::now, || self.open(until))
     }
 
     pub fn syncing(&self, until: Instant) -> Result<SyncStatus, BeaconError> {
@@ -218,27 +218,47 @@ impl Beacon {
         accept: &str,
         until: Instant,
     ) -> Result<Response<BufReader<DeadlineStream>>, BeaconError> {
+        self.get_with(target, accept, self.open(until)?)
+    }
+
+    fn head_with<S: Read + Write>(
+        &self,
+        until: Instant,
+        now: impl Fn() -> Instant,
+        open: impl FnOnce() -> io::Result<S>,
+    ) -> Result<HeadClaim, BeaconError> {
+        time_left(until, now())?;
+        let target = format!("{BLINDED_BLOCKS}head");
+        let body = self.get_with(&target, "application/json", open()?)?.body;
+        parse_claim(&body.read_bounded(self.response_limit())?)
+    }
+
+    fn open(&self, until: Instant) -> io::Result<DeadlineStream> {
         let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no beacon addresses");
         for address in (self.host.as_str(), self.port).to_socket_addrs()? {
-            let stream = match TcpStream::connect_timeout(&address, remaining(until)?) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    last_error = error;
-                    continue;
-                }
-            };
-            let mut stream = DeadlineStream { stream, until };
-            let request = format!(
-                "GET {target} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n",
-                self.authority,
-            );
-            stream.write_all(request.as_bytes())?;
-            return parse_response(
-                BufReader::with_capacity(BEACON_READ_BUFFER_BYTES, stream),
-                self.response_bytes.get(),
-            );
+            match TcpStream::connect_timeout(&address, remaining(until)?) {
+                Ok(stream) => return Ok(DeadlineStream { stream, until }),
+                Err(error) => last_error = error,
+            }
         }
-        Err(last_error.into())
+        Err(last_error)
+    }
+
+    fn get_with<S: Read + Write>(
+        &self,
+        target: &str,
+        accept: &str,
+        mut stream: S,
+    ) -> Result<Response<BufReader<S>>, BeaconError> {
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n",
+            self.authority,
+        );
+        stream.write_all(request.as_bytes())?;
+        parse_response(
+            BufReader::with_capacity(BEACON_READ_BUFFER_BYTES, stream),
+            self.response_limit(),
+        )
     }
 }
 
@@ -362,8 +382,12 @@ fn digest(value: &str) -> Option<[u8; 32]> {
 }
 
 fn remaining(until: Instant) -> io::Result<Duration> {
+    time_left(until, Instant::now())
+}
+
+fn time_left(until: Instant, now: Instant) -> io::Result<Duration> {
     until
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "beacon deadline elapsed"))
 }
@@ -713,6 +737,7 @@ impl EventParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault_schedule::{Clock, cases};
 
     // Larger than each valid fixture below. The limit tests use exact fixture lengths.
     const FIXTURE_BYTES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
@@ -763,6 +788,110 @@ mod tests {
             "timestamp": "12345678",
             "state_root": format!("0x{}", "2B".repeat(32)),
         })
+    }
+
+    #[test]
+    fn seeded_beacon_fault_schedules() {
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            Refused,
+            Late,
+            Status,
+            Oversize,
+            Malformed,
+            Healthy,
+        }
+        use Fault::*;
+        const FAULTS: &[Fault] = &[Refused, Late, Status, Oversize, Malformed, Healthy];
+
+        // The production parser reads the scripted response from the stream.
+        // The first read advances the test clock to the delivery instant.
+        // Reads honour the deadline as `DeadlineStream` does: none starts
+        // after it, and a reply that would arrive at or after it times out
+        // (Linux reports an expired SO_RCVTIMEO as `WouldBlock`).
+        struct Delivery<'a> {
+            clock: &'a Clock,
+            at: Instant,
+            until: Instant,
+            body: io::Cursor<Vec<u8>>,
+        }
+
+        impl Read for Delivery<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                time_left(self.until, self.clock.now())?;
+                if self.at >= self.until {
+                    self.clock.arrive(self.until);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.clock.arrive(self.at);
+                self.body.read(output)
+            }
+        }
+
+        impl Write for Delivery<'_> {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                Ok(input.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let beacon = Beacon::new("http://127.0.0.1", FIXTURE_BYTES).unwrap();
+        let healthy = envelope(serde_json::json!({"execution_payload_header": payload()}));
+        cases(FAULTS.len(), |seed| {
+            let index = (seed % FAULTS.len() as u64) as usize;
+            let fault = FAULTS[index];
+            let clock = Clock::new();
+            let until = clock.now() + crate::status::STATUS_POLL_BUDGET;
+            let attempt = |fault| {
+                beacon.head_with(
+                    until,
+                    || clock.now(),
+                    || {
+                        let (status, body) = match fault {
+                            Refused => return Err(io::ErrorKind::ConnectionRefused.into()),
+                            Status => ("503 Service Unavailable", Vec::new()),
+                            Oversize => ("200 OK", vec![b' '; FIXTURE_BYTES.get() + 1]),
+                            Malformed => ("200 OK", b"{".to_vec()),
+                            Late | Healthy => ("200 OK", healthy.clone()),
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend(body);
+                        Ok(Delivery {
+                            clock: &clock,
+                            at: if matches!(fault, Late) {
+                                until
+                            } else {
+                                clock.before(until, seed)
+                            },
+                            until,
+                            body: io::Cursor::new(response),
+                        })
+                    },
+                )
+            };
+            let result = attempt(fault);
+            match fault {
+                Refused => assert!(matches!(
+                    result,
+                    Err(BeaconError::Io(error)) if error.kind() == io::ErrorKind::ConnectionRefused
+                )),
+                Late => assert!(matches!(
+                    result,
+                    Err(BeaconError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+                )),
+                Status => assert!(matches!(result, Err(BeaconError::HttpStatus(503)))),
+                Oversize => assert!(matches!(result, Err(BeaconError::ResponseTooLarge))),
+                Malformed => assert!(matches!(result, Err(BeaconError::Json(_)))),
+                Healthy => assert_eq!(result.unwrap().state_root, [0x2b; 32]),
+            }
+        });
     }
 
     #[test]

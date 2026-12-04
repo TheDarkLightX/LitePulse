@@ -272,44 +272,19 @@ impl Reader {
         deadline: Instant,
         counts: &mut WaveCounts,
     ) -> Result<Arc<VerifiedStorage>, Error> {
-        let (account, held, prior_storage) = {
+        let (account, held) = {
             let cache = self.cache.lock().map_err(|_| Error::CacheUnavailable)?;
             let account = cache.account(root.digest(), address);
             let held = account
                 .as_ref()
                 .and_then(|account| cache.storage_for(account, slot));
-            let prior_storage = account.is_none() && cache.has_prior_storage(address, slot);
-            (account, held, prior_storage)
+            (account, held)
         };
 
-        let value = if account.is_some() || prior_storage {
-            let (account, held) = match account {
-                Some(account) => (account, held),
-                None => {
-                    let account = peers.snap(
-                        &[account_request(root, address)],
-                        deadline,
-                        counts,
-                        |replies| {
-                            let [reply] = replies else {
-                                return Err(ReplyError::Shape);
-                            };
-                            Ok(proof::account(root, &address, reply)?)
-                        },
-                    )?;
-                    let account = self.remember_account(account)?;
-                    let held = self
-                        .cache
-                        .lock()
-                        .map_err(|_| Error::CacheUnavailable)?
-                        .storage_for(&account, slot);
-                    (account, held)
-                }
-            };
+        let value = if let Some(account) = account {
             if let Some(value) = local_storage(root, &address, &account, &slot, held)? {
                 return Ok(value);
             }
-
             let key = Keccak.hash(&slot);
             peers.snap(
                 &[storage_request(root, address, &key)],
@@ -319,17 +294,12 @@ impl Reader {
                     let [reply] = replies else {
                         return Err(ReplyError::Shape);
                     };
-                    Ok(proof::storage(
-                        root,
-                        &address,
-                        &account,
-                        &slot,
-                        Some(reply),
-                    )?)
+                    storage_from_reply(root, &address, &account, &slot, reply, &self.cache)
                 },
             )?
         } else {
-            // Keep cold reads in a single wave when there is nothing to reuse.
+            // The old commitment cannot predict the new one. Batch both
+            // requests so a change doesn't add a second wave.
             let key = Keccak.hash(&slot);
             let (account, storage) = peers.snap(
                 &[
@@ -343,14 +313,14 @@ impl Reader {
                         return Err(ReplyError::Shape);
                     };
                     let account = proof::account(root, &address, account)?;
-                    let storage = proof::storage(root, &address, &account, &slot, Some(storage))?;
+                    let storage =
+                        storage_from_reply(root, &address, &account, &slot, storage, &self.cache)?;
                     Ok((account, storage))
                 },
             )?;
             self.remember_account(account)?;
             storage
         };
-        let value = Arc::new(value);
         // A full cache refuses retention while a checked response can still be served.
         let _ = self
             .cache
@@ -475,14 +445,7 @@ fn local_storage(
     held: Option<Arc<VerifiedStorage>>,
 ) -> Result<Option<Arc<VerifiedStorage>>, proof::Error> {
     if let Some(held) = held {
-        let value = root
-            .reuse_storage(address, account, slot, &held)
-            .map_err(proof::Error::Kernel)?;
-        return Ok(Some(if held.root() == root.digest() {
-            held
-        } else {
-            Arc::new(value)
-        }));
+        return reuse_storage(root, address, account, slot, held).map(Some);
     }
     if account
         .value()
@@ -493,6 +456,49 @@ fn local_storage(
         )?)));
     }
     Ok(None)
+}
+
+fn reuse_storage(
+    root: &TrustedRoot<Keccak>,
+    address: &Address,
+    account: &VerifiedAccount,
+    slot: &Word,
+    held: Arc<VerifiedStorage>,
+) -> Result<Arc<VerifiedStorage>, proof::Error> {
+    let value = root
+        .reuse_storage(address, account, slot, &held)
+        .map_err(proof::Error::Kernel)?;
+    Ok(if held.root() == root.digest() {
+        held
+    } else {
+        Arc::new(value)
+    })
+}
+
+fn storage_from_reply(
+    root: &TrustedRoot<Keccak>,
+    address: &Address,
+    account: &VerifiedAccount,
+    slot: &Word,
+    reply: &Snap<'_>,
+    cache: &Mutex<Store>,
+) -> Result<Arc<VerifiedStorage>, ReplyError> {
+    // An authenticated account can make the batched storage reply redundant.
+    // While a peer session is held, fall back to its proof if the cache is busy.
+    let held = cache
+        .try_lock()
+        .ok()
+        .and_then(|cache| cache.storage_for(account, *slot));
+    match held {
+        Some(held) => Ok(reuse_storage(root, address, account, slot, held)?),
+        None => Ok(Arc::new(proof::storage(
+            root,
+            address,
+            account,
+            slot,
+            Some(reply),
+        )?)),
+    }
 }
 
 fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {

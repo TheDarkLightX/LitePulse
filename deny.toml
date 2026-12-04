@@ -1,0 +1,50 @@
+# Supply-chain checks run by `cargo deny check` (cargo-deny) on every pull request.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every known vulnerability, unsound crate and yanked version in a resolved package fails the check. Each exception
+# below names where the crate enters and why it is accepted, and is removed when its condition ends.
+yanked = "deny"
+ignore = [
+    # crypto-bigint 0.5.5: timing variability in operations meant to be constant-time; fixed in 0.7.6. It enters
+    # through k256 0.13, used by revm and alloy to recover public keys from public signatures (no secret involved),
+    # and by LitePulse's peer layer for the node key, which identifies this node to peers and guards no funds or
+    # wallet keys. LitePulse's own crates move to k256 0.14 (crypto-bigint 0.7.8 or later) next; the exception is
+    # then removed when revm and alloy follow.
+    { id = "RUSTSEC-2026-0387", reason = "public-key recovery in revm and alloy; LitePulse's node key moves to k256 0.14" },
+    # paste: unmaintained, no known vulnerability, no maintained successor; a procedural macro of alloy-primitives
+    # that runs at compile time and puts no code of its own into the binary.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained compile-time macro of alloy-primitives; no vulnerability" },
+]
+
+[licenses]
+# The project's dependency licence list. LitePulse itself is Apache-2.0. Copyleft (GPL, LGPL, AGPL, MPL, SSPL) and
+# source-available licences are excluded; a crate under a new licence fails the check until the list is changed on
+# purpose. An expression joined by OR passes when one alternative is listed, one joined by AND when every part is.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# Licences on the list that no current package uses are kept on purpose.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "allow"
+# Registry dependencies name a version; the workspace's own crates refer to each other by path.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io; no git dependency and no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"

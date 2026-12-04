@@ -14,6 +14,11 @@ from compare_stats import distributions, intervals
 
 TEST = "rpc::reuse_fixture::paired_state_reuse"
 ARMS = ("baseline", "candidate")
+SCENARIOS = {
+    "code-changed-hash", "code-same-hash", "code-shared-across-addresses",
+    "storage-changed-commitment", "storage-same-commitment",
+    "storage-changed-commitment-warm-account", "storage-same-commitment-warm-account",
+}
 
 
 def collect(args):
@@ -40,8 +45,11 @@ def collect(args):
 
 def summarize(path, count):
     samples = [json.loads(line) for line in path.read_text().splitlines()]
+    scenarios = {row["scenario"] for row in samples}
+    if scenarios != SCENARIOS:
+        raise ValueError(f"unexpected loopback scenarios: {sorted(scenarios ^ SCENARIOS)}")
     results = {}
-    for scenario in sorted({row["scenario"] for row in samples}):
+    for scenario in sorted(scenarios):
         by_arm = {arm: {} for arm in ARMS}
         for row in samples:
             if row["scenario"] == scenario:
@@ -61,8 +69,6 @@ def summarize(path, count):
                            for metric in sorted(metrics)}
         result["paired_latency"] = intervals(pairs, ["state_reuse", "head_change", scenario, "rpc"])
         results[scenario] = result
-    if len(results) != 5:
-        raise ValueError("missing loopback scenarios")
     return results
 
 

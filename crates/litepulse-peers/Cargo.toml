@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
 description = "Discovery and verified state-serving peer sessions for PulseChain"
+publish = false
 
 [dependencies]
 hex = "0.4"

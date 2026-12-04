@@ -64,6 +64,13 @@ fn assert_result(response: &Response, expected: &Value) {
     assert_eq!(json.get("result"), Some(expected), "{json}");
 }
 
+fn assert_block(response: &Response, claim: &crate::head::HeadClaim) {
+    assert_eq!(
+        header(response, "x-litepulse-state-block-hash"),
+        format!("0x{}", hex::encode(claim.hash())),
+    );
+}
+
 #[test]
 #[ignore = "run with the bench/state_reuse loopback peer and a fresh scratch directory"]
 fn paired_state_reuse() {
@@ -105,16 +112,43 @@ fn paired_state_reuse() {
     let samples: usize = env::var("LP_REUSE_SAMPLES").unwrap().parse().unwrap();
     assert!(samples > 0);
     let scenarios = [
-        ("storage-same-commitment", "eth_getStorageAt", "Values", 1),
+        (
+            "storage-same-commitment",
+            "eth_getStorageAt",
+            "Values",
+            1,
+            false,
+        ),
         (
             "storage-changed-commitment",
             "eth_getStorageAt",
             "Values",
             2,
+            false,
         ),
-        ("code-same-hash", "eth_getCode", "Code", 1),
-        ("code-changed-hash", "eth_getCode", "Code", 2),
-        ("code-shared-across-addresses", "eth_getCode", "Code", 3),
+        (
+            "storage-same-commitment-warm-account",
+            "eth_getStorageAt",
+            "Values",
+            1,
+            true,
+        ),
+        (
+            "storage-changed-commitment-warm-account",
+            "eth_getStorageAt",
+            "Values",
+            2,
+            true,
+        ),
+        ("code-same-hash", "eth_getCode", "Code", 1, false),
+        ("code-changed-hash", "eth_getCode", "Code", 2, false),
+        (
+            "code-shared-across-addresses",
+            "eth_getCode",
+            "Code",
+            3,
+            false,
+        ),
     ];
     let params = |kind, block| {
         let address = &fixture["Addresses"][block];
@@ -125,7 +159,7 @@ fn paired_state_reuse() {
         }
     };
     for sample in 0..samples {
-        for (scenario, method, kind, destination) in scenarios {
+        for (scenario, method, kind, destination, warm_account) in scenarios {
             let rpc = Rpc::with_cache_limits(CacheLimits {
                 state_entries: limit(128),
                 state_bytes: limit(64 * 1024),
@@ -153,12 +187,19 @@ fn paired_state_reuse() {
                 .unwrap()
                 .observe_head(claim, wire)
                 .unwrap();
+            if warm_account {
+                let (account, _) = request(
+                    &rpc,
+                    &follower,
+                    "eth_getBalance",
+                    json!([fixture["Addresses"][destination], "latest"]),
+                );
+                assert_result(&account, &json!("0x0"));
+                assert_block(&account, claim);
+            }
             let (response, ns) = request(&rpc, &follower, method, params(kind, destination));
             assert_result(&response, &fixture[kind][destination]);
-            assert_eq!(
-                header(&response, "x-litepulse-state-block-hash"),
-                format!("0x{}", hex::encode(headers[destination].0.hash())),
-            );
+            assert_block(&response, claim);
             let usage: std::collections::BTreeMap<_, _> = rpc.retention_usage().collect();
             assert!(usage["state"].bytes <= usage["state"].cap);
             assert!(usage["code"].bytes <= usage["code"].cap);
