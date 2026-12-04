@@ -41,6 +41,16 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
+  supply-chain:
+    name: Supply chain (licences, advisories, sources)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Rules and the accepted exceptions, each with its reason, are in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
   go:
     name: Go service (build and tests, vendored modules only)
     runs-on: ubuntu-24.04
