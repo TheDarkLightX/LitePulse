@@ -1337,4 +1337,25 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(clock.now(), start + WRITE_DEADLINE);
     }
+
+    #[test]
+    fn a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline() {
+        // A pipelining caller that stopped reading can leave the send buffer
+        // full before the 100 Continue reply, so that write is bounded too.
+        let input = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+            Expect: 100-continue\r\nContent-Length: 2\r\n\r\n[]";
+        let clock = Clock::new();
+        let start = clock.now();
+        let mut reader = BufReader::new(StalledCaller::new(&clock, &input[..], false));
+        let result = serve(
+            &mut reader,
+            || clock.now(),
+            |caller, deadlines| caller.deadlines = deadlines,
+            |_| true,
+            |_| panic!("the request was handled before its interim reply was sent"),
+        );
+        let error = result.unwrap_err().downcast::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(clock.now(), start + WRITE_DEADLINE);
+    }
 }

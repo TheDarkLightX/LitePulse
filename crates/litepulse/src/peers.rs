@@ -1553,7 +1553,178 @@ mod tests {
     use k256::elliptic_curve::sec1::ToEncodedPoint;
     use litepulse_verify::trie::EMPTY_TRIE;
     use litepulse_wire::{MessageSize, session::Response};
-    use std::{path::PathBuf, sync::atomic::AtomicUsize};
+    use std::{cell::Cell, path::PathBuf, sync::atomic::AtomicUsize};
+
+    /// A pool with two loopback slots under a checked head. The exchange
+    /// loop tries them in order: port 1, then port 2.
+    fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let peers = [1, 2].map(|port| {
+            Arc::new(Peer {
+                address: Enode {
+                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                    key: SecretKey::from_slice(&[port as u8; 32])
+                        .unwrap()
+                        .public_key(),
+                },
+                slot: Mutex::default(),
+                connected: AtomicBool::new(false),
+            })
+        });
+        PeerPool {
+            secret: Some(key),
+            peers: RwLock::new(peers.into()),
+            control: RwLock::new(Control {
+                head: Some(claim.wire_head()),
+                ..Control::default()
+            }),
+            bootstrapped: AtomicBool::new(true),
+            remembered: None,
+        }
+    }
+
+    #[test]
+    fn request_model_traces_replay_through_the_exchange_loop() {
+        // Each trace is a path of the finite request model, from a fresh
+        // head. Its events become scripted attempt outcomes on the two
+        // peers: a failed attempt, a checked answer, an attempt that runs to
+        // its own deadline, and an answer checked exactly as the request
+        // deadline expires. Freshness at publication is enforced by the RPC
+        // layer, outside this loop.
+        #[derive(Clone, Copy)]
+        enum Step {
+            Fail,
+            Check,
+            Expire,
+            CheckAtDeadline,
+        }
+        enum End {
+            Answered(u16),
+            Exhausted(usize),
+            Deadline(usize),
+        }
+        use {End::*, Step::*};
+        let traces: &[(&str, &[Step], End)] = &[
+            ("request checked_answer publish", &[Check], Answered(1)),
+            (
+                "request failed_attempt checked_answer publish",
+                &[Fail, Check],
+                Answered(2),
+            ),
+            (
+                "request failed_attempt failed_attempt",
+                &[Fail, Fail],
+                Exhausted(2),
+            ),
+            (
+                "request failed_attempt deadline",
+                &[Fail, Expire],
+                Deadline(2),
+            ),
+            (
+                "request checked_answer deadline publish",
+                &[CheckAtDeadline],
+                Answered(1),
+            ),
+            ("request deadline", &[], Deadline(0)),
+        ];
+        const ADDRESS: [u8; 20] = [0; 20];
+        let expected_root = Keccak.hash(EMPTY_TRIE);
+        let (claim, root) = fixture_state_root(expected_root);
+        let pool = two_peer_pool(&claim);
+        let protocol = Protocol::Snap {
+            timeout: NODE_TIMEOUT,
+        };
+        for (trace, steps, end) in traces {
+            let clock = Clock::new();
+            let deadline = clock.now() + RPC_DEADLINE;
+            if steps.is_empty() {
+                clock.arrive(deadline);
+            }
+            let mut script = steps.iter();
+            let result = pool.exchange_with(
+                protocol,
+                deadline,
+                steps.len().max(1),
+                || clock.now(),
+                |_, _, _, until| match script.next().expect("an attempt outside the trace") {
+                    Fail => Err(AttemptError::Empty),
+                    Expire => {
+                        clock.arrive(until);
+                        Err(AttemptError::Wire(
+                            io::Error::from(io::ErrorKind::TimedOut).into(),
+                        ))
+                    }
+                    Check | CheckAtDeadline => {
+                        if matches!(steps[..], [CheckAtDeadline]) {
+                            assert_eq!(until, deadline);
+                            clock.arrive(until);
+                        }
+                        root.verify_account(&ADDRESS, &[EMPTY_TRIE])
+                            .map_err(AttemptError::Invalid)
+                    }
+                },
+            );
+            assert!(script.next().is_none(), "{trace}: steps left unplayed");
+            match (end, result) {
+                (Answered(port), Ok((value, peer))) => {
+                    assert_eq!(peer.address.endpoint.port(), *port, "{trace}");
+                    assert_eq!(value.root(), expected_root, "{trace}");
+                }
+                (Exhausted(count), Err(PoolError::Exhausted(failures)))
+                | (Deadline(count), Err(PoolError::Deadline(failures))) => {
+                    assert_eq!(failures.len(), *count, "{trace}");
+                }
+                (_, Ok(_)) => panic!("{trace}: unexpected answer"),
+                (_, Err(error)) => panic!("{trace}: unexpected {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn no_attempt_starts_once_a_clock_read_reaches_the_deadline() {
+        // The deadline arrives at the n-th clock read, for every n until a
+        // whole exchange finishes before it. No attempt may start once a
+        // read has returned the deadline.
+        let expected_root = Keccak.hash(EMPTY_TRIE);
+        let (claim, _) = fixture_state_root(expected_root);
+        let pool = two_peer_pool(&claim);
+        let protocol = Protocol::Snap {
+            timeout: NODE_TIMEOUT,
+        };
+        let deadline = Instant::now() + RPC_DEADLINE;
+        let before = deadline - Duration::from_nanos(1);
+        for reads_before_deadline in 0.. {
+            let reads = Cell::new(0);
+            let last = Cell::new(before);
+            let now = || {
+                let read = reads.get();
+                reads.set(read + 1);
+                last.set(if read < reads_before_deadline {
+                    before
+                } else {
+                    deadline
+                });
+                last.get()
+            };
+            let result = pool.exchange_with(protocol, deadline, 2, now, |_, _, _, _| {
+                assert!(
+                    last.get() < deadline,
+                    "an attempt started after clock read {} returned the deadline",
+                    reads.get()
+                );
+                Err::<(), _>(AttemptError::<()>::Empty)
+            });
+            match result {
+                Err(PoolError::Deadline(_) | PoolError::Exhausted(_)) => {}
+                Err(error) => panic!("{error:?}"),
+                Ok(_) => panic!("an answer from attempts that all failed"),
+            }
+            if reads.get() <= reads_before_deadline {
+                break;
+            }
+        }
+    }
 
     #[test]
     fn seeded_peer_fault_schedules() {
@@ -1577,89 +1748,99 @@ mod tests {
         const ADDRESS: [u8; 20] = [0; 20];
         let expected_root = Keccak.hash(EMPTY_TRIE);
         let (claim, root) = fixture_state_root(expected_root);
-        let key = SecretKey::from_slice(&[1; 32]).unwrap();
-        // The first slot supplies the fault. A second slot lets the actual
-        // scheduling loop demonstrate that an honest retry has time left.
-        let peers = [1, 2].map(|port| {
-            Arc::new(Peer {
-                address: Enode {
-                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
-                    key: SecretKey::from_slice(&[port as u8; 32])
-                        .unwrap()
-                        .public_key(),
-                },
-                slot: Mutex::default(),
-                connected: AtomicBool::new(false),
-            })
-        });
-        let attempts = peers.len();
-        let pool = PeerPool {
-            secret: Some(key),
-            peers: RwLock::new(peers.into()),
-            control: RwLock::new(Control {
-                head: Some(claim.wire_head()),
-                ..Control::default()
-            }),
-            bootstrapped: AtomicBool::new(true),
-            remembered: None,
-        };
-        cases(FAULTS.len(), |seed| {
-            let fault = FAULTS[(seed % FAULTS.len() as u64) as usize];
+        let pool = two_peer_pool(&claim);
+        let attempts = 2;
+        // A fault for each of the two peers, tried in order. The seed also
+        // fixes when each scripted reply arrives inside its attempt.
+        let schedule = |seed: u64, faults: [Fault; 2]| {
             let clock = Clock::new();
             let deadline = clock.now() + RPC_DEADLINE;
             let mut ports = Vec::new();
             let protocol = Protocol::Snap {
                 timeout: NODE_TIMEOUT,
             };
-            let (value, _) = pool
-                .exchange_with(
-                    protocol,
-                    deadline,
-                    attempts,
-                    || clock.now(),
-                    |peer, _, _, until| {
-                        let port = peer.address.endpoint.port();
-                        ports.push(port);
-                        clock.arrive(match (port, fault) {
-                            (1, Silent | Stall) => until,
-                            (1, Slow) => until - Duration::from_nanos(1),
-                            _ => clock.before(until, seed ^ u64::from(port)),
-                        });
-                        let wire = |kind| AttemptError::Wire(io::Error::from(kind).into());
-                        match (port, fault) {
-                            (1, Refuse) => Err(wire(io::ErrorKind::ConnectionRefused)),
-                            (1, Silent | Stall) => Err(wire(io::ErrorKind::TimedOut)),
-                            (1, Close) => Err(wire(io::ErrorKind::UnexpectedEof)),
-                            (1, Empty) => Err(AttemptError::Empty),
-                            (1, Oversize) => Err(AttemptError::Wire(session::Error::Codec(
-                                litepulse_wire::messages::Error::MessageTooLarge,
-                            ))),
-                            (1, Invalid) => root
-                                .verify_account(&ADDRESS, &[&[0x81]])
-                                .map_err(AttemptError::Invalid),
-                            (1, OtherRoot) => root
-                                .verify_account(&ADDRESS, &[b"another root"])
-                                .map_err(AttemptError::Invalid),
-                            _ => root
-                                .verify_account(&ADDRESS, &[EMPTY_TRIE])
-                                .map_err(AttemptError::Invalid),
-                        }
-                    },
-                )
-                .unwrap_or_else(|error| panic!("fault {fault:?}, attempts {ports:?}: {error:?}"));
-            assert_eq!(value.root(), expected_root);
-            assert_eq!(value.value(), &None);
-            assert!(clock.now() < deadline);
-            let expected: &[u16] = if matches!(fault, Honest | Slow) {
-                &[1]
-            } else {
-                &[1, 2]
-            };
-            assert_eq!(ports, expected, "{fault:?}");
+            let outcome = pool.exchange_with(
+                protocol,
+                deadline,
+                attempts,
+                || clock.now(),
+                |peer, _, _, until| {
+                    let port = peer.address.endpoint.port();
+                    ports.push(port);
+                    let fault = faults[usize::from(port - 1)];
+                    clock.arrive(match fault {
+                        Silent | Stall => until,
+                        Slow => until - Duration::from_nanos(1),
+                        _ => clock.before(until, seed ^ u64::from(port)),
+                    });
+                    let wire = |kind| AttemptError::Wire(io::Error::from(kind).into());
+                    match fault {
+                        Refuse => Err(wire(io::ErrorKind::ConnectionRefused)),
+                        Silent | Stall => Err(wire(io::ErrorKind::TimedOut)),
+                        Close => Err(wire(io::ErrorKind::UnexpectedEof)),
+                        Empty => Err(AttemptError::Empty),
+                        Oversize => Err(AttemptError::Wire(session::Error::Codec(
+                            litepulse_wire::messages::Error::MessageTooLarge,
+                        ))),
+                        Invalid => root
+                            .verify_account(&ADDRESS, &[&[0x81]])
+                            .map_err(AttemptError::Invalid),
+                        OtherRoot => root
+                            .verify_account(&ADDRESS, &[b"another root"])
+                            .map_err(AttemptError::Invalid),
+                        Slow | Honest => root
+                            .verify_account(&ADDRESS, &[EMPTY_TRIE])
+                            .map_err(AttemptError::Invalid),
+                    }
+                },
+            );
+            // The referee: the first peer that answers honestly supplies the
+            // answer, and nothing else ever does.
+            let answers = |fault| matches!(fault, Honest | Slow);
+            let context = format!("faults {faults:?}, attempts {ports:?}");
+            match (faults, outcome) {
+                ([first, _], Ok((value, peer))) if answers(first) => {
+                    assert_eq!(ports, [1], "{context}");
+                    assert_eq!(peer.address.endpoint.port(), 1, "{context}");
+                    assert_eq!(value.root(), expected_root, "{context}");
+                    assert_eq!(value.value(), &None, "{context}");
+                }
+                ([_, second], Ok((value, peer))) if answers(second) => {
+                    assert_eq!(ports, [1, 2], "{context}");
+                    assert_eq!(peer.address.endpoint.port(), 2, "{context}");
+                    assert_eq!(value.root(), expected_root, "{context}");
+                    assert_eq!(value.value(), &None, "{context}");
+                }
+                ([first, second], Err(PoolError::Deadline(failures)))
+                    if !answers(first) && matches!(second, Silent | Stall) =>
+                {
+                    assert_eq!(
+                        (ports.as_slice(), failures.len()),
+                        (&[1, 2][..], 2),
+                        "{context}"
+                    );
+                    assert_eq!(clock.now(), deadline, "{context}");
+                }
+                ([first, second], Err(PoolError::Exhausted(failures)))
+                    if !answers(first) && !answers(second) =>
+                {
+                    assert_eq!(
+                        (ports.as_slice(), failures.len()),
+                        (&[1, 2][..], 2),
+                        "{context}"
+                    );
+                    assert!(clock.now() < deadline, "{context}");
+                }
+                (_, Ok(_)) => panic!("{context}: an answer the referee did not expect"),
+                (_, Err(error)) => panic!("{context}: {error:?}"),
+            }
+            assert!(clock.now() <= deadline, "{context}");
 
             // A value that passed the kernel's checks as its attempt's
             // deadline expired is still the request's answer: the deadline
             // stops new attempts, it does not discard checked work.
+            let clock = Clock::new();
+            let deadline = clock.now() + RPC_DEADLINE;
             let (late, _) = pool
                 .exchange_with(
                     protocol,
@@ -1686,6 +1867,25 @@ mod tests {
                 },
             );
             assert!(matches!(expired, Err(PoolError::Deadline(failures)) if failures.is_empty()));
+        };
+        // Each fault class against an honest second peer.
+        cases(FAULTS.len(), |seed| {
+            schedule(
+                seed,
+                [FAULTS[(seed % FAULTS.len() as u64) as usize], Honest],
+            );
+        });
+        // Pairs drawn by seed: by default every ordered pair once.
+        let classes = FAULTS.len() as u64;
+        cases(FAULTS.len() * FAULTS.len(), |seed| {
+            let pair = seed % (classes * classes);
+            schedule(
+                seed,
+                [
+                    FAULTS[(pair / classes) as usize],
+                    FAULTS[(pair % classes) as usize],
+                ],
+            );
         });
     }
 

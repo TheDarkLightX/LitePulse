@@ -32,9 +32,14 @@ pub(crate) fn cases(fault_classes: usize, mut test: impl FnMut(u64)) {
     }
 }
 
+/// Run one seed. A failing seed is named so that `LITEPULSE_FAULT_SEED`
+/// replays exactly that schedule; passing seeds print nothing.
 fn run(seed: u64, test: &mut impl FnMut(u64)) {
-    eprintln!("LITEPULSE_FAULT_SEED={seed}");
-    test(seed);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(seed)));
+    if let Err(panic) = outcome {
+        eprintln!("failing schedule: LITEPULSE_FAULT_SEED={seed}");
+        std::panic::resume_unwind(panic);
+    }
 }
 
 pub(crate) struct Clock {

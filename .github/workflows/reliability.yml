@@ -1,0 +1,93 @@
+# A longer reliability run: many more fault schedules than the per-push tests,
+# and the loopback fault scripts against real processes. See
+# crates/litepulse/RELIABILITY.md. Each third-party action is pinned to the
+# commit of the release named beside it.
+name: Reliability
+
+on:
+  schedule:
+    # Weekly: every push already runs one schedule per fault class, so this
+    # run only widens the sample of arrival times and fault pairs.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Fault schedules per seeded test (a positive integer)
+        required: true
+        # 100,000 seeds took 36 seconds for both seeded tests in a debug
+        # build on one core; the time grows linearly with the count (1,000
+        # took 0.54 s and 10,000 took 3.5 s). Raise it for a wider sample.
+        default: "100000"
+      stop_seed:
+        description: Seed for the abrupt-stop cut points
+        required: true
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reliability-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  GOFLAGS: -mod=vendor
+  GOPROXY: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  seeded:
+    name: Seeded fault schedules
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install || rustup show
+      - name: Seeded tests
+        env:
+          LITEPULSE_FAULT_SEEDS: ${{ inputs.seeds || '100000' }}
+        # A failing schedule prints the LITEPULSE_FAULT_SEED that replays it.
+        run: cargo test --locked -p litepulse seeded_ -- --test-threads=1
+
+  loopback:
+    name: Loopback fault scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The Go release line of pulselite/Dockerfile.
+          go-version: "1.24"
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install || rustup show
+      - name: Build the service and the fixture peer
+        run: |
+          cargo build --locked -p litepulse
+          (cd pulselite && go build -o "$RUNNER_TEMP/litepulse-fixture" \
+            ../crates/litepulse/tests/fixtures/peer.go)
+      - name: Peer, Beacon outage and disk faults
+        run: |
+          python3.12 -B crates/litepulse/tests/loopback_faults.py \
+            --service target/debug/litepulse --peer "$RUNNER_TEMP/litepulse-fixture" \
+            --tmpdir "$RUNNER_TEMP"
+      - name: Beacon and host faults
+        # The memory case is left out: it needs `systemd-run --user`, which
+        # this workflow does not set up.
+        env:
+          STOP_SEED: ${{ inputs.stop_seed || '0' }}
+        run: |
+          python3.12 -B crates/litepulse/tests/loopback_beacon_host.py \
+            --service target/debug/litepulse --peer "$RUNNER_TEMP/litepulse-fixture" \
+            --tmpdir "$RUNNER_TEMP" --seed "$STOP_SEED" \
+            --only beacon_faults pause_past_head_age clock_steps abrupt_stops crash_states open_file_limit
+      - name: Caller faults
+        run: |
+          python3.12 -B crates/litepulse/tests/loopback_callers.py \
+            --service target/debug/litepulse --tmpdir "$RUNNER_TEMP"
