@@ -11,7 +11,7 @@ use revm::{
 use serde_json::{Map, Value};
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     head::{BlockSelector, Header},
     rpc::{block_selector, fixed_hex},
 };
@@ -122,7 +122,7 @@ pub fn parse(method: Method, params: Option<&Value>, gas_cap: u64) -> Result<Req
         },
         gas_price: gas_price.or(max_fee).unwrap_or_default(),
         gas_priority_fee: (max_fee.is_some() || tip.is_some()).then_some(tip.unwrap_or_default()),
-        chain_id: typed.then_some(PULSE_CHAIN_ID),
+        chain_id: typed.then(chain_id),
         data: input.or(fallback).unwrap_or_default().into(),
         access_list,
         ..TxEnv::default()

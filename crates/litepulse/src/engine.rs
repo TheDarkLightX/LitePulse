@@ -6,6 +6,7 @@ use std::{
 };
 
 use litepulse_verify::{
+    network::Network,
     ordered,
     state::{Address, Word, parse_storage_key},
     trie::{Digest, Hasher},
@@ -35,8 +36,11 @@ const UNKNOWN_PAYLOAD: i32 = -38001;
 const INVALID_ATTRIBUTES: i32 = -38003;
 const TOO_LARGE_REQUEST: i32 = -38004;
 const UNSUPPORTED_FORK: i32 = -38005;
-// PulseChain's Shanghai timestamp is the time fork in litepulse-wire/src/chain.rs.
-const SHANGHAI_TIME: u64 = 1_683_786_515;
+
+/// The selected network's Shanghai activation time.
+fn shanghai_time() -> u64 {
+    Network::selected().params().shanghai_time
+}
 // Shanghai Engine API and pulselite/internal/engineapi/api.go:616,630.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_RANGE_LIMIT: u64 = 1024;
@@ -325,7 +329,7 @@ fn new_payload(version: Version, params: Option<&Value>) -> Result<Value, RpcErr
             return Err(engine_invalid_params("withdrawals not supported in V1"));
         }
         Version::V2 => {
-            let shanghai = payload.timestamp >= SHANGHAI_TIME;
+            let shanghai = payload.timestamp >= shanghai_time();
             match (
                 shanghai,
                 payload.withdrawals.is_some(),
@@ -710,8 +714,8 @@ mod tests {
 
     #[test]
     fn accepts_matching_payload_hashes_optimistically_in_each_supported_fork() {
-        let pre_shanghai = payload(SHANGHAI_TIME - 1, Value::Null);
-        let post_shanghai = payload(SHANGHAI_TIME, json!([]));
+        let pre_shanghai = payload(shanghai_time() - 1, Value::Null);
+        let post_shanghai = payload(shanghai_time(), json!([]));
         for (method, body) in [
             ("engine_newPayloadV1", pre_shanghai.clone()),
             ("engine_newPayloadV2", pre_shanghai),

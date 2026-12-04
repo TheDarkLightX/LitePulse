@@ -7,7 +7,7 @@ use revm::primitives::U256;
 use serde_json::Value;
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     fees::TxPrice,
     peers::{BroadcastError, PeerPool, WaveCounts},
     read::{self, Keccak, Reader},
@@ -54,7 +54,7 @@ impl fmt::Display for Error {
             }
             Self::Allocation => formatter.write_str("transaction input allocation failed"),
             Self::Decode(error) | Self::Signature(error) => error.fmt(formatter),
-            Self::ChainId(id) => write!(formatter, "invalid chain id {id} (want {PULSE_CHAIN_ID})"),
+            Self::ChainId(id) => write!(formatter, "invalid chain id {id} (want {})", chain_id()),
             Self::RootUnavailable => formatter.write_str("verified state root unavailable"),
             Self::WrongRoot => formatter.write_str("verified sender state is for a different root"),
             Self::SenderState(error) => {
@@ -123,7 +123,7 @@ impl<'a> Envelope<'a> {
         let transaction = Transaction::decode(raw).map_err(Error::Decode)?;
         // Preserve the incumbent's acceptance of unprotected legacy transactions.
         if let Some(id) = transaction.chain_id()
-            && id != U256::from(PULSE_CHAIN_ID)
+            && id != U256::from(chain_id())
         {
             return Err(Error::ChainId(id));
         }
@@ -357,14 +357,14 @@ mod tests {
 
     #[test]
     fn submission_decisions_match_the_exhaustive_fixture_table() {
-        let other = PULSE_CHAIN_ID + 1;
+        let other = chain_id() + 1;
         let domains = [
             (FixtureDomain::Legacy(None), true),
-            (FixtureDomain::Legacy(Some(PULSE_CHAIN_ID)), true),
+            (FixtureDomain::Legacy(Some(chain_id())), true),
             (FixtureDomain::Legacy(Some(other)), false),
-            (FixtureDomain::AccessList(PULSE_CHAIN_ID), true),
+            (FixtureDomain::AccessList(chain_id()), true),
             (FixtureDomain::AccessList(other), false),
-            (FixtureDomain::Dynamic(PULSE_CHAIN_ID), true),
+            (FixtureDomain::Dynamic(chain_id()), true),
             (FixtureDomain::Dynamic(other), false),
         ];
         // Independently declared costs test zero, exact bounds, and both overflow steps.

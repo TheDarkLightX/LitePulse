@@ -1502,6 +1502,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "k256 0.14.0",
+ "litepulse-verify",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "sha3 0.10.9",

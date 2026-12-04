@@ -698,7 +698,7 @@ mod tests {
         use revm::primitives::U256;
 
         use crate::{
-            exec::PULSE_CHAIN_ID,
+            exec::chain_id,
             head::fixture_window,
             submit::fixtures::{FixtureDomain, signed_fixture},
         };
@@ -706,7 +706,7 @@ mod tests {
         let window = RwLock::new(fixture_window());
         for (domain, chain) in [
             (FixtureDomain::Legacy(None), true),
-            (FixtureDomain::AccessList(PULSE_CHAIN_ID), true),
+            (FixtureDomain::AccessList(chain_id()), true),
             (FixtureDomain::Dynamic(1), false),
         ] {
             let raw = signed_fixture(domain, true, 0, 21_000, U256::ONE, U256::ZERO);

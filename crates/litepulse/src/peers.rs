@@ -16,7 +16,7 @@ use std::{
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
-use litepulse_verify::{consensus::Verified, trie::Hasher};
+use litepulse_verify::{consensus::Verified, network::Network, trie::Hasher};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -371,6 +371,19 @@ struct Control {
     shutdown: Option<Instant>,
 }
 
+/// Peers remembered for one network never seed another: the default
+/// network keeps the original location and every other network has its own
+/// directory. The node key identifies this node on every network.
+fn remembered_path(datadir: &Path, network: Network) -> PathBuf {
+    let p2p = datadir.join("p2p");
+    let directory = if network == Network::DEFAULT {
+        p2p
+    } else {
+        p2p.join(network.params().name)
+    };
+    directory.join("verified-peers.txt")
+}
+
 /// Each admitted node identity owns one session slot. Independent callers
 /// can use independent peers, with a busy slot skipped without a lock wait.
 pub struct PeerPool {
@@ -491,7 +504,7 @@ impl PeerPool {
             return Err(ConfigError::NoPeers);
         }
         let key_path = datadir.join("nodekey");
-        let remembered = datadir.join("p2p/verified-peers.txt");
+        let remembered = remembered_path(&datadir, Network::selected());
         disk.check()?;
         disk.owns(&key_path)?;
         disk.owns(&remembered)?;
@@ -1829,7 +1842,7 @@ mod tests {
         pool.set_head(Head {
             number: 0,
             timestamp: 0,
-            hash: litepulse_wire::chain::GENESIS,
+            hash: litepulse_wire::chain::genesis(),
         })
         .unwrap();
         assert!(matches!(
@@ -2047,6 +2060,22 @@ mod tests {
         assert_eq!(
             snap_replies::<Infallible>(&entries).unwrap(),
             vec![account, storage]
+        );
+    }
+
+    #[test]
+    fn each_network_remembers_its_peers_apart() {
+        let datadir = Path::new("data");
+        assert_eq!(
+            remembered_path(datadir, Network::PulseChain),
+            datadir.join("p2p").join("verified-peers.txt")
+        );
+        assert_eq!(
+            remembered_path(datadir, Network::PulseChainTestnetV4),
+            datadir
+                .join("p2p")
+                .join("pulsechain-testnet-v4")
+                .join("verified-peers.txt")
         );
     }
 }

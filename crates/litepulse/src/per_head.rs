@@ -20,7 +20,7 @@ use revm::primitives::U256;
 use serde_json::{Value, json};
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     fees::{self, FeeBlock, FeeHeader, FeeHistoryBlock, RewardCurve, TxPrice},
     follow::{Follower, POLL_INTERVAL},
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
@@ -605,8 +605,8 @@ impl History {
     ) -> Result<Value, Error> {
         require_empty(params)?;
         Ok(match method {
-            "eth_chainId" => json!(format!("0x{PULSE_CHAIN_ID:x}")),
-            "net_version" => json!(PULSE_CHAIN_ID.to_string()),
+            "eth_chainId" => json!(format!("0x{:x}", chain_id())),
+            "net_version" => json!(chain_id().to_string()),
             "net_listening" | "eth_mining" => json!(false),
             "net_peerCount" => {
                 let peers = ctx

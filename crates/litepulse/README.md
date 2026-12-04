@@ -42,6 +42,7 @@ choose a free port.
 | Flag | Unit | Default | Reason |
 | --- | --- | --- | --- |
 | `--help, -h` | switch | `off` | Print this reference and exit. |
+| `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
 | `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
@@ -87,10 +88,39 @@ configured peers come first, followed by remembered hints and discovery.
 line of a journal is a positive decimal limit padded to 20 digits. Each `+`
 after the newline reserves an attempt before the socket is opened.
 
+## Networks
+
+`--network` selects the chain once, at start: `pulsechain` (the default) or
+`pulsechain-testnet-v4`. Every network constant follows from that one choice:
+the chain ID for `eth_chainId`, `net_version`, transaction checks and calls;
+the network ID, genesis hash and fork list for peer Status messages and fork
+identifiers; the header layout schedule; the Engine API Shanghai time; and the
+bootnode list.
+
+| Network | Chain ID | PrimordialPulse block | Shanghai time | Current fork ID |
+| --- | --- | --- | --- | --- |
+| `pulsechain` | 369 | 17,233,000 | 1,683,786,515 | `0x62ebcfaf` |
+| `pulsechain-testnet-v4` | 943 | 16,492,700 | 1,682,700,369 | `0x5682e287` |
+
+The values come from go-pulse v3.3.0 (`params/pulse.go`, `params/bootnodes.go`,
+`core/genesis.go`, `cmd/utils/flags.go`), the release vendored for the Go
+service, and agree with lighthouse-pulse v2.5.1's built-in network
+configuration. The [network table](../litepulse-verify/src/network.rs) names
+the source beside each value, and the fork identifiers are tested against
+go-pulse's own computation.
+
+Point `--beacon` at a consensus client following the same network. For the
+testnet, the published instructions run lighthouse-pulse with
+`--network=pulsechain_testnet_v4` and
+`--checkpoint-sync-url https://checkpoint.v4.testnet.pulsechain.com`. Peers
+remembered on the testnet are kept in `p2p/pulsechain-testnet-v4/` under the
+data directory, apart from mainnet's; the node key is shared.
+
 ## Peer limits
 
-The service reads the PulseChain bootnodes from the
-[Go service's seed declaration](../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go).
+The service reads the selected network's bootnodes from go-pulse's
+[seed declarations](../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go),
+the same file the Go service reads for mainnet.
 A connected candidate must present a WPLS account proof for the root named by
 Beacon before it joins the serving roster. The service aims to hold two
 admitted peers so one can replace a failed peer.
@@ -158,6 +188,7 @@ omitted until they can be reported.
 | Field | Meaning |
 | --- | --- |
 | `version`, `mode`, `validation`, `chainId` | Build version, RPC mode, execution-validation setting, and chain identifier. |
+| `networkName`, `currencySymbol` | The wallet settings of the selected network. |
 | `uptimeSec`, `networkHead`, `finalized` | Seconds since startup, observed head number and finalized block number. |
 | `head`, `recentBlocks` | Checked blocks. Each has `number`, `hash`, Unix `time`, `ageSec`, `txs`, `gasUsed`, `gasLimit` and `baseFeeGwei`. An unknown transaction count is −1. |
 | `p2p` | Live `eth` and serving `snap` session counts. |

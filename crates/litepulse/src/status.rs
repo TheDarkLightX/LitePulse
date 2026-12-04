@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use litepulse_verify::{state::Address, trie::Digest};
+use litepulse_verify::{network::Network, state::Address, trie::Digest};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
@@ -750,7 +750,9 @@ impl Snapshot {
             ("version".into(), json!(env!("CARGO_PKG_VERSION"))),
             ("mode".into(), json!("rpc")),
             ("validation".into(), json!(false)),
-            ("chainId".into(), json!(PULSE_CHAIN_ID)),
+            ("chainId".into(), json!(chain_id())),
+            ("networkName".into(), json!(Network::selected().params().wallet_name)),
+            ("currencySymbol".into(), json!(Network::selected().params().currency_symbol)),
             ("uptimeSec".into(), json!(self.uptime.as_secs())),
             ("networkHead".into(), json!(self.network_head)),
             ("recentBlocks".into(), json!(self.chain.recent.iter().map(Block::json).collect::<Vec<_>>())),

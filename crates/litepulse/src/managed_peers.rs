@@ -22,6 +22,7 @@ use litepulse_peers::{
     discovery::{self, DiscoveredCandidate, DiscoveryConfig, DiscoveryEvent, DiscoveryStats},
     parse_enode,
 };
+use litepulse_verify::network::Network;
 use litepulse_wire::{
     discovery::Neighbor,
     messages::Hash,
@@ -430,13 +431,17 @@ impl Drop for DiscoveryPass {
 }
 
 fn bootnodes() -> io::Result<Vec<Neighbor>> {
-    // Use the same PulseChainBootnodes declaration as the incumbent
-    // (pulselite/cmd/pulselite/main.go:240–243).
+    bootnodes_of(Network::selected())
+}
+
+fn bootnodes_of(network: Network) -> io::Result<Vec<Neighbor>> {
+    // Use the go-pulse declaration named by the network; for mainnet it is
+    // the incumbent's PulseChainBootnodes (pulselite/cmd/pulselite/main.go:240–243).
     const GO_BOOTNODES: &str = include_str!(
         "../../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go"
     );
     let declaration = GO_BOOTNODES
-        .split_once("var PulseChainBootnodes = []string{")
+        .split_once(&format!("var {} = []string{{", network.params().bootnodes))
         .and_then(|(_, tail)| tail.split_once('}'))
         .map(|(declaration, _)| declaration)
         .ok_or_else(|| {
@@ -474,5 +479,25 @@ mod tests {
         let seeds = bootnodes().unwrap();
         assert!(seeds.len() <= DISCOVERY_NODES.get());
         assert!(seeds.iter().all(discovery::is_public));
+    }
+
+    /// Each network's go-pulse declaration parses into its own public
+    /// bootnodes; the two networks share none.
+    #[test]
+    fn every_network_has_its_own_bootnodes() {
+        let lists: Vec<_> = Network::ALL
+            .into_iter()
+            .map(|network| bootnodes_of(network).unwrap())
+            .collect();
+        for seeds in &lists {
+            assert!(!seeds.is_empty());
+            assert!(seeds.len() <= DISCOVERY_NODES.get());
+            assert!(seeds.iter().all(discovery::is_public));
+        }
+        assert!(
+            lists[0]
+                .iter()
+                .all(|seed| lists[1].iter().all(|other| other.key != seed.key))
+        );
     }
 }

@@ -4,6 +4,7 @@ pub mod estimate;
 
 use std::marker::PhantomData;
 
+use litepulse_verify::network::Network;
 use revm::context::result::{EVMError, ExecutionResult, HaltReason};
 use revm::context::{BlockEnv, CfgEnv, TxEnv};
 use revm::context_interface::LocalContextTr;
@@ -11,14 +12,16 @@ use revm::handler::{FrameResult, Handler, MainnetContext};
 use revm::primitives::hardfork::SpecId;
 use revm::{Database, ExecuteEvm, MainBuilder, MainnetEvm};
 
-// PulseChain's vendored chain configuration identifies this chain.
-pub const PULSE_CHAIN_ID: u64 = 369;
+/// The EIP-155 chain ID of the network this process follows.
+pub fn chain_id() -> u64 {
+    Network::selected().params().chain_id
+}
 
 pub type Engine<D> = MainnetEvm<MainnetContext<D>>;
 pub type EngineError<D> = EVMError<<D as Database>::Error>;
 
 fn configure(cfg: &mut CfgEnv, signed: bool) {
-    cfg.chain_id = PULSE_CHAIN_ID;
+    cfg.chain_id = chain_id();
     cfg.disable_nonce_check = !signed;
     cfg.disable_base_fee = !signed;
     cfg.disable_eip3607 = !signed;
@@ -179,7 +182,7 @@ mod tests {
         TxEnv {
             kind: TxKind::Call(recipient()),
             gas_limit: CALL_GAS,
-            chain_id: Some(PULSE_CHAIN_ID),
+            chain_id: Some(chain_id()),
             ..TxEnv::default()
         }
     }

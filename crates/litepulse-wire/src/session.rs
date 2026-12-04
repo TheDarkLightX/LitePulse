@@ -1065,7 +1065,7 @@ mod tests {
         let head = Head {
             number: 0,
             timestamp: 0,
-            hash: crate::chain::GENESIS,
+            hash: crate::chain::genesis(),
         };
         let previous_phase = PhaseObservation {
             elapsed: Duration::ZERO,

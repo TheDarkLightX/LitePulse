@@ -14,7 +14,7 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
-use litepulse::exec::{self, PULSE_CHAIN_ID, replay_call, run_at};
+use litepulse::exec::{self, chain_id, replay_call, run_at};
 use revm::bytecode::Bytecode;
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{BlockEnv, TxEnv};
@@ -161,7 +161,7 @@ fn tx_env(input: &Input, signed: bool) -> Result<TxEnv, Failure> {
             .transpose()?
             .unwrap_or(TxKind::Create),
         nonce: input.nonce,
-        chain_id: (signed || input.typed || !access_list.is_empty()).then_some(PULSE_CHAIN_ID),
+        chain_id: (signed || input.typed || !access_list.is_empty()).then(chain_id),
         data: bytes(&input.data)?.into(),
         value: word(&input.value)?,
         access_list: AccessList(access_list),
