@@ -3,7 +3,7 @@
 
 Beacon faults: slow, error status, oversize, malformed, a head that goes back,
 a head that jumps ahead, and two heads at one height. Host faults: a pause that
-carries the head past the age rule, abrupt stops at seeded cut points followed
+carries the head past the age rule, wall-clock steps forward and back, abrupt stops at seeded cut points followed
 by a restart on the same data directory, every data-directory state an abrupt
 stop can leave, an open-file limit and a memory limit.
 
@@ -129,7 +129,7 @@ def serve_faulty_beacon(head):
             thread.join()
 
 
-def start(stack, binary, root, beacon, endpoints, *flags, prefix=()):
+def start(stack, binary, root, beacon, endpoints, *flags, prefix=(), env=None):
     peers = root / "configured-peers"
     peers.write_text("".join(url + "\n" for url in endpoints))
     log = root / f"service-{len(list(root.glob('service-*.log')))}.log"
@@ -138,6 +138,7 @@ def start(stack, binary, root, beacon, endpoints, *flags, prefix=()):
         [*prefix, binary, "--beacon", beacon.url, "--listen", "127.0.0.1:0",
          "--datadir", root / "data", "--peers", peers, "--no-discovery", *flags],
         cwd=root, stdout=diagnostics, stderr=diagnostics,
+        env=None if env is None else {**os.environ, **env},
     )
     stack.callback(stop, process)
     match = until(lambda: process.poll() is not None or re.search(
@@ -357,6 +358,106 @@ def crash_states(args, root, resources):
     record("crash-states", **results)
 
 
+# A wall-clock step larger than any head age the service accepts, in either
+# direction: one hour, forty times HEAD_MAX_AGE.
+CLOCK_STEP = 3600
+# Head ages are whole seconds (status.rs head_age), so a refusal may come up
+# to one second after the age limit.
+AGE_ROUNDING = 1
+STALE = "latest verified head is stale"
+
+
+def clock_steps(args, root, resources):
+    """The service's wall clock steps forward, then back, by CLOCK_STEP while
+    it runs (a preload library shifts CLOCK_REALTIME; monotonic time is
+    unchanged). Expected: after the forward step `latest` is refused as stale
+    and readiness clears; with the clock correct again both return within two
+    GRACE periods. After the backward step, with no new head, `latest` is
+    refused and readiness clears once the head has been held for HEAD_MAX_AGE
+    since the service was ready, though the stepped clock calls the head new;
+    with the clock correct and a fresh head from Beacon both return within two
+    GRACE periods. No answer other than 0x2a, and one process throughout."""
+    library = root / "wall_clock_step.so"
+    source = Path(__file__).resolve().parent / "fixtures" / "wall_clock_step.c"
+    subprocess.run([args.cc, "-shared", "-fPIC", "-O2", "-o", library, source, "-ldl"],
+                   check=True)
+    offset = root / "wall-offset"
+    offset.write_text("0")
+    preload = {"LD_PRELOAD": str(library), "LITEPULSE_WALL_OFFSET_FILE": str(offset)}
+
+    def cleared(seconds):
+        try:
+            until(lambda: request(url + "/ready")[0] == 503, seconds)
+        except AssertionError:
+            return False
+        return True
+
+    def recovered():
+        started = time.monotonic()
+        try:
+            until(lambda: available(url).get("ready"), 2 * GRACE)
+        except AssertionError:
+            return None
+        return time.monotonic() - started
+
+    with contextlib.ExitStack() as stack:
+        started_at = int(time.time())
+        _, _, endpoint, head = peer(stack, args.peer, root, 17, started_at)
+        # A second head, still fresh when the first is past the age rule.
+        _, _, alternate, later = peer(stack, args.peer, root, 18, started_at + HEAD_MAX_AGE)
+        assert later["block_hash"] != head["block_hash"]
+        beacon = stack.enter_context(serve_faulty_beacon(head))
+        process, url, _ = start(stack, args.service, root, beacon, [endpoint, alternate],
+                                env=preload)
+        until(lambda: available(url).get("ready"))
+        # The service accepted the head no later than this.
+        ready_at = time.time()
+        assert refereed(url, "before-steps")[0] == "answer"
+        pid = process.pid
+
+        offset.write_text(str(CLOCK_STEP))
+        forward = refereed(url, "forward-step")[0]
+        forward_cleared = cleared(2 * GRACE)
+        offset.write_text("0")
+        forward_recovered = recovered()
+        after_forward = refereed(url, "after-forward-step")[0]
+        record("clock-step-forward", step_seconds=CLOCK_STEP, latest=forward,
+               ready_cleared=forward_cleared, recovered_seconds=forward_recovered,
+               after=after_forward)
+        assert forward == STALE, forward
+        assert forward_cleared
+        assert forward_recovered is not None and after_forward == "answer", after_forward
+
+        # The head stays the same, so its true age grows from here.
+        offset.write_text(str(-CLOCK_STEP))
+        answered_at, refused = [], collections.Counter()
+        limit = ready_at + HEAD_MAX_AGE + AGE_ROUNDING
+        while time.time() <= limit + 2 * TICK:
+            outcome = refereed(url, "backward-step")[0]
+            if outcome == "answer":
+                answered_at.append(time.time())
+            else:
+                refused[outcome] += 1
+            time.sleep(args.read_interval)
+        late = refereed(url, "backward-step-late")[0]
+        backward_cleared = cleared(2 * GRACE)
+        offset.write_text("0")
+        assert time.time() >= int(later["timestamp"])
+        beacon.head = later
+        backward_recovered = recovered()
+        after_backward = refereed(url, "after-backward-step")[0]
+        record("clock-step-backward", step_seconds=-CLOCK_STEP, answers=len(answered_at),
+               last_answer_head_age=None if not answered_at
+               else answered_at[-1] - int(head["timestamp"]),
+               head_age_at_ready=ready_at - int(head["timestamp"]), refusals=dict(refused),
+               latest_after_limit=late, ready_cleared=backward_cleared,
+               recovered_seconds=backward_recovered, after=after_backward)
+        assert process.poll() is None and process.pid == pid
+        assert late == STALE, late
+        assert backward_cleared
+        assert backward_recovered is not None and after_backward == "answer", after_backward
+
+
 def open_file_limit(args, root, resources):
     """RLIMIT_NOFILE set to the steady-state open files plus the shipped HTTP
     connection count. Expected: callers beyond the limit are turned away or
@@ -460,6 +561,7 @@ def main():
     parser.add_argument("--cuts", type=int, default=3, help="seeded abrupt-stop cut points")
     parser.add_argument("--read-interval", type=float, default=1.0,
                         help="seconds between refereed reads while a Beacon fault is held")
+    parser.add_argument("--cc", default="cc", help="C compiler for the wall-clock step library")
     parser.add_argument("--callers", type=int, default=4 * SLOTS,
                         help="concurrent callers under the open-file limit (more than the slots)")
     parser.add_argument("--only", nargs="*", help="run only these checks")
@@ -471,8 +573,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.tmpdir) as temporary:
         root = Path(temporary)
         failures = []
-        for check in (beacon_faults, pause_past_head_age, abrupt_stops, crash_states,
-                      open_file_limit, memory_limit):
+        for check in (beacon_faults, pause_past_head_age, clock_steps, abrupt_stops,
+                      crash_states, open_file_limit, memory_limit):
             if args.only and check.__name__ not in args.only:
                 continue
             directory = root / check.__name__

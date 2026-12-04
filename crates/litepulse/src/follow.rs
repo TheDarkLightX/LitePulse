@@ -17,6 +17,7 @@ use crate::{
     head::{BEACON_DEADLINE, Beacon, BlockSelector, HeadClaim, Header, HeaderError, HeaderWindow},
     peers::PeerPool,
     runtime::Shutdown,
+    status::Acceptance,
 };
 
 // Incumbent follower interval and pass budget in cmd/pulselite/main.go and
@@ -151,6 +152,10 @@ impl Follower {
             })?
         };
         if old != Some(header.hash()) {
+            self.window
+                .write()
+                .map_err(|_| poisoned())?
+                .note_acceptance(Acceptance::now(header.timestamp()));
             eprintln!(
                 "LitePulse accepted head {} 0x{}",
                 header.number(),

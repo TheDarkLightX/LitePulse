@@ -86,7 +86,7 @@ jobs:
           python3.12 -B crates/litepulse/tests/loopback_beacon_host.py \
             --service target/debug/litepulse --peer "$RUNNER_TEMP/litepulse-fixture" \
             --tmpdir "$RUNNER_TEMP" --seed "$STOP_SEED" \
-            --only beacon_faults pause_past_head_age abrupt_stops crash_states open_file_limit
+            --only beacon_faults pause_past_head_age clock_steps abrupt_stops crash_states open_file_limit
       - name: Caller faults
         run: |
           python3.12 -B crates/litepulse/tests/loopback_callers.py \

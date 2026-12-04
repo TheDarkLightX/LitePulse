@@ -9,7 +9,7 @@ to run those checks again, and what they do not cover.
 | Promise | Statement |
 | --- | --- |
 | S1, checked answers | Every successful chain-data answer comes from a value the verification kernel checked against the pinned head's root, or from a checked header, body or receipts commitment. A transport success or an empty peer reply is never an answer. |
-| S2, no stale answers | When the checked head is older than 90 seconds, `latest` and `pending` state reads are refused and readiness is false. Age is checked when the reply is formed and when readiness is read, so a head that ages during a slow exchange is refused too. The 90 seconds come from [Go readiness](../../pulselite/internal/status/status.go#L34). |
+| S2, no stale answers | When the checked head is older than 90 seconds, `latest` and `pending` state reads are refused and readiness is false. Age is checked when the reply is formed and when readiness is read, so a head that ages during a slow exchange is refused too. Age is read from the later of the wall clock and the moment the head was accepted (the later of its timestamp and the wall clock then) plus the monotonic time since, so a wall clock stepped back cannot make a held head look younger. The 90 seconds come from [Go readiness](../../pulselite/internal/status/status.go#L34). |
 | S3, bounded resources | Memory, open files, threads and the data directory stay within their limits under every fault below. Retained stores are charged against the [retained-memory ceiling](README.md#status), connections against `--http.max-connections`, and the data directory against the configured disk limit. Sampled maxima are observations, not lifetime peaks. |
 | P1, recovery | Once a fault clears and an honest peer and a Beacon node with a fresh head are reachable, readiness and a checked answer return on the same process, with no restart. |
 | P2, timely replies | Every accepted request ends with an answer or a typed refusal by its deadline: 25 seconds for chain RPC (the Go service's `RPCEVMTimeout` plus its 5-second handler margin), and the same budget for reading a request body and for writing each reply. A process that is paused or killed cannot reply while it is stopped; that case is reported apart. |
@@ -28,51 +28,60 @@ the absence of a wrong one.
 | seeded | A test that draws a fault schedule from a seed. A test clock decides when each reply arrives, so a seed replays exactly. | `cargo test` (one seed per fault class, and every ordered pair of peer faults); longer runs on schedule |
 | table | Every transition of an exhaustive finite model of the peer lifecycle, checked row by row against the Rust code. | `cargo test` |
 | loopback | Real processes on 127.0.0.1: the service, a Go fixture peer and a fixture Beacon node, with faults applied by the test. Every chain-data answer is compared with the fixture's known value. | on demand, and on schedule |
+| model | A finite model of the behavior, checked over every history of its declared faults: no history breaks the promise, and the service can always get back to a correct answer. | when the behavior changes |
 | open | Not covered; see the last section. | |
 
 ## Faults and their checks
 
+Every row gives zero wrong answers in its checks. **Recovers within** is the
+bound the check enforces, with the value measured on a release build on one
+machine. 25 s is the request deadline of P2. 20 s is two of the loopback
+scripts' 10-second grace periods, and 55 s is their recovery limit: a
+35-second redial allowance plus two grace periods.
+
 ### Peers
 
-| Fault | Behavior | Evidence |
-| --- | --- | --- |
-| Refused connection, silent peer, stall mid-message, close mid-exchange, empty reply, oversize reply | The attempt fails; the next eligible peer gets the rest of the budget. With no peer left, a typed refusal before the deadline. | seeded: `peers::tests::seeded_peer_fault_schedules` |
-| Slow but honest reply | Used, if checked before its attempt deadline. A value checked as the deadline expires is still the answer; no new attempt starts after it. | seeded: same test; unit: `peers::tests::request_model_traces_replay_through_the_exchange_loop`, `peers::tests::no_attempt_starts_once_a_clock_read_reaches_the_deadline` |
-| Invalid proof, proof for another root | Refused by the kernel; never an answer. | seeded: same test; loopback: `bad-admission`, `bad-serving-reply` |
-| A fault on each of two peers at once | The first honest peer answers; with none, a typed refusal (deadline or exhausted). | seeded: every ordered pair of the ten peer faults |
-| All peers disconnect, then return | Readiness clears; requests are refused; readiness and a checked answer return without a restart. | loopback: `all-peers-disconnect`, `all-peers-reconnect`, `all-peers-return` |
-| Peer lifecycle under any sequence of dial, admission, failure and rest events | Each state change matches the model's table. | table: `lifecycle::tests::peer_transitions_match_finite_cases` |
+| Fault | Behavior | Recovers within | Evidence |
+| --- | --- | --- | --- |
+| Refused connection, silent peer, stall mid-message, close mid-exchange, empty reply, oversize reply | The attempt fails; the next eligible peer gets the rest of the budget. With no peer left, a typed refusal before the deadline. | 25 s per request (exactly at the deadline on the test clock; 4.1 s for a mid-exchange timeout on loopback) | seeded: `peers::tests::seeded_peer_fault_schedules` |
+| Slow but honest reply | Used, if checked before its attempt deadline. A value checked as the deadline expires is still the answer; no new attempt starts after it. | 25 s per request | seeded: same test; unit: `peers::tests::request_model_traces_replay_through_the_exchange_loop`, `peers::tests::no_attempt_starts_once_a_clock_read_reaches_the_deadline`; model: the request loop |
+| Invalid proof, proof for another root | Refused by the kernel; never an answer. | 25 s per request | seeded: same test; loopback: `bad-admission`, `bad-serving-reply` |
+| A fault on each of two peers at once | The first honest peer answers; with none, a typed refusal (deadline or exhausted). | 25 s per request | seeded: every ordered pair of the ten peer faults |
+| All peers disconnect, then return | Readiness clears; requests are refused; readiness and a checked answer return without a restart. | 55 s after the peers return (36.1 s and 40.2 s measured) | loopback: `all-peers-disconnect`, `all-peers-reconnect`, `all-peers-return` |
+| Peer lifecycle under any sequence of dial, admission, failure and rest events | Each state change matches the model's table; a silent peer never keeps an honest one from being dialled. | the honest peer is dialled once its turn comes (model) | table: `lifecycle::tests::peer_transitions_match_finite_cases`; model: the dial-slot view |
 
 ### Beacon
 
-| Fault | Behavior | Evidence |
-| --- | --- | --- |
-| Unreachable | The consensus check fails; the head ages out at 90 seconds and `latest` is refused; service returns when Beacon does. | loopback: `beacon-stale`, `beacon-back` |
-| Slow (past the 15-second Beacon deadline), error status, oversize, malformed | The poll fails and readiness reports it; reads answer from the still-fresh checked head, or are refused once it is stale. Readiness returns with a healthy Beacon. | seeded: `head::beacon::tests::seeded_beacon_fault_schedules`; loopback: `beacon-slow`, `beacon-status`, `beacon-oversize`, `beacon-malformed` |
-| Head goes back, head jumps ahead, two heads at one height | A head no peer can serve with a matching header is never adopted. A second head at the same height that a peer does serve may be adopted. Answers stay correct throughout. | loopback: `beacon-head-goes-back`, `beacon-head-jumps-ahead`, `beacon-two-heads-one-height` |
+| Fault | Behavior | Recovers within | Evidence |
+| --- | --- | --- | --- |
+| Unreachable | The consensus check fails; the head ages out at 90 seconds and `latest` is refused; service returns when Beacon does. | refused from head age 91 s; 20 s after Beacon returns (9.9 s measured) | loopback: `beacon-stale`, `beacon-back` |
+| Slow (past the 15-second Beacon deadline), error status, oversize, malformed | The poll fails and readiness reports it; reads answer from the still-fresh checked head, or are refused once it is stale. Readiness returns with a healthy Beacon. | 20 s after Beacon is healthy (2.8 to 5.1 s measured) | seeded: `head::beacon::tests::seeded_beacon_fault_schedules`; loopback: `beacon-slow`, `beacon-status`, `beacon-oversize`, `beacon-malformed` |
+| Head goes back, head jumps ahead, two heads at one height | A head no peer can serve with a matching header is never adopted. A second head at the same height that a peer does serve may be adopted. Answers stay correct throughout. | 20 s (0 to 5.1 s measured) | loopback: `beacon-head-goes-back`, `beacon-head-jumps-ahead`, `beacon-two-heads-one-height` |
 
 ### Host
 
-| Fault | Behavior | Evidence |
-| --- | --- | --- |
-| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. | loopback: `pause-past-head-age` |
-| Abrupt stop (idle, request in flight, seeded points during startup), then restart | The restart on the same data directory reaches readiness and a checked answer. | loopback: `abrupt-stops` (cut points fixed by `--seed`) |
-| Every data-directory state a stop can leave while the node key is written | A start reaches readiness and a checked answer; a published key is kept. A staging file left by a stop stays on disk. | loopback: `crash-states` |
-| Open-file limit just above steady use | No wrong answer, and the service serves afterwards. Callers it cannot accept wait in the listen queue: after a descriptor error the accept loop waits 10 seconds before it tries again, so a caller can time out without a reply. | loopback: `open-file-limit` |
-| Memory limit below steady use | Under half the resident set the service keeps serving correct answers; under half its anonymous memory the kernel stops it before it serves. A restart without the limit on the same directory serves. | loopback: `memory-limit` (needs `systemd-run --user`) |
-| SIGINT or SIGTERM during a request | Listeners stop; active handlers drain for up to ten seconds. | unit (runtime); loopback: `sigterm-in-flight` |
-| Disk limit exceeded at start or at runtime | Startup refuses; at runtime the process exits nonzero. | unit (disk); loopback: `disk-limit-at-start`, `disk-limit-at-runtime` |
+| Fault | Behavior | Recovers within | Evidence |
+| --- | --- | --- | --- |
+| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. | 20 s after a fresh head (10.1 s measured) | loopback: `pause-past-head-age` |
+| Wall clock steps forward by an hour, then is corrected | `latest` is refused as stale and readiness clears while the clock is ahead. | the first read after the correction (under 1 ms measured); if a head was accepted while the clock ran ahead, until the next head is accepted (at most 90.4 s in 100,000 seeded schedules) | unit: `status::tests::a_forward_step_refuses_until_the_clock_is_corrected`, `status::tests::a_head_accepted_while_the_clock_ran_ahead_looks_old_until_the_next_head`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-forward` |
+| Wall clock steps back by an hour while Beacon stalls | The stepped clock calls the held head new, but its age is read from its acceptance plus monotonic time: `latest` is refused and readiness clears once its true age passes 90 seconds (last answer at 90.6 s measured). A head accepted while the clock was already behind is refused once held for 90 seconds. | 20 s after the clock is corrected and a fresh head arrives (7.9 s measured) | unit: `status::tests::a_wall_clock_stepped_back_after_acceptance_cannot_make_the_head_younger`, `status::tests::no_head_looks_fresh_once_held_past_the_age_limit_whatever_the_wall_clock`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-backward`; model: the age reading under one clock step and one stall |
+| Abrupt stop (idle, request in flight, seeded points during startup), then restart | The restart on the same data directory reaches readiness and a checked answer. | 55 s from restart (10.1 to 15.2 s measured) | loopback: `abrupt-stops` (cut points fixed by `--seed`) |
+| Every data-directory state a stop can leave while the node key is written | A start reaches readiness and a checked answer; a published key is kept. A staging file left by a stop stays on disk. | 55 s from start (10.1 to 15.2 s measured) | loopback: `crash-states` |
+| Open-file limit just above steady use | No wrong answer, and the service serves afterwards. Callers it cannot accept wait in the listen queue: after a descriptor error the accept loop waits 10 seconds before it tries again, so a caller can time out without a reply. | 55 s after the burst (served at once measured) | loopback: `open-file-limit` |
+| Memory limit below steady use | Under half the resident set the service keeps serving correct answers; under half its anonymous memory the kernel stops it before it serves. A restart without the limit on the same directory serves. | 55 s from restart | loopback: `memory-limit` (needs `systemd-run --user`) |
+| SIGINT or SIGTERM during a request | Listeners stop; active handlers drain for up to ten seconds. | exits within the 10 s drain (3.9 s measured) | unit (runtime); loopback: `sigterm-in-flight` |
+| Disk limit exceeded at start or at runtime | Startup refuses; at runtime the process exits nonzero. | does not recover by itself: once space is freed or the limit raised, a restart serves (P3) | unit (disk); loopback: `disk-limit-at-start`, `disk-limit-at-runtime` |
 
 ### Callers
 
-| Fault | Behavior | Evidence |
-| --- | --- | --- |
-| Stall inside the request body | `408 Request Timeout` at the body deadline, then the connection closes. | unit: `serve::tests::a_caller_that_stalls_inside_its_body_gets_a_timeout_reply`; loopback: `stalled-bodies-hold-every-slot` |
-| Stop reading replies | The connection is released at the write deadline, for the interim `100 Continue` reply as for every other reply. | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`, `serve::tests::a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
-| Leave mid-body | The connection slot is released at once. | loopback: `departure-mid-body` |
-| Oversize body | `413` without reading the body. | loopback: `oversize-body` |
-| Many callers at once | Each is answered correctly or turned away; the service serves afterwards. | loopback: `burst` |
-| Service paused across a caller's deadline | No reply while paused; `408` after resume. | loopback: `paused-across-the-body-deadline` |
+| Fault | Behavior | Recovers within | Evidence |
+| --- | --- | --- | --- |
+| Stall inside the request body | `408 Request Timeout` at the body deadline, then the connection closes. | 25 s (25.1 s measured), then the slot is free | unit: `serve::tests::a_caller_that_stalls_inside_its_body_gets_a_timeout_reply`; loopback: `stalled-bodies-hold-every-slot` |
+| Stop reading replies | The connection is released at the write deadline, for the interim `100 Continue` reply as for every other reply. | 25 s after the last byte the service accepted (25.5 s measured) | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`, `serve::tests::a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
+| Leave mid-body | The connection slot is released at once. | 10 s (at once measured) | loopback: `departure-mid-body` |
+| Oversize body | `413` without reading the body. | at once | loopback: `oversize-body` |
+| Many callers at once | Each is answered correctly or turned away; the service serves afterwards. With four connection slots, 14 of 128 simultaneous callers were answered and 114 turned away. | 10 s after the burst | loopback: `burst` |
+| Service paused across a caller's deadline | No reply while paused; `408` after resume. | at resume (under 1 ms measured) | loopback: `paused-across-the-body-deadline` |
 
 ## Running the checks again
 
@@ -110,7 +119,9 @@ python3 -B crates/litepulse/tests/loopback_callers.py --service target/debug/lit
 
 Each script prints one JSON line per case and exits nonzero if any case fails.
 `loopback_beacon_host.py --only abrupt_stops --seed N --cuts K` runs K seeded
-stop points; the memory case needs `systemd-run --user`.
+stop points; the memory case needs `systemd-run --user`; the clock case builds
+a small preload library from `tests/fixtures/wall_clock_step.c` with `cc`
+(`--cc` names another compiler).
 
 **Scheduled run.** [`.github/workflows/reliability.yml`](../../.github/workflows/reliability.yml)
 runs the seeded tests with more seeds and the loopback checks once a week, and
@@ -120,8 +131,11 @@ can be started on demand with a chosen seed count.
 
 - **The live network.** No check applies faults to public peers or a public
   Beacon node; all peers and Beacon nodes are local fixtures.
-- **Wall-clock steps.** Deadlines use the monotonic clock, but head age uses
-  wall time; a clock step is not exercised.
+- **A clock that is already wrong when a head is accepted.** If the wall
+  clock is behind when a head is accepted and Beacon then stalls, the head is
+  refused once held for 90 seconds, which is late by the head's age at
+  acceptance (10.4 s measured on loopback). If the clock runs ahead, `latest`
+  is refused until it is corrected.
 - **A full filesystem.** The disk checks use the configured limit, not a
   filesystem that runs out of space.
 - **A stopped process.** No reply can arrive while the service is paused or

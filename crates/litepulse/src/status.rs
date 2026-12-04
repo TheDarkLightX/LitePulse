@@ -33,6 +33,52 @@ pub(crate) fn head_age(now: u64, timestamp: u64) -> i64 {
 pub(crate) fn head_age_is_fresh(age: i64) -> bool {
     age <= MAX_HEAD_AGE
 }
+
+/// When the latest head was accepted: the later of its timestamp and the
+/// wall clock then, in Unix milliseconds, and the monotonic instant. Head ages
+/// are read from no earlier than this plus the monotonic time since, so a wall
+/// clock stepped back after acceptance cannot make the head look younger, and
+/// no head looks fresh for more than `MAX_HEAD_AGE` of monotonic time after it
+/// was accepted, whatever the wall clock says.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Acceptance {
+    unix_ms: u128,
+    at: Instant,
+}
+
+impl Acceptance {
+    pub(crate) fn new(timestamp: u64, wall: SystemTime, at: Instant) -> Self {
+        Self {
+            unix_ms: unix_millis(wall).max(u128::from(timestamp) * 1000),
+            at,
+        }
+    }
+
+    pub(crate) fn now(timestamp: u64) -> Self {
+        Self::new(timestamp, SystemTime::now(), Instant::now())
+    }
+}
+
+/// Unix seconds for head ages at `now`: the wall clock, but no earlier than
+/// the latest head's acceptance plus the monotonic time since.
+pub(crate) fn unix_seconds(acceptance: Option<Acceptance>, wall: SystemTime, now: Instant) -> u64 {
+    let wall = unix_millis(wall);
+    let since = acceptance.map_or(wall, |acceptance| {
+        let held = now.saturating_duration_since(acceptance.at).as_millis();
+        wall.max(acceptance.unix_ms.saturating_add(held))
+    });
+    u64::try_from(since / 1000).unwrap_or(u64::MAX)
+}
+
+/// `unix_seconds` on the system clocks.
+pub(crate) fn unix_now_since(acceptance: Option<Acceptance>) -> u64 {
+    unix_seconds(acceptance, SystemTime::now(), Instant::now())
+}
+
+fn unix_millis(wall: SystemTime) -> u128 {
+    wall.duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis())
+}
 const MAX_HEAD_LAG: u64 = 3;
 const MAX_PROBE_LAG: u64 = 6;
 const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
@@ -339,6 +385,7 @@ impl Status {
         let (chain, current_probe) = follower
             .and_then(|follower| follower.window().read().ok())
             .map_or_else(Default::default, |window| {
+                let unix = unix.max(unix_now_since(window.acceptance()));
                 (
                     ChainStatus::read(&window, unix, usage.head_transactions),
                     probe.filter(|probe| probe.is_current(&window)),
@@ -1183,5 +1230,176 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("pulselite_p2p_peers "))
         );
+    }
+
+    // A wall-clock step larger than any head age, in either direction.
+    const STEP: Duration = Duration::from_secs(3_600);
+    const ACCEPTED_AT: u64 = 1_800_000_000;
+
+    fn wall(unix: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(unix)
+    }
+
+    fn age(acceptance: Option<Acceptance>, wall: SystemTime, now: Instant, timestamp: u64) -> i64 {
+        head_age(unix_seconds(acceptance, wall, now), timestamp)
+    }
+
+    #[test]
+    fn a_wall_clock_stepped_back_after_acceptance_cannot_make_the_head_younger() {
+        let at = Instant::now();
+        // Accepted ten seconds after its timestamp, by a correct clock.
+        let timestamp = ACCEPTED_AT - 10;
+        let acceptance = Acceptance::new(timestamp, wall(ACCEPTED_AT), at);
+        let held = Duration::from_secs(81);
+        let stepped = wall(ACCEPTED_AT) - STEP + held;
+        assert_eq!(age(Some(acceptance), stepped, at + held, timestamp), 91);
+        assert!(!head_age_is_fresh(age(
+            Some(acceptance),
+            stepped,
+            at + held,
+            timestamp
+        )));
+        // The wall clock alone calls the head new.
+        assert!(head_age_is_fresh(age(None, stepped, at + held, timestamp)));
+    }
+
+    #[test]
+    fn no_head_looks_fresh_once_held_past_the_age_limit_whatever_the_wall_clock() {
+        let at = Instant::now();
+        // The wall clock was already behind when the head was accepted.
+        let acceptance = Acceptance::new(ACCEPTED_AT, wall(ACCEPTED_AT) - STEP, at);
+        let limit = Duration::from_secs(MAX_HEAD_AGE.unsigned_abs());
+        let behind = wall(ACCEPTED_AT) - STEP;
+        assert!(head_age_is_fresh(age(
+            Some(acceptance),
+            behind + limit,
+            at + limit,
+            ACCEPTED_AT
+        )));
+        let past = limit + Duration::from_secs(1);
+        assert!(!head_age_is_fresh(age(
+            Some(acceptance),
+            behind + past,
+            at + past,
+            ACCEPTED_AT
+        )));
+    }
+
+    #[test]
+    fn a_forward_step_refuses_until_the_clock_is_corrected() {
+        let at = Instant::now();
+        let timestamp = ACCEPTED_AT - 5;
+        let acceptance = Some(Acceptance::new(timestamp, wall(ACCEPTED_AT), at));
+        let held = Duration::from_secs(10);
+        let ahead = wall(ACCEPTED_AT) + STEP + held;
+        assert!(!head_age_is_fresh(age(
+            acceptance,
+            ahead,
+            at + held,
+            timestamp
+        )));
+        let corrected = wall(ACCEPTED_AT) + held;
+        assert_eq!(age(acceptance, corrected, at + held, timestamp), 15);
+    }
+
+    #[test]
+    fn a_head_accepted_while_the_clock_ran_ahead_looks_old_until_the_next_head() {
+        let at = Instant::now();
+        let timestamp = ACCEPTED_AT - 5;
+        let ahead = Acceptance::new(timestamp, wall(ACCEPTED_AT) + STEP, at);
+        let held = Duration::from_secs(10);
+        let corrected = wall(ACCEPTED_AT) + held;
+        assert!(!head_age_is_fresh(age(
+            Some(ahead),
+            corrected,
+            at + held,
+            timestamp
+        )));
+        // The next head, accepted by the corrected clock, is read from that clock.
+        let next = ACCEPTED_AT + 5;
+        let accepted = Acceptance::new(next, corrected, at + held);
+        assert_eq!(age(Some(accepted), corrected, at + held, next), 5);
+    }
+
+    fn splitmix(state: u64) -> u64 {
+        let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// One wall-clock step while Beacon is stalled, on seeded schedules. The
+    /// four classes: the clock steps back or ahead, after or before the held
+    /// head was accepted. The age is read every second until the head has been
+    /// held past two age limits, with the clock still stepped and corrected.
+    #[test]
+    fn seeded_clock_step_schedules() {
+        let limit = MAX_HEAD_AGE.unsigned_abs();
+        // Steps beyond the age limit, up to an hour either way.
+        let steps = limit + 1..=STEP.as_secs();
+        // A head reaches the follower within one poll and one Beacon exchange of its slot.
+        let latency_limit = (crate::follow::POLL_INTERVAL + crate::head::BEACON_DEADLINE).as_secs();
+        let held_limit = 2 * limit + latency_limit;
+        crate::fault_schedule::cases(4, |seed| {
+            let ahead = seed % 2 == 1;
+            let before_acceptance = (seed / 2) % 2 == 1;
+            let mut state = seed;
+            let mut draw = |range: std::ops::RangeInclusive<u64>| {
+                state = splitmix(state);
+                range.start() + state % (range.end() - range.start() + 1)
+            };
+            let step = Duration::from_secs(draw(steps.clone()));
+            let latency = draw(0..=latency_limit);
+            let timestamp = ACCEPTED_AT - latency;
+            let stepped = |unix: u64| {
+                if ahead {
+                    wall(unix) + step
+                } else {
+                    wall(unix) - step
+                }
+            };
+            let at = Instant::now();
+            let accepted_wall = if before_acceptance {
+                stepped(ACCEPTED_AT)
+            } else {
+                wall(ACCEPTED_AT)
+            };
+            let acceptance = Some(Acceptance::new(timestamp, accepted_wall, at));
+            for held in 0..=held_limit {
+                let now = at + Duration::from_secs(held);
+                let truth = head_age(ACCEPTED_AT + held, timestamp);
+                let read = age(acceptance, stepped(ACCEPTED_AT + held), now, timestamp);
+                let corrected = age(acceptance, wall(ACCEPTED_AT + held), now, timestamp);
+                let context = (seed, step, latency, held, truth, read, corrected);
+                // No head is fresh once held past the limit, whatever the clock.
+                if held > limit {
+                    assert!(
+                        !head_age_is_fresh(read) && !head_age_is_fresh(corrected),
+                        "{context:?}"
+                    );
+                }
+                // A head is never read younger than it was when accepted, plus the time held.
+                assert!(
+                    read >= truth - i64::try_from(latency).unwrap(),
+                    "{context:?}"
+                );
+                if !before_acceptance || ahead {
+                    // A clock right or ahead at acceptance never reads a head younger than it is.
+                    assert!(read >= truth && corrected >= truth, "{context:?}");
+                }
+                if !before_acceptance {
+                    // Right at acceptance: once corrected, the reading is exact.
+                    assert_eq!(corrected, truth, "{context:?}");
+                }
+            }
+            // The next head, accepted by a correct clock, is read exactly.
+            let next = at + Duration::from_secs(held_limit);
+            let arrived = ACCEPTED_AT + held_limit;
+            let accepted = Some(Acceptance::new(arrived - latency, wall(arrived), next));
+            assert_eq!(
+                age(accepted, wall(arrived), next, arrived - latency),
+                i64::try_from(latency).unwrap()
+            );
+        });
     }
 }
