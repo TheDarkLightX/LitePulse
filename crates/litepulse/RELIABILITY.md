@@ -37,7 +37,7 @@ the absence of a wrong one.
 | Fault | Behavior | Evidence |
 | --- | --- | --- |
 | Refused connection, silent peer, stall mid-message, close mid-exchange, empty reply, oversize reply | The attempt fails; the next eligible peer gets the rest of the budget. With no peer left, a typed refusal before the deadline. | seeded: `peers::tests::seeded_peer_fault_schedules` |
-| Slow but honest reply | Used, if checked before its attempt deadline. A value checked as the deadline expires is still the answer; no new attempt starts after it. | seeded: same test; unit: `peers::tests::request_model_traces_replay_through_the_exchange_loop` |
+| Slow but honest reply | Used, if checked before its attempt deadline. A value checked as the deadline expires is still the answer; no new attempt starts after it. | seeded: same test; unit: `peers::tests::request_model_traces_replay_through_the_exchange_loop`, `peers::tests::no_attempt_starts_once_a_clock_read_reaches_the_deadline` |
 | Invalid proof, proof for another root | Refused by the kernel; never an answer. | seeded: same test; loopback: `bad-admission`, `bad-serving-reply` |
 | A fault on each of two peers at once | The first honest peer answers; with none, a typed refusal (deadline or exhausted). | seeded: every ordered pair of the ten peer faults |
 | All peers disconnect, then return | Readiness clears; requests are refused; readiness and a checked answer return without a restart. | loopback: `all-peers-disconnect`, `all-peers-reconnect`, `all-peers-return` |
@@ -68,7 +68,7 @@ the absence of a wrong one.
 | Fault | Behavior | Evidence |
 | --- | --- | --- |
 | Stall inside the request body | `408 Request Timeout` at the body deadline, then the connection closes. | unit: `serve::tests::a_caller_that_stalls_inside_its_body_gets_a_timeout_reply`; loopback: `stalled-bodies-hold-every-slot` |
-| Stop reading replies | The connection is released at the write deadline. | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
+| Stop reading replies | The connection is released at the write deadline, for the interim `100 Continue` reply as for every other reply. | unit: `serve::tests::a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline`, `serve::tests::a_caller_that_stops_reading_before_the_interim_reply_is_released_at_the_write_deadline`; loopback: `slow-readers-hold-every-slot` |
 | Leave mid-body | The connection slot is released at once. | loopback: `departure-mid-body` |
 | Oversize body | `413` without reading the body. | loopback: `oversize-body` |
 | Many callers at once | Each is answered correctly or turned away; the service serves afterwards. | loopback: `burst` |
