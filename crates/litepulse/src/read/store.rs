@@ -1,23 +1,22 @@
-//! Root snapshots of verified accounts and storage words, plus retained bytecode.
-//!
-//! A handler cannot turn a peer reply into a token that the store will admit.
+//! Verified accounts are scoped to state roots. Storage and bytecode share
+//! only the immutable data named by verified account commitments.
 //!
 //! ```compile_fail,E0451
-//! use litepulse_verify::{consensus::Verified, state::Account, trie::Digest};
-//! fn from_peer_reply(root: Digest, account: Option<Account>) -> Verified<Option<Account>> {
-//!     Verified { root, value: account }
+//! use litepulse_verify::consensus::VerifiedStorage;
+//! fn substitute_slot(token: VerifiedStorage) {
+//!     let _ = VerifiedStorage { slot: [0; 32], ..token };
 //! }
 //! ```
 
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use litepulse_verify::{
-    consensus::Verified,
-    state::{Account, Address, Word},
+    consensus::{VerifiedAccount, VerifiedCode, VerifiedStorage},
+    state::{Address, Word},
     trie::Digest,
 };
 
-use super::{CheckedCode, StateCacheUsage};
+use super::{EMPTY_STORAGE_ROOT, StateCacheUsage};
 use crate::{
     CacheUsage,
     retained_index::{
@@ -25,16 +24,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Key {
-    Account(Address),
-    Storage(Address, Word),
-}
-
-enum Value {
-    Account(Arc<Verified<Option<Account>>>),
-    Storage(Arc<Verified<Word>>),
-}
+type StorageKey = (Address, Word, Digest);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum StoreError {
@@ -66,25 +56,9 @@ impl StoreError {
     }
 }
 
-impl Retained for Value {
+impl Retained for Arc<VerifiedAccount> {
     fn bytes(&self) -> usize {
-        match self {
-            Self::Account(_) => arc_backing::<Verified<Option<Account>>>(),
-            Self::Storage(_) => arc_backing::<Verified<Word>>(),
-        }
-    }
-
-    fn uniquely_owned(&mut self) -> bool {
-        match self {
-            Self::Account(value) => Arc::get_mut(value).is_some(),
-            Self::Storage(value) => Arc::get_mut(value).is_some(),
-        }
-    }
-}
-
-impl Retained for Arc<Verified<Vec<u8>>> {
-    fn bytes(&self) -> usize {
-        arc_backing::<Verified<Vec<u8>>>() + self.value().capacity()
+        arc_backing::<VerifiedAccount>()
     }
 
     fn uniquely_owned(&mut self) -> bool {
@@ -92,12 +66,30 @@ impl Retained for Arc<Verified<Vec<u8>>> {
     }
 }
 
-/// The reader supplies the address or slot from its proof request. Each value's
-/// snapshot is selected by the kernel-issued token's root. Lookup takes the
-/// independently resolved request root, including for a request for the latest head.
+impl Retained for Arc<VerifiedStorage> {
+    fn bytes(&self) -> usize {
+        arc_backing::<VerifiedStorage>()
+    }
+
+    fn uniquely_owned(&mut self) -> bool {
+        Arc::get_mut(self).is_some()
+    }
+}
+
+impl Retained for Arc<VerifiedCode<Vec<u8>>> {
+    fn bytes(&self) -> usize {
+        arc_backing::<VerifiedCode<Vec<u8>>>() + self.capacity()
+    }
+
+    fn uniquely_owned(&mut self) -> bool {
+        Arc::get_mut(self).is_some()
+    }
+}
+
 pub(super) struct Store {
-    arena: Arena<Key, Value>,
-    code: Option<CodeCache<Arc<Verified<Vec<u8>>>>>,
+    accounts: Arena<Address, Arc<VerifiedAccount>>,
+    storage: Index<StorageKey, Arc<VerifiedStorage>>,
+    code: Option<CodeCache<Arc<VerifiedCode<Vec<u8>>>>>,
 }
 
 struct CodeCache<T> {
@@ -131,17 +123,18 @@ impl Store {
         code_bytes: Option<NonZeroUsize>,
     ) -> Self {
         Self {
-            arena: Arena::with_cap(max_entries, arena_bytes),
+            accounts: Arena::with_cap(max_entries, arena_bytes),
+            storage: Index::new(),
             code: code_bytes.map(CodeCache::new),
         }
     }
 
     pub(super) fn usage(&mut self) -> StateCacheUsage {
-        self.arena.reap();
+        self.accounts.reap();
         StateCacheUsage {
             arena: CacheUsage {
-                bytes: self.arena.bytes,
-                cap: self.arena.max_bytes,
+                bytes: self.accounts.bytes + self.storage.bytes(),
+                cap: self.accounts.max_bytes,
             },
             code: self.code.as_ref().map(|code| CacheUsage {
                 bytes: code.values.bytes(),
@@ -151,70 +144,94 @@ impl Store {
     }
 
     pub(super) fn new_head(&mut self, root: Digest) {
-        self.arena.new_head(root);
+        self.accounts.new_head(root);
     }
 
     pub(super) fn head(&self) -> Option<Digest> {
-        self.arena.head()
+        self.accounts.head()
     }
 
     pub(super) fn admit_account(
         &mut self,
-        address: Address,
-        account: Arc<Verified<Option<Account>>>,
+        account: Arc<VerifiedAccount>,
     ) -> Result<(), StoreError> {
-        self.arena.admit(
+        self.accounts.admit_with_reserved(
             account.root(),
-            Key::Account(address),
-            Value::Account(account),
+            *account.address(),
+            account,
+            self.storage.len(),
+            self.storage.bytes(),
         )
     }
 
-    pub(super) fn admit_storage(
-        &mut self,
+    pub(super) fn admit_storage(&mut self, value: Arc<VerifiedStorage>) -> Result<(), StoreError> {
+        let Some(commitment) = value
+            .storage_root()
+            .filter(|root| *root != *EMPTY_STORAGE_ROOT)
+        else {
+            // An absent account or empty trie proves that every slot is zero.
+            return Ok(());
+        };
+        let key = (*value.address(), *value.slot(), commitment);
+        if self.storage.get(&key).is_some() {
+            return Ok(());
+        }
+        if self.accounts.entries + self.storage.len() == self.accounts.max_entries.get() {
+            return Err(StoreError::Capacity {
+                limit: self.accounts.max_entries.get(),
+            });
+        }
+        self.accounts.reap();
+        let limit = self
+            .accounts
+            .max_bytes
+            .map_or(usize::MAX, NonZeroUsize::get);
+        self.storage
+            .insert(key, value, limit - self.accounts.bytes)
+            .map_err(|error| StoreError::reserve(error, limit))
+    }
+
+    pub(super) fn account(&self, root: Digest, address: Address) -> Option<Arc<VerifiedAccount>> {
+        self.accounts.get(root, &address).cloned()
+    }
+
+    pub(super) fn storage_for(
+        &self,
+        account: &VerifiedAccount,
+        slot: Word,
+    ) -> Option<Arc<VerifiedStorage>> {
+        let commitment = account.value().as_ref()?.storage_root;
+        self.retained_storage(*account.address(), slot, commitment)
+    }
+
+    fn retained_storage(
+        &self,
         address: Address,
         slot: Word,
-        value: Arc<Verified<Word>>,
-    ) -> Result<(), StoreError> {
-        self.arena.admit(
-            value.root(),
-            Key::Storage(address, slot),
-            Value::Storage(value),
-        )
+        commitment: Digest,
+    ) -> Option<Arc<VerifiedStorage>> {
+        self.storage.get(&(address, slot, commitment)).cloned()
     }
 
-    pub(super) fn account(
-        &self,
-        root: Digest,
-        address: Address,
-    ) -> Option<Arc<Verified<Option<Account>>>> {
-        let Value::Account(account) = self.arena.get(root, &Key::Account(address))? else {
-            return None;
-        };
-        Some(Arc::clone(account))
+    /// A hint to defer the wire request until an account has been checked.
+    pub(super) fn has_prior_storage(&self, address: Address, slot: Word) -> bool {
+        self.storage
+            .contains_by(|key| (key.0, key.1).cmp(&(address, slot)))
     }
 
-    pub(super) fn storage(
-        &self,
-        root: Digest,
-        address: Address,
-        slot: Word,
-    ) -> Option<Arc<Verified<Word>>> {
-        let Value::Storage(value) = self.arena.get(root, &Key::Storage(address, slot))? else {
-            return None;
-        };
-        Some(Arc::clone(value))
-    }
-
-    /// Retrieve a token by the code hash of the current verified account.
-    /// The reader checks whether the token carries the requested state root.
-    pub(super) fn code(&self, hash: Digest) -> Option<Arc<Verified<Vec<u8>>>> {
+    pub(super) fn code(&self, hash: Digest) -> Option<Arc<VerifiedCode<Vec<u8>>>> {
         self.code.as_ref()?.values.get(&hash).cloned()
     }
 
-    /// Share the checked token with the store when its budget admits it.
-    pub(super) fn retain_code(&mut self, code: CheckedCode) -> Arc<Verified<Vec<u8>>> {
-        let CheckedCode { hash, token } = code;
+    /// Share one allocation even when two independently checked requests race.
+    pub(super) fn retain_code(
+        &mut self,
+        token: VerifiedCode<Vec<u8>>,
+    ) -> Arc<VerifiedCode<Vec<u8>>> {
+        let hash = token.code_hash();
+        if let Some(held) = self.code(hash) {
+            return held;
+        }
         let token = Arc::new(token);
         if let Some(cache) = &mut self.code {
             cache.retain(hash, &token);
@@ -229,16 +246,14 @@ impl Store {
         root: Digest,
         address: Address,
     ) -> Option<Digest> {
-        self.arena
+        self.accounts
             .snapshots
             .iter()
             .filter_map(|(prior, snapshot)| {
                 if *prior == root {
                     return None;
                 }
-                let Value::Account(account) = snapshot.get(&Key::Account(address))? else {
-                    return None;
-                };
+                let account = snapshot.get(&address)?;
                 Some((*prior, account.value().as_ref()?.code_hash))
             })
             .min_by_key(|(prior, _)| *prior)
@@ -250,8 +265,9 @@ impl Store {
             })
     }
 
+    /// Drop a root snapshot. Reusable commitments still require a new checked account.
     pub(super) fn evict(&mut self, root: Digest) -> usize {
-        self.arena.evict(root)
+        self.accounts.evict(root)
     }
 }
 
@@ -296,7 +312,19 @@ impl<K: Ord, V: Retained> Arena<K, V> {
             .binary_search_by_key(&root, |(known, _)| *known)
     }
 
+    #[cfg(test)]
     fn admit(&mut self, root: Digest, key: K, value: V) -> Result<(), StoreError> {
+        self.admit_with_reserved(root, key, value, 0, 0)
+    }
+
+    fn admit_with_reserved(
+        &mut self,
+        root: Digest,
+        key: K,
+        value: V,
+        reserved_entries: usize,
+        reserved_bytes: usize,
+    ) -> Result<(), StoreError> {
         self.reap();
         let root_index = self.root_index(root);
         if let Ok(index) = root_index {
@@ -312,13 +340,13 @@ impl<K: Ord, V: Retained> Arena<K, V> {
                 return Ok(());
             }
         }
-        if self.entries == self.max_entries.get() {
+        if self.entries + reserved_entries == self.max_entries.get() {
             return Err(StoreError::Capacity {
                 limit: self.max_entries.get(),
             });
         }
         let limit = self.max_bytes.map_or(usize::MAX, NonZeroUsize::get);
-        let remaining = limit - self.bytes;
+        let remaining = limit - self.bytes - reserved_bytes;
         match root_index {
             Ok(index) => {
                 let snapshot = &mut self.snapshots[index].1;

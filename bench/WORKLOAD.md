@@ -66,11 +66,11 @@ Cold is each first explicit sampled read of the cohort on a fresh measured
 service. Warm repeats the same requests at the same parameters in the same
 order. Shared trie paths, EVM dependencies, readiness checks, and autonomous
 body/receipt following can populate cache entries. Use the operational
-trace to measure actual cache behavior. A head-change balance read for each
-replicate uses that replicate's warm balance key. The driver primes the key
-at a common current head, waits for its immediate canonical successor, and
-times the first workload read of that key at the new block. The prime and
-head controls are separate from timed phase rows.
+trace to measure actual cache behavior. The head-change phase uses each
+replicate's warm balance, storage and code keys. For each case the driver
+primes the key at a common current head, waits for its immediate canonical
+successor, and times the first workload read of that key at the new block.
+The prime and head controls are separate from timed phase rows.
 
 All samples are read-only. The workload does not submit transactions,
 request archive data, or alter service peer limits.

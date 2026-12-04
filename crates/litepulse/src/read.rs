@@ -2,6 +2,8 @@
 
 mod group;
 mod proof;
+#[cfg(test)]
+mod reuse_tests;
 
 pub(crate) use group::Witness;
 mod store;
@@ -9,12 +11,12 @@ mod store;
 use std::{
     fmt,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
 use litepulse_verify::{
-    consensus::{TrustedRoot, Verified},
+    consensus::{TrustedRoot, Verified, VerifiedAccount, VerifiedStorage},
     state::{Account, Address, Word},
     trie::{Digest, EMPTY_TRIE, Hasher},
 };
@@ -37,6 +39,8 @@ impl Hasher for Keccak {
 // origin and limit name the same key; proofs and leaf encodings can be larger.
 // See pulselite/internal/p2pnet/node.go, account and storage range queries.
 const ONE_KEY: u64 = 1;
+
+static EMPTY_STORAGE_ROOT: LazyLock<Digest> = LazyLock::new(|| Keccak.hash(EMPTY_TRIE));
 // SNAP's soft response-byte limit, cited by the protocol wire client and
 // implemented by the serving side's snap handler.
 const CODE_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
@@ -99,9 +103,8 @@ impl From<PoolError<ReplyError>> for Error {
 
 /// A state read from one verified root. Absence is an admitted account proof.
 enum CodeValue<'a> {
-    Absent(&'a Verified<Option<Account>>),
+    Absent(&'a VerifiedAccount),
     Borrowed(Verified<&'a [u8]>),
-    Owned(&'a Verified<Vec<u8>>),
 }
 
 pub struct Code<'a>(CodeValue<'a>);
@@ -111,7 +114,6 @@ impl Code<'_> {
         match &self.0 {
             CodeValue::Absent(account) => account.root(),
             CodeValue::Borrowed(code) => code.root(),
-            CodeValue::Owned(code) => code.root(),
         }
     }
 
@@ -119,29 +121,7 @@ impl Code<'_> {
         match &self.0 {
             CodeValue::Absent(_) => &[],
             CodeValue::Borrowed(code) => code.value(),
-            CodeValue::Owned(code) => code.value().as_slice(),
         }
-    }
-}
-
-/// The digest used by the store is taken from the account used to verify the code.
-struct CheckedCode {
-    hash: Digest,
-    token: Verified<Vec<u8>>,
-}
-
-impl CheckedCode {
-    fn verify(
-        root: &TrustedRoot<Keccak>,
-        account: &Verified<Option<Account>>,
-        bytes: &[u8],
-    ) -> Result<Self, ReplyError> {
-        let fields = account.value().as_ref().ok_or(ReplyError::Shape)?;
-        let token = proof::code(root, account, bytes)?.into_owned();
-        Ok(Self {
-            hash: fields.code_hash,
-            token,
-        })
     }
 }
 
@@ -153,9 +133,9 @@ impl CheckedCode {
 /// let result = StateValue::Storage(&peer_bytes);
 /// ```
 pub enum StateValue<'a> {
-    Balance(&'a Verified<Option<Account>>),
-    Nonce(&'a Verified<Option<Account>>),
-    Storage(&'a Verified<Word>),
+    Balance(&'a VerifiedAccount),
+    Nonce(&'a VerifiedAccount),
+    Storage(&'a VerifiedStorage),
     Code(Code<'a>),
 }
 
@@ -197,7 +177,7 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Retain root-scoped account and storage values up to the requested entry count.
+    /// Retain checked accounts and storage commitments up to the requested entry count.
     pub fn new(max_values: NonZeroUsize) -> Self {
         Self {
             cache: Mutex::new(Store::new(max_values, None)),
@@ -265,11 +245,11 @@ impl Reader {
         address: Address,
         deadline: Instant,
         counts: &mut WaveCounts,
-    ) -> Result<Arc<Verified<Option<Account>>>, Error> {
+    ) -> Result<Arc<VerifiedAccount>, Error> {
         if let Some(account) = self.cached_account(root, address)? {
             return Ok(account);
         }
-        let account = peers.snap_verified(
+        let account = peers.snap_verified_account(
             &[account_request(root, address)],
             deadline,
             counts,
@@ -280,7 +260,7 @@ impl Reader {
                 Ok(proof::account(root, &address, reply)?)
             },
         )?;
-        self.remember_account(address, account)
+        self.remember_account(account)
     }
 
     pub fn storage(
@@ -291,36 +271,71 @@ impl Reader {
         slot: Word,
         deadline: Instant,
         counts: &mut WaveCounts,
-    ) -> Result<Arc<Verified<Word>>, Error> {
-        let (cached, account) = {
+    ) -> Result<Arc<VerifiedStorage>, Error> {
+        let (account, held, prior_storage) = {
             let cache = self.cache.lock().map_err(|_| Error::CacheUnavailable)?;
-            (
-                cache.storage(root.digest(), address, slot),
-                cache.account(root.digest(), address),
-            )
+            let account = cache.account(root.digest(), address);
+            let held = account
+                .as_ref()
+                .and_then(|account| cache.storage_for(account, slot));
+            let prior_storage = account.is_none() && cache.has_prior_storage(address, slot);
+            (account, held, prior_storage)
         };
-        if let Some(cached) = cached {
-            return Ok(cached);
-        }
-        let key = Keccak.hash(&slot);
-        let request = storage_request(root, address, &key);
-        let value = if let Some(account) = account {
-            if account
-                .value()
-                .is_none_or(|value| value.storage_root == Keccak.hash(EMPTY_TRIE))
-            {
-                proof::storage(root, &account, &slot, None)?
-            } else {
-                peers.snap(&[request], deadline, counts, |replies| {
+
+        let value = if account.is_some() || prior_storage {
+            let (account, held) = match account {
+                Some(account) => (account, held),
+                None => {
+                    let account = peers.snap(
+                        &[account_request(root, address)],
+                        deadline,
+                        counts,
+                        |replies| {
+                            let [reply] = replies else {
+                                return Err(ReplyError::Shape);
+                            };
+                            Ok(proof::account(root, &address, reply)?)
+                        },
+                    )?;
+                    let account = self.remember_account(account)?;
+                    let held = self
+                        .cache
+                        .lock()
+                        .map_err(|_| Error::CacheUnavailable)?
+                        .storage_for(&account, slot);
+                    (account, held)
+                }
+            };
+            if let Some(value) = local_storage(root, &address, &account, &slot, held)? {
+                return Ok(value);
+            }
+
+            let key = Keccak.hash(&slot);
+            peers.snap(
+                &[storage_request(root, address, &key)],
+                deadline,
+                counts,
+                |replies| {
                     let [reply] = replies else {
                         return Err(ReplyError::Shape);
                     };
-                    Ok(proof::storage(root, &account, &slot, Some(reply))?)
-                })?
-            }
+                    Ok(proof::storage(
+                        root,
+                        &address,
+                        &account,
+                        &slot,
+                        Some(reply),
+                    )?)
+                },
+            )?
         } else {
+            // Keep cold reads in a single wave when there is nothing to reuse.
+            let key = Keccak.hash(&slot);
             let (account, storage) = peers.snap(
-                &[account_request(root, address), request],
+                &[
+                    account_request(root, address),
+                    storage_request(root, address, &key),
+                ],
                 deadline,
                 counts,
                 |replies| {
@@ -328,11 +343,11 @@ impl Reader {
                         return Err(ReplyError::Shape);
                     };
                     let account = proof::account(root, &address, account)?;
-                    let storage = proof::storage(root, &account, &slot, Some(storage))?;
+                    let storage = proof::storage(root, &address, &account, &slot, Some(storage))?;
                     Ok((account, storage))
                 },
             )?;
-            self.remember_account(address, account)?;
+            self.remember_account(account)?;
             storage
         };
         let value = Arc::new(value);
@@ -341,12 +356,11 @@ impl Reader {
             .cache
             .lock()
             .map_err(|_| Error::CacheUnavailable)?
-            .admit_storage(address, slot, Arc::clone(&value));
+            .admit_storage(Arc::clone(&value));
         Ok(value)
     }
 
-    /// Borrow a checked code value for immediate use. Reuse an owned token at
-    /// its root, or recheck its bytecode against the requested root's account.
+    /// Borrow bytecode after checking that the destination account commits to it.
     pub fn with_code<T>(
         &self,
         peers: &PeerPool,
@@ -378,11 +392,13 @@ impl Reader {
                 };
                 let account = proof::account(root, &address, reply)?;
                 let code = predicted_code_bytes(account.value().as_ref(), prediction, code)?
-                    .map(|bytes| CheckedCode::verify(root, &account, bytes))
+                    .map(|bytes| {
+                        proof::code(root, &address, &account, bytes).map(|code| code.into_owned())
+                    })
                     .transpose()?;
                 Ok((account, code))
             })?;
-            (self.remember_account(address, account)?, code)
+            (self.remember_account(account)?, code)
         };
         let Some(fields) = account.value() else {
             return Ok(consume(Code(CodeValue::Absent(&account))));
@@ -397,23 +413,24 @@ impl Reader {
                 .map_err(|_| Error::CacheUnavailable)?
                 .code(hash);
             if let Some(code) = cached.as_deref() {
-                let code = if code.root() == root.digest() && code.root() == account.root() {
-                    CodeValue::Owned(code)
-                } else {
-                    CodeValue::Borrowed(proof::code(root, &account, code.value())?)
-                };
-                return Ok(consume(Code(code)));
+                let bound = root
+                    .reuse_code(&address, &account, code)
+                    .map_err(proof::Error::Kernel)?;
+                return Ok(consume(Code(CodeValue::Borrowed(bound))));
             }
             if hash == Keccak.hash(&[]) {
-                let code = proof::code(root, &account, &[])?;
-                return Ok(consume(Code(CodeValue::Borrowed(code))));
+                let code = proof::code(root, &address, &account, &[])?;
+                let bound = root
+                    .reuse_code(&address, &account, &code)
+                    .map_err(proof::Error::Kernel)?;
+                return Ok(consume(Code(CodeValue::Borrowed(bound))));
             }
             peers.snap(&[code_request(hash, 0)], deadline, counts, |replies| {
                 let [reply] = replies else {
                     return Err(ReplyError::Shape);
                 };
                 let bytes = code_bytes(reply)?.ok_or(ReplyError::MissingCode)?;
-                CheckedCode::verify(root, &account, bytes)
+                Ok(proof::code(root, &address, &account, bytes)?.into_owned())
             })?
         };
         let code = self
@@ -421,14 +438,17 @@ impl Reader {
             .lock()
             .map_err(|_| Error::CacheUnavailable)?
             .retain_code(code);
-        Ok(consume(Code(CodeValue::Owned(&code))))
+        let bound = root
+            .reuse_code(&address, &account, &*code)
+            .map_err(proof::Error::Kernel)?;
+        Ok(consume(Code(CodeValue::Borrowed(bound))))
     }
 
     fn cached_account(
         &self,
         root: &TrustedRoot<Keccak>,
         address: Address,
-    ) -> Result<Option<Arc<Verified<Option<Account>>>>, Error> {
+    ) -> Result<Option<Arc<VerifiedAccount>>, Error> {
         Ok(self
             .cache
             .lock()
@@ -436,19 +456,43 @@ impl Reader {
             .account(root.digest(), address))
     }
 
-    fn remember_account(
-        &self,
-        address: Address,
-        account: Verified<Option<Account>>,
-    ) -> Result<Arc<Verified<Option<Account>>>, Error> {
+    fn remember_account(&self, account: VerifiedAccount) -> Result<Arc<VerifiedAccount>, Error> {
         let account = Arc::new(account);
         let _ = self
             .cache
             .lock()
             .map_err(|_| Error::CacheUnavailable)?
-            .admit_account(address, Arc::clone(&account));
+            .admit_account(Arc::clone(&account));
         Ok(account)
     }
+}
+
+fn local_storage(
+    root: &TrustedRoot<Keccak>,
+    address: &Address,
+    account: &VerifiedAccount,
+    slot: &Word,
+    held: Option<Arc<VerifiedStorage>>,
+) -> Result<Option<Arc<VerifiedStorage>>, proof::Error> {
+    if let Some(held) = held {
+        let value = root
+            .reuse_storage(address, account, slot, &held)
+            .map_err(proof::Error::Kernel)?;
+        return Ok(Some(if held.root() == root.digest() {
+            held
+        } else {
+            Arc::new(value)
+        }));
+    }
+    if account
+        .value()
+        .is_none_or(|fields| fields.storage_root == *EMPTY_STORAGE_ROOT)
+    {
+        return Ok(Some(Arc::new(proof::storage(
+            root, address, account, slot, None,
+        )?)));
+    }
+    Ok(None)
 }
 
 fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {

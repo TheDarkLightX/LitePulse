@@ -1,5 +1,7 @@
 mod allocations;
 pub(crate) mod envelope;
+#[cfg(test)]
+mod reuse_fixture;
 
 use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
