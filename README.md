@@ -29,14 +29,15 @@ Two things live in this repository:
 1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with request tracing
    and a fixed-peer profile added for measurements (both off unless enabled) and additional tests. To run it, see
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
-2. **A Rust implementation in `crates/` is under construction.** The aim is the same service, with the same
-   answers and the same verification, in a much smaller program that is at least twice as fast, measured
-   against the Go service on one machine with the same peers. **No speed claim is made yet.** The Rust service
-   follows the head named by the consensus client and answers from data it has checked: balances, nonces,
-   storage, code, contract calls and gas estimates at recent blocks, and block, transaction, receipt, log and
-   fee queries. It checks a transaction you submit against the sender's verified account but does not relay
-   it yet, and it needs a file of serving peers because its own peer finding is not connected yet. So it
-   cannot replace the Go service yet. What is here so far:
+2. **A Rust implementation in `crates/` is in testing before its first release.** The aim is the same
+   service, with the same answers and the same verification, in a much smaller and faster program, measured
+   against the Go service on one machine with the same peers. **No speed claim is made yet:** the comparison
+   runs under a rule fixed before the runs, and its numbers will appear here with the method and the raw data.
+   The Rust service follows the head named by the consensus client, finds and checks its own peers, and answers
+   from data it has checked: balances, nonces, storage, code, contract calls and gas estimates at recent
+   blocks, and block, transaction, receipt, log and fee queries. It checks a transaction you submit against the
+   sender's verified account but does not relay it yet, so it cannot replace the Go service for sending
+   transactions yet. What is here so far:
 
 | Crate | What it is |
 |---|---|
@@ -47,8 +48,8 @@ Two things live in this repository:
 | [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
 | [`litepulse-netprobe`](crates/litepulse-netprobe), [`litepulse-exec-probe`](crates/litepulse-exec-probe), [`litepulse-cache-probe`](crates/litepulse-cache-probe), [`litepulse-serve-probe`](crates/litepulse-serve-probe) | Measurement probes behind the design choices: request shapes against live peers, EVM execution compared with the Go implementation, cache layouts, and HTTP serving. |
 
-Comparisons with the Go service will be published here, with the method and the raw data, once the Rust
-service can be measured end to end.
+Comparisons with the Go service will be published here, with the method and the raw data, once the paired
+comparison is complete.
 
 ## Building and testing the Rust crates
 
