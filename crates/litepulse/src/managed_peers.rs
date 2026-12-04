@@ -31,6 +31,7 @@ use litepulse_wire::{
 use crate::{
     disk::DiskGuard,
     follow::Follower,
+    peers::{MAX_REMEMBERED_PEERS, PEER_REDIAL_DELAY},
     runtime::{SHUTDOWN_GRACE, Shutdown},
 };
 
@@ -39,10 +40,6 @@ use crate::{
 const HOLD: usize = 2;
 pub const DEFAULT_ORDER: Order = Order::SignedFirst(Widen::Idle(RANGE_TIMEOUT));
 
-// The incumbent's vendor p2p/dial.go:43 keeps each identity in dial history
-// for 35 s. Allow a rolling outbound cohort per history interval. The wire
-// outbound cap comes from the incumbent's 50/3 default (server.go:551–552).
-const DIAL_HISTORY: Duration = Duration::from_secs(35);
 // Maximum discovery table size from the incumbent's vendor
 // p2p/discover/table.go:43–49. Each discovery pass queries an identity once.
 const DISCOVERY_NODES: NonZeroUsize = nonzero((size_of::<Hash>() * 8 / 15) * 16);
@@ -54,9 +51,8 @@ const DISCOVERY_PASS: Duration = Duration::from_secs(30 * 60);
 const MANAGER_TICK: Duration = Duration::from_millis(50);
 // The outer deadline makes connection, proof, and worker join fit the shutdown grace.
 const CONNECT_WINDOW: Duration = SHUTDOWN_GRACE.saturating_sub(RANGE_TIMEOUT);
-// The incumbent's persisted good-peer cap and discv4 table seed age.
-// See internal/p2pnet/goodpeers.go:14 and vendor p2p/discover/table.go:55–57.
-const REMEMBERED_PEERS: NonZeroUsize = nonzero(16);
+const REMEMBERED_PEERS: NonZeroUsize = nonzero(MAX_REMEMBERED_PEERS);
+// The incumbent's discv4 table seed age (vendor p2p/discover/table.go:55–57).
 const REMEMBERED_AGE: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 const SNAPSHOT_BYTES: usize = REMEMBERED_PEERS.get() * REMEMBERED_RECORD_BYTES;
 const LEGACY_PEERS: &str = "good-peers.txt";
@@ -93,8 +89,8 @@ impl Config {
             attempts: NonZeroUsize::MAX,
             attempts_per_identity: NonZeroU32::MAX,
             connect_timeout: CONNECT_WINDOW,
-            retry_delay: DIAL_HISTORY,
-            refusal_delay: DIAL_HISTORY,
+            retry_delay: PEER_REDIAL_DELAY,
+            refusal_delay: PEER_REDIAL_DELAY,
         }
     }
 
@@ -182,15 +178,16 @@ pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::R
                 if finished && let Some(worker) = pass.take() {
                     worker.finish()?;
                     pool.discovery_exhausted();
-                    next_discovery = now + DIAL_HISTORY;
+                    next_discovery = now + PEER_REDIAL_DELAY;
                 }
             } else if need_discovery && now >= next_discovery {
                 pool.start_discovery(now);
                 pass = Some(DiscoveryPass::start(config.key.clone(), probe, now)?);
             }
+            // Allow a rolling outbound cohort per incumbent dial-history interval.
             while dial_times
                 .front()
-                .is_some_and(|at| now.duration_since(*at) >= DIAL_HISTORY)
+                .is_some_and(|at| now.duration_since(*at) >= PEER_REDIAL_DELAY)
             {
                 dial_times.pop_front();
             }

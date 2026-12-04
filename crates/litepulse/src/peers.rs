@@ -40,7 +40,7 @@ use crate::{
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // go-pulse p2p/dial.go:43 retains dial history for 35 s, beyond the
 // inbound throttle in p2p/server.go:53.
-const PEER_REDIAL_DELAY: Duration = Duration::from_secs(35);
+pub(crate) const PEER_REDIAL_DELAY: Duration = Duration::from_secs(35);
 // go-pulse SNAP handler softResponseLimit and maxCodeLookups. The wire
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -48,7 +48,7 @@ const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
 // pulselite/internal/p2pnet/node.go:1243–1255 caps successful writes at eight.
 const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
-const MAX_REMEMBERED_PEERS: usize = 16;
+pub(crate) const MAX_REMEMBERED_PEERS: usize = 16;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
 // address, and optionally the 16-bit discovery port. Bound even an IPv6
 // address with a numeric interface index, embedded IPv4 and a CRLF ending.

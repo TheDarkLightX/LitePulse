@@ -144,7 +144,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
-| Process restarts | The verified peer book supplies dial hints. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
+| Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
 | SIGINT or SIGTERM during a request | Listeners stop accepting new work and active handlers can drain for up to ten seconds. | Runtime tests and loopback SIGTERM |
 | Configured disk limit is exceeded | Startup refuses an already-over-limit directory. Runtime charges prospective writes and checks filesystem usage every minute. Actual over-limit usage causes a nonzero exit. | Disk unit tests and loopback cap fixture |
 
