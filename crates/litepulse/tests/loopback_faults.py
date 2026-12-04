@@ -125,32 +125,36 @@ def serve_beacon(head):
             thread.join()
 
 
-def peer(stack, binary, root, identity, timestamp, port=0):
+def peer(stack, binary, root, identity, timestamp, port=0, transactions=None):
     mode_file = root / f"mode-{identity}"
     if not mode_file.exists():
         mode_file.write_text("good")
     diagnostics = stack.enter_context((root / f"peer-{identity}.log").open("a"))
+    recording = () if transactions is None else ("--transactions-file", transactions)
     process = stack.enter_context(subprocess.Popen(
         [binary, "--mode-file", mode_file, "--port", str(port),
-         "--timestamp", str(timestamp), "--identity", str(identity)],
+         "--timestamp", str(timestamp), "--identity", str(identity), *recording],
         stdout=subprocess.PIPE, stderr=diagnostics, text=True,
     ))
     stack.callback(stop, process)
     url = process.stdout.readline().strip()
     assert url.startswith("enode://") and "@127.0.0.1:" in url, url
-    return process, mode_file, url, json.loads(process.stdout.readline())
+    head = json.loads(process.stdout.readline())
+    if transactions is None:
+        return process, mode_file, url, head
+    return process, mode_file, url, head, json.loads(process.stdout.readline())
 
 
-def service(stack, binary, root, beacon, fixed, *flags):
+def service(stack, binary, root, beacon, fixed, *flags, instance=""):
     if fixed is not None:
         peers = root / "configured-peers"
         peers.write_text("".join(url + "\n" for url in fixed))
         flags = ("--peers", peers, "--no-discovery", *flags)
-    log = root / "service.log"
+    log = root / f"service{instance}.log"
     diagnostics = stack.enter_context(log.open("w"))
     process = stack.enter_context(subprocess.Popen(
         [binary, "--beacon", beacon.url, "--listen", "127.0.0.1:0",
-         "--datadir", root / "data", *flags],
+         "--datadir", root / f"data{instance}", *flags],
         cwd=root, stdout=diagnostics, stderr=diagnostics,
     ))
     stack.callback(stop, process)
@@ -299,6 +303,45 @@ def verify_beacon(args, root):
         record("beacon-back", seconds=time.monotonic() - start)
 
 
+def send(url, raw):
+    return request(url, {"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]})[1]
+
+
+def refused(reply, message):
+    error = reply.get("error", {})
+    assert error.get("code") == -32000 and message in error.get("message", ""), reply
+    return reply
+
+
+def verify_relay(args, root):
+    received = root / "received-transactions"
+    with contextlib.ExitStack() as fixture:
+        _, _, endpoint, head, signed = peer(fixture, args.peer, root, 8, int(time.time()), transactions=received)
+        beacon = fixture.enter_context(serve_beacon(head))
+        # The fixture admits one peer, so the two services meet it in turn, and
+        # one session's messages are read in order before the next session.
+        with contextlib.ExitStack() as off:
+            process, url, _ = service(off, args.service, root, beacon, [endpoint], "--no-transaction-relay",
+                                      instance="-relay-off")
+            until(lambda: available(url).get("ready"))
+            switched_off = refused(send(url, signed["free"]), "transaction propagation not available")
+            refused(send(url, signed["unfunded"]), "insufficient funds")
+            stop(process)
+        record("relay-off", result=switched_off)
+        with contextlib.ExitStack() as on:
+            _, url, _ = service(on, args.service, root, beacon, [endpoint], instance="-relay-on")
+            until(lambda: available(url).get("ready"))
+            # This session opened after the first one ended and was read out.
+            assert not received.exists(), received.read_text()
+            unfunded = refused(send(url, signed["unfunded"]), "insufficient funds")
+            relayed = send(url, signed["free"])
+            assert relayed.get("result") == signed["free_hash"].lower(), relayed
+            # Nothing was sent before the relayed transaction, on either session.
+            lines = until(lambda: received.exists() and received.read_text().split())
+            assert lines == [signed["free"][2:]], lines
+        record("relay-on", refused=unfunded, result=relayed, received=len(lines))
+
+
 def verify_disk_at_start(args, root):
     with serve_beacon({}) as beacon:
         datadir = root / "data"
@@ -339,7 +382,7 @@ def main():
         root = Path(temporary)
         failures = []
         for check in (verify_recovery, verify_disconnect, verify_bad_exchange, verify_beacon,
-                      verify_disk_at_start, verify_disk_at_runtime):
+                      verify_relay, verify_disk_at_start, verify_disk_at_runtime):
             directory = root / check.__name__
             directory.mkdir()
             if check == verify_disk_at_start:

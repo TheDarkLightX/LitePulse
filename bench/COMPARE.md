@@ -75,7 +75,8 @@ targets recomputed from the rows it describes. If a tested resource profile
 needs overriding, record the chosen Go and Rust settings in the run command.
 
 `attach` accepts `--upstream URL --candidate URL` instead of service binaries,
-Beacon, peers and service CPU sets. It neither starts nor stops those services.
+Beacon, peers and service CPU sets. It neither starts nor stops those services;
+start an attached Rust service with `--no-transaction-relay`.
 Use the same sampling options or repeat `--workload FILE` to run one already
 frozen workload per cohort. Optionally pass `--upstream-ready URL` and
 `--candidate-ready URL` for HTTP 200 readiness checks. Attach mode measures
@@ -83,7 +84,9 @@ where the driver runs and has no process resource samples from either service.
 
 ## What happens
 
-The Go arm starts in read-only fixed-peer mode with fresh data. The relay starts
+The Go arm starts in read-only fixed-peer mode with fresh data; that mode never
+broadcasts a transaction. The Rust arm starts with `--no-transaction-relay`, so
+neither arm sends anything to the network. The relay starts
 once the Engine listener is known. The Rust arm starts at least 35 seconds after
 the Go listeners are observed. The vendored server throttles repeated inbound
 attempts from an Internet address for 30 seconds, and its dialer remembers a

@@ -54,7 +54,8 @@ RUST_LISTENER = re.compile(r"^LitePulse listening on (127\.0\.0\.1:[1-9][0-9]*)"
 GO_RESERVED = {"mode", "beacon", "datadir", "upstream", "p2p.bootnodes", "p2p.fixed-peers",
                "p2p.nat", "rpc.addr", "rpc.port", "authrpc.addr", "authrpc.port",
                "authrpc.jwtsecret", "metrics.addr", "log.level"}
-RUST_RESERVED = {"beacon", "listen", "peers", "datadir", "authrpc.listen", "authrpc.jwtsecret", "help"}
+RUST_RESERVED = {"beacon", "listen", "peers", "datadir", "authrpc.listen", "authrpc.jwtsecret", "help",
+                 "no-transaction-relay"}
 SHARED_LIMITS = {"state.window", "headers.window", "logs.window", "blocks.window", "disk.limit", "disk.total-limit"}
 
 
@@ -498,7 +499,8 @@ class Comparison:
             while time.monotonic() < until:
                 self.guard()
                 time.sleep(max(0.0, min(POLL_SECONDS, until - time.monotonic())))
-        rust = [args.rust, "--listen", "127.0.0.1:0"]
+        # A measurement run never sends a transaction to the network.
+        rust = [args.rust, "--listen", "127.0.0.1:0", "--no-transaction-relay"]
         # A fresh Rust data directory also refuses an empty peer file.
         if peers:
             rust += ["--beacon", args.beacon, "--peers", peer_copy, "--no-discovery", "--datadir", self.private / "candidate"]

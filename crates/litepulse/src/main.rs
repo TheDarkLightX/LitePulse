@@ -30,6 +30,7 @@ use litepulse::{
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
     status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
+    submit::Relay,
 };
 
 mod settings;
@@ -40,6 +41,7 @@ const USAGE: &str = "usage: litepulse [--beacon URL] [OPTIONS], see --help";
 
 struct Settings {
     address: SocketAddr,
+    relay: Relay,
     source: Option<(Source, managed_peers::Config)>,
     http_connections: NonZeroUsize,
     engine: Option<(SocketAddr, JwtSecret, NonZeroUsize)>,
@@ -57,6 +59,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let flags = settings::Flags::new();
     let mut args = env::args_os().skip(1);
     let mut network = Network::DEFAULT;
+    let mut relay = Relay::default();
     let mut address = settings::LISTEN;
     let mut beacon = None;
     let mut response_bytes = settings::BEACON_BYTES;
@@ -81,6 +84,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         }
         if matches!(flag, Flag::NoDiscovery) {
             discovery = false;
+            continue;
+        }
+        if matches!(flag, Flag::NoTransactionRelay) {
+            relay = Relay::Off;
             continue;
         }
         let value = args.next().ok_or(USAGE)?;
@@ -169,6 +176,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .transpose()?;
     Ok(Some(Settings {
         address,
+        relay,
         source,
         engine,
         cache,
@@ -481,10 +489,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     let shutdown = server.shutdown_handle();
     let _signals = shutdown.install_signals()?;
-    let rpc = Arc::new(match settings.cache {
-        Some(cache) => Rpc::with_cache_limits(cache)?,
-        None => Rpc::default(),
-    });
+    let rpc = Arc::new(
+        match settings.cache {
+            Some(cache) => Rpc::with_cache_limits(cache)?,
+            None => Rpc::default(),
+        }
+        .with_relay(settings.relay),
+    );
     let (source, peer_config) = match settings.source {
         Some((source, config)) => (Some(Arc::new(source)), Some(config)),
         None => (None, None),

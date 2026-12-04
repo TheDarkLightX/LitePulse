@@ -54,6 +54,7 @@ pub(super) enum Flag {
     BeaconBytes,
     Peers,
     NoDiscovery,
+    NoTransactionRelay,
     DataDir,
     HeadersWindow,
     LogsWindow,
@@ -151,6 +152,13 @@ fn rows() -> Vec<Row> {
             "switch",
             "off".into(),
             "Discover PulseChain peers by default.",
+        ),
+        row(
+            NoTransactionRelay,
+            "--no-transaction-relay",
+            "switch",
+            "off".into(),
+            "Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off.",
         ),
         row(
             DataDir,

@@ -45,8 +45,9 @@ pub(crate) const PEER_REDIAL_DELAY: Duration = Duration::from_secs(35);
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
-// pulselite/internal/p2pnet/node.go:1243–1255 caps successful writes at eight.
-const MAX_TRANSACTION_RECIPIENTS: usize = 8;
+// The Go service's BroadcastTx stops after eight successful writes
+// (pulselite/internal/p2pnet/node.go:1288–1302).
+pub(crate) const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
 pub(crate) const MAX_REMEMBERED_PEERS: usize = 16;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
@@ -159,13 +160,23 @@ impl fmt::Display for PersistenceError {
 
 impl std::error::Error for PersistenceError {}
 
+/// Why no peer took a complete Transactions frame.
 #[derive(Debug)]
 pub enum BroadcastError {
+    /// The service is shutting down.
     Closed,
+    /// The request budget ended before any complete write.
     Deadline,
+    /// The peer pool's state could not be read.
     Unavailable,
+    /// No peer session was open.
     NoPeers,
-    Wire(session::Error),
+    /// Every open session was serving another exchange.
+    Busy,
+    /// Every attempted write failed; those sessions were retired.
+    WriteFailed,
+    /// The transaction does not fit one ETH Transactions message.
+    Packet(session::Error),
 }
 
 impl fmt::Display for BroadcastError {
@@ -174,8 +185,11 @@ impl fmt::Display for BroadcastError {
             Self::Closed => f.write_str("peer pool closed"),
             Self::Deadline => f.write_str("transaction broadcast deadline elapsed"),
             Self::Unavailable => f.write_str("peer pool state unavailable"),
+            // The Go service's wording (pulselite/cmd/pulselite/main.go).
             Self::NoPeers => f.write_str("no p2p peers to broadcast to"),
-            Self::Wire(error) => error.fmt(f),
+            Self::Busy => f.write_str("every p2p peer is busy; transaction not sent"),
+            Self::WriteFailed => f.write_str("transaction write failed on every p2p peer"),
+            Self::Packet(error) => write!(f, "transaction does not fit one ETH message: {error}"),
         }
     }
 }
@@ -183,10 +197,23 @@ impl fmt::Display for BroadcastError {
 impl std::error::Error for BroadcastError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Wire(error) => Some(error),
+            Self::Packet(error) => Some(error),
             _ => None,
         }
     }
+}
+
+/// What one peer did with the transaction frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    /// The complete frame was written.
+    Written,
+    /// Another exchange held the session.
+    Busy,
+    /// The session ended before the write.
+    Gone,
+    /// The write failed and the session was retired.
+    Failed,
 }
 
 impl From<io::Error> for PersistenceError {
@@ -768,28 +795,35 @@ impl PeerPool {
         if Instant::now() >= deadline {
             return Err(BroadcastError::Deadline);
         }
+        let packet =
+            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Packet)?;
         let peers = self
             .slots::<Infallible>()
             .map_err(|_| BroadcastError::Unavailable)?;
-        let mut eligible = Vec::with_capacity(peers.len());
+        // Idle sessions go first, fastest first. A slot held by another
+        // exchange is offered last: it may be free by the time it is reached.
+        let mut idle = Vec::with_capacity(peers.len());
+        let mut held = Vec::new();
         for peer in &peers {
-            if let Ok(slot) = peer.slot.try_lock()
-                && slot.session.is_some()
-            {
-                eligible.push((slot.eth_delays.preference(), peer));
+            match peer.slot.try_lock() {
+                Ok(slot) if slot.session.is_some() => {
+                    idle.push((slot.eth_delays.preference(), peer));
+                }
+                Ok(_) => {}
+                Err(TryLockError::WouldBlock) => held.push(peer),
+                Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
             }
         }
         drop(open);
-        if eligible.is_empty() {
+        if idle.is_empty() && held.is_empty() {
             return Err(BroadcastError::NoPeers);
         }
-        eligible.sort_by_key(|(delay, _)| *delay);
-        let count = u32::try_from(eligible.len()).map_err(|_| BroadcastError::Unavailable)?;
-        let packet =
-            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Wire)?;
+        idle.sort_by_key(|(delay, _)| *delay);
+        let order: Vec<_> = idle.into_iter().map(|(_, peer)| peer).chain(held).collect();
+        let count = u32::try_from(order.len()).map_err(|_| BroadcastError::Unavailable)?;
         relay_transaction(
-            eligible.into_iter().zip((1..=count).rev()),
-            |((_, peer), remaining)| self.write_transaction(peer, &packet, deadline, remaining),
+            order.into_iter().zip((1..=count).rev()),
+            |(peer, remaining)| self.write_transaction(peer, &packet, deadline, remaining),
         )
     }
 
@@ -799,7 +833,7 @@ impl PeerPool {
         packet: &TransactionPacket,
         deadline: Instant,
         remaining: u32,
-    ) -> Result<bool, BroadcastError> {
+    ) -> Result<Delivery, BroadcastError> {
         let now = Instant::now();
         if now >= deadline {
             return Err(BroadcastError::Deadline);
@@ -811,16 +845,18 @@ impl PeerPool {
         if control.shutdown.is_some() {
             return Err(BroadcastError::Closed);
         }
-        let Ok(mut slot) = peer.slot.try_lock() else {
-            return Ok(false);
+        let mut slot = match peer.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return Ok(Delivery::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
         };
         drop(control);
         let Some(session) = slot.session.as_mut() else {
-            return Ok(false);
+            return Ok(Delivery::Gone);
         };
         let until = attempt_deadline(now, deadline, remaining);
         let sent = match session.send_transaction(packet, until) {
-            Ok(_) => true,
+            Ok(_) => Delivery::Written,
             Err(error) => {
                 // A partial frame leaves the encrypted egress unusable.
                 drop(peer.take_session(&mut slot));
@@ -829,7 +865,7 @@ impl PeerPool {
                     "end",
                     format_args!("reason=transaction_write error={error:?}"),
                 );
-                false
+                Delivery::Failed
             }
         };
         if let Ok(control) = self.control.read() {
@@ -1171,25 +1207,34 @@ impl PeerPool {
     }
 }
 
+/// Offer the frame to peers in order until `MAX_TRANSACTION_RECIPIENTS` took
+/// it. Any complete write makes the broadcast a success, even if a later
+/// attempt stops early. With none, the first stopping error is returned;
+/// otherwise a failed write outranks a busy session, which outranks a session
+/// that ended, because each names a later point the transaction reached.
 fn relay_transaction<T>(
     peers: impl IntoIterator<Item = T>,
-    mut publish: impl FnMut(T) -> Result<bool, BroadcastError>,
+    mut publish: impl FnMut(T) -> Result<Delivery, BroadcastError>,
 ) -> Result<usize, BroadcastError> {
     let mut sent = 0;
+    let mut unsent = Delivery::Gone;
     for peer in peers {
         match publish(peer) {
-            Ok(true) => sent += 1,
-            Ok(false) => {}
+            Ok(Delivery::Written) => sent += 1,
+            Ok(Delivery::Failed) => unsent = Delivery::Failed,
+            Ok(Delivery::Busy) if unsent == Delivery::Gone => unsent = Delivery::Busy,
+            Ok(_) => {}
             Err(error) => return if sent == 0 { Err(error) } else { Ok(sent) },
         }
         if sent == MAX_TRANSACTION_RECIPIENTS {
             return Ok(sent);
         }
     }
-    if sent == 0 {
-        Err(BroadcastError::NoPeers)
-    } else {
-        Ok(sent)
+    match (sent, unsent) {
+        (0, Delivery::Failed) => Err(BroadcastError::WriteFailed),
+        (0, Delivery::Busy) => Err(BroadcastError::Busy),
+        (0, _) => Err(BroadcastError::NoPeers),
+        _ => Ok(sent),
     }
 }
 
@@ -1726,7 +1771,11 @@ mod tests {
         let candidates = 0..=(2 * MAX_TRANSACTION_RECIPIENTS);
         let sent = relay_transaction(candidates, |peer| {
             attempted.push(peer);
-            Ok(peer % 2 == 1)
+            Ok(if peer % 2 == 1 {
+                Delivery::Written
+            } else {
+                Delivery::Failed
+            })
         })
         .unwrap();
         assert_eq!(sent, MAX_TRANSACTION_RECIPIENTS);
@@ -1734,16 +1783,116 @@ mod tests {
             attempted,
             (0..2 * MAX_TRANSACTION_RECIPIENTS).collect::<Vec<_>>()
         );
-        assert!(matches!(
-            relay_transaction([0, 1], |_| Ok(false)),
-            Err(BroadcastError::NoPeers)
-        ));
+    }
+
+    #[test]
+    fn transaction_broadcast_names_why_nothing_was_sent() {
+        use Delivery::{Busy, Failed, Gone};
+        let outcome = |deliveries: &[Delivery]| {
+            relay_transaction(deliveries.iter().copied(), Ok).map_err(|error| error.to_string())
+        };
+        let no_peers = BroadcastError::NoPeers.to_string();
+        let busy = BroadcastError::Busy.to_string();
+        let failed = BroadcastError::WriteFailed.to_string();
+        assert_eq!(outcome(&[]), Err(no_peers.clone()));
+        assert_eq!(outcome(&[Gone, Gone]), Err(no_peers));
+        assert_eq!(outcome(&[Gone, Busy]), Err(busy.clone()));
+        assert_eq!(outcome(&[Busy, Busy]), Err(busy));
+        assert_eq!(outcome(&[Busy, Failed, Gone]), Err(failed.clone()));
+        assert_eq!(outcome(&[Failed, Busy]), Err(failed));
+    }
+
+    /// Every sequence of per-peer results up to one past the recipient cap,
+    /// against the rule the refusal table states: success with the number of
+    /// writes, capped, if any write completed before an error; otherwise the
+    /// first error, else a failed write, else a busy session, else no peers.
+    #[test]
+    fn transaction_broadcast_outcome_over_every_short_sequence() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Deliver(Delivery),
+            Stop(fn() -> BroadcastError),
+        }
+        let steps = [
+            Step::Deliver(Delivery::Written),
+            Step::Deliver(Delivery::Busy),
+            Step::Deliver(Delivery::Gone),
+            Step::Deliver(Delivery::Failed),
+            Step::Stop(|| BroadcastError::Deadline),
+            Step::Stop(|| BroadcastError::Closed),
+        ];
+        let expected = |sequence: &[Step]| -> (Result<usize, String>, usize) {
+            let mut sent = 0;
+            for (index, step) in sequence.iter().enumerate() {
+                match step {
+                    Step::Deliver(Delivery::Written) => sent += 1,
+                    Step::Deliver(_) => {}
+                    Step::Stop(error) if sent == 0 => return (Err(error().to_string()), index + 1),
+                    Step::Stop(_) => return (Ok(sent), index + 1),
+                }
+                if sent == MAX_TRANSACTION_RECIPIENTS {
+                    return (Ok(sent), index + 1);
+                }
+            }
+            let seen = |wanted| {
+                sequence
+                    .iter()
+                    .any(|step| matches!(step, Step::Deliver(found) if *found == wanted))
+            };
+            let result = if sent > 0 {
+                Ok(sent)
+            } else if seen(Delivery::Failed) {
+                Err(BroadcastError::WriteFailed.to_string())
+            } else if seen(Delivery::Busy) {
+                Err(BroadcastError::Busy.to_string())
+            } else {
+                Err(BroadcastError::NoPeers.to_string())
+            };
+            (result, sequence.len())
+        };
+        let mut sequences = vec![Vec::new()];
+        let mut checked = 0;
+        while let Some(sequence) = sequences.pop() {
+            let mut offered = 0;
+            let actual = relay_transaction(sequence.iter().copied(), |step| {
+                offered += 1;
+                match step {
+                    Step::Deliver(delivery) => Ok(delivery),
+                    Step::Stop(error) => Err(error()),
+                }
+            })
+            .map_err(|error| error.to_string());
+            assert_eq!((actual, offered), expected(&sequence), "{sequence:?}");
+            checked += 1;
+            // A stop or the cap ends the offers, so longer sequences add nothing.
+            let open = !matches!(sequence.last(), Some(Step::Stop(_)));
+            if open && sequence.len() <= MAX_TRANSACTION_RECIPIENTS && sent_before_cap(&sequence) {
+                for step in steps {
+                    let mut longer = sequence.clone();
+                    longer.push(step);
+                    sequences.push(longer);
+                }
+            }
+        }
+        assert!(checked > MAX_TRANSACTION_RECIPIENTS);
+
+        fn sent_before_cap(sequence: &[Step]) -> bool {
+            sequence
+                .iter()
+                .filter(|step| matches!(step, Step::Deliver(Delivery::Written)))
+                .count()
+                < MAX_TRANSACTION_RECIPIENTS
+        }
     }
 
     #[test]
     fn transaction_broadcast_preserves_partial_success_on_shutdown() {
         let sent = relay_transaction(
-            [Ok(false), Ok(true), Err(BroadcastError::Closed)],
+            [
+                Ok(Delivery::Busy),
+                Ok(Delivery::Written),
+                Err(BroadcastError::Closed),
+            ],
             |outcome| outcome,
         )
         .unwrap();

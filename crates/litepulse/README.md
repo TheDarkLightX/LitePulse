@@ -30,8 +30,9 @@ checked headers. Contract calls and gas estimates execute locally using
 verified reads.
 
 LitePulse validates the signature, chain ID, nonce, and maximum cost of a
-submitted transaction against verified state. Transaction relay is disabled.
-RPC-mode Engine payloads remain optimistic.
+submitted transaction against verified state, then sends it to peers; see
+[Transaction submission](#transaction-submission). RPC-mode Engine payloads
+remain optimistic.
 
 ## Flags
 
@@ -49,6 +50,7 @@ choose a free port.
 | `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
 | `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
+| `--no-transaction-relay` | switch | `off` | Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off. |
 | `--datadir` | directory path | `litepulse-data` | Keep node identity and remembered peers in a writable local directory. |
 | `--headers.window` | blocks | `8192` | Match the Go header window. |
 | `--logs.window` | blocks | `1024` | Match the Go body and receipt window. |
@@ -145,6 +147,46 @@ most recent 16 admissions and ignores entries older than the Go discovery seed
 age. It writes the book to `p2p/verified-peers.txt` under the data directory.
 The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 [Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
+
+## Transaction submission
+
+`eth_sendRawTransaction` takes one `0x`-prefixed transaction. The service
+checks it in the order below and returns the first refusal; every refusal
+except the first is application error `-32000`. A transaction that fails a
+check is never sent. If every check passes, the service writes one ETH
+`Transactions` message to open peer sessions, fastest first, and stops after
+eight complete writes, the Go service's cap
+([`BroadcastTx`](../../pulselite/internal/p2pnet/node.go#L1288)). One complete
+write is a success, and the reply is the transaction hash, as the Go service
+returns it. Admission and relay share the 25-second chain RPC budget.
+
+| Order | Refusal | Message |
+| --- | --- | --- |
+| 1 | Parameters are not one `0x` byte string (`-32602`) | `expected one 0x-prefixed transaction byte string` |
+| 2 | The bytes are not one canonical transaction | the decoder's reason |
+| 3 | A protected transaction names another chain | `invalid chain id N (want 369)` |
+| 4 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
+| 5 | The signature does not recover a sender | the signature's reason |
+| 6 | The head has no authenticated state root | `verified state root unavailable` |
+| 7 | The service runs without chain data | `verified state reader unavailable` |
+| 8 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
+| 9 | The verified account is for another root | `verified sender state is for a different root` |
+| 10 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
+| 11 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
+| 12 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
+| 13 | No peer session is open | `no p2p peers to broadcast to` |
+| 14 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
+| 15 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
+| 16 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
+| 17 | The service is shutting down | `peer pool closed` |
+| 18 | The peer pool's state cannot be read | `peer pool state unavailable` |
+| 19 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
+
+Rows 13 to 19 describe one broadcast that completed no write. A stop in rows
+16 to 19 is reported when one ended it; otherwise a failed write is reported
+before a busy session, and a busy session before no session. Rows 1 to 11
+follow the Go service's checks and messages; rows 12 and 13 use its wording.
+The chain ID in row 3 is the selected network's.
 
 ## Readiness and failure behavior
 
@@ -252,3 +294,9 @@ cargo build --locked -p litepulse
 python3 -B crates/litepulse/tests/loopback_faults.py --service target/debug/litepulse \
   --peer "$TMPDIR/litepulse-fixture" --tmpdir "$TMPDIR"
 ```
+
+The relay case signs two transactions with the fixture key. With
+`--no-transaction-relay` both are refused and nothing reaches the fixture.
+With relay on, an unfunded transaction is refused, and a zero-cost one
+returns its hash; the fixture records exactly one `Transactions` message,
+with the submitted bytes.
