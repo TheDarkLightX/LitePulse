@@ -251,6 +251,14 @@ pub(crate) fn fixture_window() -> HeaderWindow {
     window
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_state_root(root: Digest) -> (HeadClaim, TrustedRoot<Keccak>) {
+    let (claim, wire) = tests::fixture_with_root([0; 32], 1, root);
+    let header = fixture_header(claim.hash(), &wire).unwrap();
+    let root = header.trust.as_ref().unwrap().header.state_root();
+    (claim, root)
+}
+
 fn timestamp(wire: &[u8]) -> Result<u64, HeaderError> {
     let mut fields = rlp::decode(wire)
         .map_err(|error| HeaderError::InvalidHeader(header::Error::Rlp(error)))?
@@ -800,7 +808,14 @@ mod tests {
     use super::*;
 
     pub(super) fn fixture(parent_hash: Digest, number: u64, branch: u8) -> (HeadClaim, Vec<u8>) {
-        let state_root = [branch; 32];
+        fixture_with_root(parent_hash, number, [branch; 32])
+    }
+
+    pub(super) fn fixture_with_root(
+        parent_hash: Digest,
+        number: u64,
+        state_root: Digest,
+    ) -> (HeadClaim, Vec<u8>) {
         let number_bytes = number.to_be_bytes();
         let first = number_bytes
             .iter()

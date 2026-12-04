@@ -22,8 +22,11 @@ HEAD_MAX_AGE = 90
 REDIAL = 35
 # Rust polling cadence plus the readiness State/SSE budgets.
 RECOVERY_LIMIT = REDIAL + 2 * GRACE
-# The HTTP test client must outlive the service.s 25 s RPC request budget.
-HTTP_TIMEOUT = 25 + 1
+# The service's RPC request budget (per_head.rs RPC_DEADLINE). The HTTP body
+# read and each response write get the same budget (serve.rs).
+RPC_DEADLINE = 25
+# The HTTP test client must outlive that budget.
+HTTP_TIMEOUT = RPC_DEADLINE + 1
 # Reuse the service readiness cadence at finer resolution for loopback assertions.
 TICK = 0.2
 

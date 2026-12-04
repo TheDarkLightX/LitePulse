@@ -167,6 +167,88 @@ mod tests {
     const COOLDOWN: u8 = 1;
     const REFUSAL: u8 = 2;
 
+    #[test]
+    fn peer_transitions_match_finite_cases() {
+        // Each fixture row is one state and one event of a finite model of
+        // this ledger, enumerated exhaustively and checked against the model's
+        // invariants: both peers in every life (or absent), every operation,
+        // and both sides of the resting deadline; columns are the two lives,
+        // the acting peer, the operation, whether the deadline has passed,
+        // and the model's decision and next lives. The model uses one
+        // in-flight dial and two peer IDs, the smallest pool that can contend
+        // for a dial.
+        let cap = NonZeroUsize::MIN;
+        let cases = include_str!("../tests/fixtures/peer_transitions.csv");
+        let start = Instant::now();
+        // The ledger compares Instants. Any positive interval represents
+        // the before class and equality represents the at-or-after class.
+        let resting_until = start + TICK;
+        let life = [
+            None,
+            Some(Life::Unknown),
+            Some(Life::Remembered),
+            Some(Life::Dialling),
+            Some(Life::Serving),
+            Some(Life::Silent),
+            Some(Life::Refused),
+            Some(Life::CoolingDown),
+        ];
+        for row in cases.lines().skip(1) {
+            let fields = row
+                .split(',')
+                .map(|field| field.parse::<usize>().unwrap())
+                .collect::<Vec<_>>();
+            let [a, b, peer, operation, due, accept, next_a, next_b] = fields[..] else {
+                panic!("invalid transition row {row}");
+            };
+            let mut ledger = Ledger::new(cap);
+            for (id, ordinal) in IDS.into_iter().zip([a, b]) {
+                let state = match life[ordinal] {
+                    None => continue,
+                    Some(Life::Unknown) => State::Unknown,
+                    Some(Life::Remembered) => State::Remembered,
+                    Some(Life::Dialling) => State::Dialling,
+                    Some(Life::Serving) => State::Serving(()),
+                    Some(Life::Silent) => State::Resting {
+                        cause: Resting::Silent,
+                        until: resting_until,
+                    },
+                    Some(Life::Refused) => State::Resting {
+                        cause: Resting::Refused,
+                        until: resting_until,
+                    },
+                    Some(Life::CoolingDown) => State::Resting {
+                        cause: Resting::CoolingDown,
+                        until: resting_until,
+                    },
+                };
+                ledger.states.insert(id, state);
+            }
+            let id = IDS[peer];
+            let now = if due == 0 { start } else { resting_until };
+            let resting = [Resting::Silent, Resting::Refused, Resting::CoolingDown];
+            let accepted = match operation {
+                0 | 1 => {
+                    ledger.learn(id, operation == 1);
+                    true
+                }
+                2 => ledger.begin(id, now),
+                3 => ledger.finish(id, Ok(())),
+                4..=6 => ledger.finish(id, Err((resting[operation - 4].clone(), resting_until))),
+                7..=9 => ledger
+                    .retire(id, resting[operation - 7].clone(), resting_until)
+                    .is_some(),
+                10 => ledger.forget_ready(id, now),
+                _ => panic!("invalid operation in {row}"),
+            };
+            assert_eq!(
+                (accepted, IDS.map(|id| ledger.life(id))),
+                (accept != 0, [life[next_a], life[next_b]]),
+                "{row}"
+            );
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     enum Reference {
         Missing,
