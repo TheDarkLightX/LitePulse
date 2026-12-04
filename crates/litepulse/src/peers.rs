@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
 use litepulse_verify::{consensus::Verified, trie::Hasher};
 use litepulse_wire::{
@@ -1365,7 +1365,7 @@ impl RememberedPeers {
 fn encode_peers(peers: &[Enode]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for peer in peers {
-        let public = peer.key.to_encoded_point(false);
+        let public = peer.key.to_sec1_point(false);
         let coordinates = public
             .as_bytes()
             .get(1..)
@@ -1550,7 +1550,7 @@ mod tests {
         head::fixture_state_root,
         per_head::RPC_DEADLINE,
     };
-    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use k256::elliptic_curve::sec1::ToSec1Point;
     use litepulse_verify::trie::EMPTY_TRIE;
     use litepulse_wire::{MessageSize, session::Response};
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
@@ -1762,7 +1762,7 @@ mod tests {
 
     fn fixture_enode() -> String {
         let key = SecretKey::from_slice(&[1; 32]).unwrap().public_key();
-        let point = key.to_encoded_point(false);
+        let point = key.to_sec1_point(false);
         hex::encode(&point.as_bytes()[1..])
     }
 

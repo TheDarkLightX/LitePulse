@@ -12,8 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use k256::SecretKey;
-use rand_core::OsRng;
+use k256::{SecretKey, elliptic_curve::Generate};
 
 use crate::probe::{Mode, Result, Run, Target, load_peers};
 
@@ -39,7 +38,7 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let key = SecretKey::random(&mut OsRng);
+    let key = SecretKey::try_generate()?;
     let start = Instant::now();
     let stop = start
         .checked_add(Duration::from_secs(budget))

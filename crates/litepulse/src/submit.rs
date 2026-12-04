@@ -317,9 +317,7 @@ pub(crate) mod fixtures {
         rlp::encode_list(&mut signing, &unsigned);
         // The scalar one is the public deterministic fixture key.
         let key = SigningKey::from_slice(&U256::ONE.to_be_bytes::<WORD_BYTES>()).unwrap();
-        let (signature, recovery) = key
-            .sign_prehash_recoverable(&Keccak.hash(&signing))
-            .unwrap();
+        let (signature, recovery) = key.sign_prehash_recoverable(&Keccak.hash(&signing));
         assert!(!recovery.is_x_reduced());
         let parity = u64::from(recovery.is_y_odd());
         let v = match domain {

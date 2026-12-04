@@ -16,7 +16,7 @@ use crate::{
     rlp::{self, Item},
     transport::{Message, MessageSize, Transport},
 };
-use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 
 // RLPx capability negotiation reserves the first 16 codes for base protocol.
 const CAPABILITY_START: u64 = 0x10;
@@ -1010,7 +1010,7 @@ fn send_disconnect(link: &mut Transport<DeadlineStream>, reason: u8) -> Result<(
 }
 
 fn node_id(key: &PublicKey) -> Result<[u8; 64], Error> {
-    key.to_encoded_point(false)
+    key.to_sec1_point(false)
         .as_bytes()
         .get(1..)
         .and_then(|bytes| bytes.try_into().ok())

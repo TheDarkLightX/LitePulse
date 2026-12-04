@@ -15,7 +15,7 @@ allocation-counter = { version = "=0.8.1", optional = true }
 base64 = "=0.22.1"
 hex = "0.4"
 hmac = "=0.12.1"
-k256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+k256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 litepulse-peers = { path = "../litepulse-peers" }
 litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }

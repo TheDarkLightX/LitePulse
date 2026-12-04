@@ -10,7 +10,7 @@ use aes::{Aes128, Aes256};
 use hmac::{Hmac, Mac};
 use k256::ecdh::{SharedSecret, diffie_hellman};
 use k256::ecdsa::SigningKey;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,6 @@ pub enum Error {
     Rlp(rlp::Error),
     Random(rand_core::Error),
     InvalidPublicKey,
-    Signature,
     HandshakeSize,
     KeyDerivation,
     HandshakeMac,
@@ -368,14 +367,13 @@ fn encode_auth(
     for (byte, secret) in challenge.iter_mut().zip(shared.raw_secret_bytes()) {
         *byte ^= secret;
     }
-    let (signature, recovery_id) = SigningKey::from(ephemeral)
-        .sign_prehash_recoverable(challenge.as_ref())
-        .map_err(|_| Error::Signature)?;
+    let (signature, recovery_id) =
+        SigningKey::from(ephemeral).sign_prehash_recoverable(challenge.as_ref());
     let mut recoverable_signature = [0; 65];
     recoverable_signature[..64].copy_from_slice(&signature.to_bytes());
     recoverable_signature[64] = recovery_id.to_byte();
 
-    let local_public = local.public_key().to_encoded_point(false);
+    let local_public = local.public_key().to_sec1_point(false);
     let mut fields = Vec::new();
     rlp::encode_bytes(&mut fields, &recoverable_signature);
     rlp::encode_bytes(&mut fields, &local_public.as_bytes()[1..]);
@@ -446,7 +444,7 @@ fn seal_ecies(remote: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         .ok_or(Error::HandshakeSize)?;
     let prefix = encrypted_len.to_be_bytes();
     let ephemeral = random_secret()?;
-    let public = ephemeral.public_key().to_encoded_point(false);
+    let public = ephemeral.public_key().to_sec1_point(false);
     let mut iv = [0; BLOCK_LEN];
     random(&mut iv)?;
 

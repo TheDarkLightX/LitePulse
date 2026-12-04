@@ -7,12 +7,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use k256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use k256::{
+    SecretKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+};
 use litepulse_wire::{
     discovery::{Endpoint, MAX_DATAGRAM, Neighbor, Packet, Payload, Record},
     messages::Hash,
 };
-use rand_core::OsRng;
 use serde_json::{Value, json};
 
 use crate::probe::{Mode, PeerOutcome, Result, Run, deadline, ns};
@@ -190,7 +192,7 @@ fn row(log: &mut File, row: &Value) -> Result<()> {
 
 fn enode_url(peer: &Neighbor) -> Result<String> {
     let endpoint = peer.endpoint;
-    let point = peer.key.to_encoded_point(false);
+    let point = peer.key.to_sec1_point(false);
     let coordinates = point.as_bytes().get(1..).ok_or("invalid SEC1 node key")?;
     let mut url = format!(
         "enode://{}@{}",
@@ -301,7 +303,7 @@ impl Discovery<'_> {
         }
         if Instant::now() < self.stop {
             self.next_lookup = deadline(Instant::now(), RESPONSE_WINDOW, self.stop);
-            let target = SecretKey::random(&mut OsRng).public_key();
+            let target = SecretKey::try_generate()?.public_key();
             let query = Payload::FindNode {
                 target,
                 expires: expiration()?,

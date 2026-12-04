@@ -11,7 +11,7 @@ concat-kdf = "0.1"
 crc32fast = "1"
 ctr = "0.9"
 hmac = "0.12"
-k256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+k256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 sha3 = "0.10"
