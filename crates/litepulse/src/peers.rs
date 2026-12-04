@@ -1553,7 +1553,7 @@ mod tests {
     use k256::elliptic_curve::sec1::ToEncodedPoint;
     use litepulse_verify::trie::EMPTY_TRIE;
     use litepulse_wire::{MessageSize, session::Response};
-    use std::{path::PathBuf, sync::atomic::AtomicUsize};
+    use std::{cell::Cell, path::PathBuf, sync::atomic::AtomicUsize};
 
     /// A pool with two loopback slots under a checked head. The exchange
     /// loop tries them in order: port 1, then port 2.
@@ -1677,6 +1677,51 @@ mod tests {
                 }
                 (_, Ok(_)) => panic!("{trace}: unexpected answer"),
                 (_, Err(error)) => panic!("{trace}: unexpected {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn no_attempt_starts_once_a_clock_read_reaches_the_deadline() {
+        // The deadline arrives at the n-th clock read, for every n until a
+        // whole exchange finishes before it. No attempt may start once a
+        // read has returned the deadline.
+        let expected_root = Keccak.hash(EMPTY_TRIE);
+        let (claim, _) = fixture_state_root(expected_root);
+        let pool = two_peer_pool(&claim);
+        let protocol = Protocol::Snap {
+            timeout: NODE_TIMEOUT,
+        };
+        let deadline = Instant::now() + RPC_DEADLINE;
+        let before = deadline - Duration::from_nanos(1);
+        for reads_before_deadline in 0.. {
+            let reads = Cell::new(0);
+            let last = Cell::new(before);
+            let now = || {
+                let read = reads.get();
+                reads.set(read + 1);
+                last.set(if read < reads_before_deadline {
+                    before
+                } else {
+                    deadline
+                });
+                last.get()
+            };
+            let result = pool.exchange_with(protocol, deadline, 2, now, |_, _, _, _| {
+                assert!(
+                    last.get() < deadline,
+                    "an attempt started after clock read {} returned the deadline",
+                    reads.get()
+                );
+                Err::<(), _>(AttemptError::<()>::Empty)
+            });
+            match result {
+                Err(PoolError::Deadline(_) | PoolError::Exhausted(_)) => {}
+                Err(error) => panic!("{error:?}"),
+                Ok(_) => panic!("an answer from attempts that all failed"),
+            }
+            if reads.get() <= reads_before_deadline {
+                break;
             }
         }
     }
