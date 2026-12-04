@@ -7,11 +7,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::per_head::RPC_DEADLINE;
+
 // Go net/http.DefaultMaxHeaderBytes, Go RPC defaultBodyLimit, and
 // pulselite/cmd/pulselite/main.go's ReadHeaderTimeout, respectively.
 pub const HEADER_LIMIT: usize = 1024 * 1024;
 pub const BODY_LIMIT: usize = 5 * 1024 * 1024;
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+// The incumbent reads the request body inside its handler, which
+// http.TimeoutHandler bounds by RPC_DEADLINE (pulselite/cmd/pulselite/main.go,
+// timeoutWrap). The body therefore gets that budget from the end of the
+// header. The incumbent sets no write timeout; a caller that stops reading
+// would hold one of the bounded connection slots for as long as it stays, so
+// each response gets the same budget for its write.
+const BODY_DEADLINE: Duration = RPC_DEADLINE;
+const WRITE_DEADLINE: Duration = RPC_DEADLINE;
 
 // Go 1.24 net/http/internal/chunked.go and net/http/transfer.go bound chunk
 // lines and trailers by a 4 KiB buffer and bound excess framing/extensions.
@@ -139,23 +149,32 @@ impl From<io::Error> for InputError {
     }
 }
 
+/// The absolute deadlines of the current request: one for reading (header,
+/// then body) and one for writing the response.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Deadlines {
+    read: Option<Instant>,
+    write: Option<Instant>,
+}
+
 struct Socket {
     stream: TcpStream,
-    header_deadline: Option<Instant>,
+    deadlines: Deadlines,
     timed_read: bool,
+    timed_write: bool,
 }
 
 impl Socket {
-    fn set_header_deadline(&mut self, deadline: Option<Instant>) {
-        self.header_deadline = deadline;
+    fn set_deadlines(&mut self, deadlines: Deadlines) {
+        self.deadlines = deadlines;
     }
 }
 
 impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if let Some(deadline) = self.header_deadline {
+        if let Some(deadline) = self.deadlines.read {
             self.stream
-                .set_read_timeout(Some(header_time_left(deadline, Instant::now())?))?;
+                .set_read_timeout(Some(time_left(deadline, Instant::now())?))?;
             self.timed_read = true;
         } else if self.timed_read {
             self.stream.set_read_timeout(None)?;
@@ -165,15 +184,37 @@ impl Read for Socket {
     }
 }
 
-fn header_time_left(deadline: Instant, now: Instant) -> io::Result<Duration> {
+fn time_left(deadline: Instant, now: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(now)
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "header deadline elapsed"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "request deadline elapsed"))
+}
+
+fn deadline_after(now: Instant, budget: Duration) -> io::Result<Instant> {
+    now.checked_add(budget)
+        .ok_or_else(|| io::Error::other("request deadline out of range"))
+}
+
+/// A reply (a refusal or a response) gets its own write budget from the
+/// moment it is ready, never the remainder of an expired read deadline.
+fn reply_deadlines(now: Instant) -> io::Result<Deadlines> {
+    Ok(Deadlines {
+        read: None,
+        write: Some(deadline_after(now, WRITE_DEADLINE)?),
+    })
 }
 
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadlines.write {
+            self.stream
+                .set_write_timeout(Some(time_left(deadline, Instant::now())?))?;
+            self.timed_write = true;
+        } else if self.timed_write {
+            self.stream.set_write_timeout(None)?;
+            self.timed_write = false;
+        }
         self.stream.write(bytes)
     }
 
@@ -203,12 +244,14 @@ pub(crate) fn connection_with_lifecycle(
     stream.set_nodelay(true)?;
     let socket = Socket {
         stream,
-        header_deadline: None,
+        deadlines: Deadlines::default(),
         timed_read: false,
+        timed_write: false,
     };
     serve(
         &mut BufReader::with_capacity(HTTP_READ_BUFFER_BYTES, socket),
-        Socket::set_header_deadline,
+        Instant::now,
+        Socket::set_deadlines,
         lifecycle,
         handler,
     )
@@ -216,7 +259,8 @@ pub(crate) fn connection_with_lifecycle(
 
 fn serve<T: Read + Write>(
     reader: &mut BufReader<T>,
-    mut set_deadline: impl FnMut(&mut T, Option<Instant>),
+    now: impl Fn() -> Instant,
+    mut set_deadlines: impl FnMut(&mut T, Deadlines),
     mut lifecycle: impl FnMut(RequestPhase) -> bool,
     mut handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
@@ -225,20 +269,31 @@ fn serve<T: Read + Write>(
         let mut body = Vec::new();
         let mut chunk_line = Vec::new();
         let mut output = Vec::new();
-        let deadline = Instant::now()
-            .checked_add(HEADER_DEADLINE)
-            .ok_or_else(|| io::Error::other("header deadline out of range"))?;
-        set_deadline(reader.get_mut(), Some(deadline));
-        let result = read_header(reader, &mut header);
-        set_deadline(reader.get_mut(), None);
-        let head = match result {
+        let header_deadline = Deadlines {
+            read: Some(deadline_after(now(), HEADER_DEADLINE)?),
+            write: None,
+        };
+        set_deadlines(reader.get_mut(), header_deadline);
+        let head = match read_header(reader, &mut header) {
             Ok(Some(head)) => head,
             Ok(None) => return Ok(()),
-            Err(error) => return refuse(reader.get_mut(), &mut output, error, true),
+            Err(error) => {
+                set_deadlines(reader.get_mut(), reply_deadlines(now())?);
+                return refuse(reader.get_mut(), &mut output, error, true);
+            }
         };
         if let Err(error) = check_rpc_headers(&head) {
+            set_deadlines(reader.get_mut(), reply_deadlines(now())?);
             return refuse(reader.get_mut(), &mut output, error.into(), true);
         }
+        // The body and an interim 100 response are bounded too: without a
+        // deadline a stalled caller would keep its connection slot.
+        let header_read = now();
+        let body_deadline = Deadlines {
+            read: Some(deadline_after(header_read, BODY_DEADLINE)?),
+            write: Some(deadline_after(header_read, WRITE_DEADLINE)?),
+        };
+        set_deadlines(reader.get_mut(), body_deadline);
         let send_body = head.method != "HEAD";
         if head.expect_continue && head.framing != Framing::Fixed(0) {
             reader
@@ -246,8 +301,10 @@ fn serve<T: Read + Write>(
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         if let Err(error) = read_body(reader, head.framing, &mut body, &mut chunk_line) {
+            set_deadlines(reader.get_mut(), reply_deadlines(now())?);
             return refuse(reader.get_mut(), &mut output, error, send_body);
         }
+        set_deadlines(reader.get_mut(), Deadlines::default());
         if !lifecycle(RequestPhase::Begin) {
             return Ok(());
         }
@@ -258,6 +315,7 @@ fn serve<T: Read + Write>(
             authorization: head.authorization,
             accepts_html: head.accepts_html,
         })?;
+        set_deadlines(reader.get_mut(), reply_deadlines(now())?);
         let close = head.close || !lifecycle(RequestPhase::Response);
         write_response(
             reader.get_mut(),
@@ -682,6 +740,7 @@ fn valid_parameters(mut parameters: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault_schedule::Clock;
     use std::io::Cursor;
 
     #[derive(Default)]
@@ -735,6 +794,7 @@ mod tests {
         let mut idles = 0;
         serve(
             &mut reader,
+            Instant::now,
             |_, _| {},
             |phase| {
                 if matches!(phase, RequestPhase::Idle) {
@@ -767,6 +827,7 @@ mod tests {
         let mut seen = Vec::new();
         serve(
             &mut reader,
+            Instant::now,
             |_, _| (),
             |_| true,
             |request| {
@@ -821,6 +882,7 @@ mod tests {
             let mut was_called = false;
             serve(
                 &mut reader,
+                Instant::now,
                 |_, _| (),
                 |_| true,
                 |request| {
@@ -872,6 +934,7 @@ mod tests {
             let mut reader = memory_stream(request.as_bytes());
             serve(
                 &mut reader,
+                Instant::now,
                 |_, _| (),
                 |_| true,
                 |request| {
@@ -896,6 +959,7 @@ mod tests {
             let mut reader = memory_stream(request.as_bytes());
             serve(
                 &mut reader,
+                Instant::now,
                 |_, _| (),
                 |_| true,
                 |request| {
@@ -914,6 +978,7 @@ mod tests {
         let mut reader = memory_stream(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         serve(
             &mut reader,
+            Instant::now,
             |_, _| (),
             |_| true,
             |_| panic!("unsupported method reached the handler"),
@@ -978,6 +1043,7 @@ mod tests {
         let mut reader = memory_stream(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}");
         serve(
             &mut reader,
+            Instant::now,
             |_, _| (),
             |_| true,
             |_| panic!("unsupported media reached the handler"),
@@ -1097,14 +1163,178 @@ mod tests {
     fn header_time_budget_uses_one_absolute_deadline() {
         let start = Instant::now();
         let deadline = start + HEADER_DEADLINE;
-        assert_eq!(header_time_left(deadline, start).unwrap(), HEADER_DEADLINE);
+        assert_eq!(time_left(deadline, start).unwrap(), HEADER_DEADLINE);
         assert_eq!(
-            header_time_left(deadline, start + HEADER_DEADLINE / 2).unwrap(),
+            time_left(deadline, start + HEADER_DEADLINE / 2).unwrap(),
             HEADER_DEADLINE / 2
         );
         assert_eq!(
-            header_time_left(deadline, deadline).unwrap_err().kind(),
+            time_left(deadline, deadline).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    /// A caller on a test clock that sends `input` and then nothing. Its
+    /// reads and writes honour the deadlines as `Socket` does: none starts
+    /// after its deadline, and one that cannot progress waits until the
+    /// deadline (Linux reports an expired socket timeout as `WouldBlock`).
+    /// Without a deadline such a read or write would block for as long as
+    /// the caller keeps the connection open.
+    struct StalledCaller<'a> {
+        clock: &'a Clock,
+        input: Cursor<Vec<u8>>,
+        reads_output: bool,
+        output: Vec<u8>,
+        deadlines: Deadlines,
+        stalled_reads: usize,
+    }
+
+    impl<'a> StalledCaller<'a> {
+        fn new(clock: &'a Clock, input: impl Into<Vec<u8>>, reads_output: bool) -> Self {
+            Self {
+                clock,
+                input: Cursor::new(input.into()),
+                reads_output,
+                output: Vec::new(),
+                deadlines: Deadlines::default(),
+                stalled_reads: 0,
+            }
+        }
+
+        fn stall(&self, deadline: Option<Instant>) -> io::Error {
+            match deadline {
+                Some(deadline) => {
+                    self.clock.arrive(deadline);
+                    io::ErrorKind::WouldBlock.into()
+                }
+                None => io::Error::other("blocked with no deadline"),
+            }
+        }
+    }
+
+    impl Read for StalledCaller<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if let Some(deadline) = self.deadlines.read {
+                time_left(deadline, self.clock.now())?;
+            }
+            let read = self.input.read(buffer)?;
+            if read != 0 || buffer.is_empty() {
+                return Ok(read);
+            }
+            self.stalled_reads += 1;
+            Err(self.stall(self.deadlines.read))
+        }
+    }
+
+    impl Write for StalledCaller<'_> {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if let Some(deadline) = self.deadlines.write {
+                time_left(deadline, self.clock.now())?;
+            }
+            if !self.reads_output {
+                return Err(self.stall(self.deadlines.write));
+            }
+            self.output.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_caller_that_stalls_inside_its_body_gets_a_timeout_reply() {
+        let fixed = "Content-Length: 2\r\n\r\n[";
+        let chunked = "Transfer-Encoding: chunked\r\n\r\n1\r\n[\r\n";
+        for (framing, interim) in [(fixed, false), (fixed, true), (chunked, false)] {
+            let expect = if interim {
+                "Expect: 100-continue\r\n"
+            } else {
+                ""
+            };
+            let input = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{expect}{framing}"
+            );
+            let clock = Clock::new();
+            let start = clock.now();
+            let mut reader = BufReader::new(StalledCaller::new(&clock, input, true));
+            serve(
+                &mut reader,
+                || clock.now(),
+                |caller, deadlines| caller.deadlines = deadlines,
+                |_| true,
+                |_| panic!("an incomplete body reached the handler"),
+            )
+            .unwrap();
+            let caller = reader.get_ref();
+            assert_eq!(caller.stalled_reads, 1);
+            // The header arrived at once, so the body budget ran from the start.
+            assert_eq!(clock.now(), start + BODY_DEADLINE);
+            let interim = if interim {
+                "HTTP/1.1 100 Continue\r\n\r\n"
+            } else {
+                ""
+            };
+            let output = std::str::from_utf8(&caller.output).unwrap();
+            assert!(
+                output.starts_with(&format!("{interim}HTTP/1.1 408 Request Timeout\r\n")),
+                "{output}"
+            );
+            assert!(output.contains("Connection: close\r\n"), "{output}");
+        }
+    }
+
+    const COMPLETE: &[u8] =
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+        Content-Length: 2\r\n\r\n[]";
+
+    #[test]
+    fn a_response_ready_late_in_its_budget_still_has_its_write_budget() {
+        let clock = Clock::new();
+        let start = clock.now();
+        let mut reader = BufReader::new(StalledCaller::new(&clock, COMPLETE, true));
+        serve(
+            &mut reader,
+            || clock.now(),
+            |caller, deadlines| caller.deadlines = deadlines,
+            |_| true,
+            |request| {
+                assert_eq!(request.body, b"[]");
+                // The handler uses all but the last instant of its budget.
+                clock.arrive(start + RPC_DEADLINE - Duration::from_nanos(1));
+                Ok(Response::json(b"{}".to_vec()))
+            },
+        )
+        .unwrap();
+        let caller = reader.get_ref();
+        let output = std::str::from_utf8(&caller.output).unwrap();
+        // The answer, then a 408 when the idle connection's header budget ends.
+        assert!(output.starts_with("HTTP/1.1 200 OK\r\n"), "{output}");
+        assert_eq!(
+            output.matches("HTTP/1.1 408 Request Timeout\r\n").count(),
+            1
+        );
+        assert_eq!(caller.stalled_reads, 1);
+        assert_eq!(
+            clock.now(),
+            start + RPC_DEADLINE - Duration::from_nanos(1) + HEADER_DEADLINE
+        );
+    }
+
+    #[test]
+    fn a_caller_that_stops_reading_releases_its_connection_at_the_write_deadline() {
+        let clock = Clock::new();
+        let start = clock.now();
+        let mut reader = BufReader::new(StalledCaller::new(&clock, COMPLETE, false));
+        let result = serve(
+            &mut reader,
+            || clock.now(),
+            |caller, deadlines| caller.deadlines = deadlines,
+            |_| true,
+            |_| Ok(Response::json(b"{}".to_vec())),
+        );
+        let error = result.unwrap_err().downcast::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(clock.now(), start + WRITE_DEADLINE);
     }
 }
