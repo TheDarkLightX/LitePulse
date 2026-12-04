@@ -234,6 +234,17 @@ fn fixture_authority() -> std::sync::MutexGuard<'static, Option<HeadAuthority<Ke
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_claim(wire: &[u8]) -> HeadClaim {
+    let header = header::Header::decode(wire).unwrap();
+    HeadClaim {
+        hash: header.hash(&Keccak),
+        number: header.number(),
+        timestamp: timestamp(wire).unwrap(),
+        state_root: header.state_root(),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
     let nomination = Arc::new(fixture_authority().as_mut().unwrap().authenticate(hash));
     let header = TrustedHeader::from_head(&nomination, wire).map_err(kernel_error)?;

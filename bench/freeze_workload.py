@@ -358,9 +358,11 @@ SCENARIO_METHODS = {
     "block": "eth_getBlockByHash", "receipt": "eth_getTransactionReceipt", "logs": "eth_getLogs",
 }
 
+HEAD_CHANGE_PARAMS = {"balance": 1, "storage": 2, "code": 1}
+
 
 def phases(scenario):
-    return ["cold", "warm", "head_change"] if scenario == "balance" else ["cold", "warm"]
+    return ["cold", "warm", "head_change"] if scenario in HEAD_CHANGE_PARAMS else ["cold", "warm"]
 
 
 def planned_slots(count):
@@ -380,7 +382,7 @@ def freeze(snapshot, snapshot_sha256):
     used_accounts = {WPLS, *reserved.get("accounts", ())}
     used_blocks = set(reserved.get("blocks", ()))
     used_pairs = {tuple(pair) for pair in reserved.get("route_pairs", ())}
-    cold, hot, unavailable = [], [], []
+    cold, unavailable = [], []
 
     def take(candidates, reserved, key):
         for candidate in candidates:
@@ -401,7 +403,6 @@ def freeze(snapshot, snapshot_sha256):
         case = {"case_id": f"cold/{replicate}/{scenario}", "phase": "cold",
                 "scenario": scenario, "method": method, "params": params, "compare": compare}
         cold.append(case)
-        return case
 
     get_token = rank(seed, "token_balance", inputs.token_holders)
     get_storage = rank(seed, "storage-actual", inputs.slots)
@@ -431,11 +432,7 @@ def freeze(snapshot, snapshot_sha256):
 
     for replicate in range(replicates):
         balance = take(get_balance, used_accounts, lambda addr: (addr,))
-        balance_case = add(replicate, "balance",
-                           None if balance is None else [balance, at])
-        if balance_case:
-            hot.append({**balance_case, "case_id": f"head_change/{replicate}/balance",
-                        "phase": "head_change", "head_param": 1})
+        add(replicate, "balance", None if balance is None else [balance, at])
         nonce = take(get_nonce, used_accounts, lambda addr: (addr,))
         add(replicate, "nonce", None if nonce is None else [nonce, at])
         token = take(get_token, used_accounts, lambda pair: pair)
@@ -472,6 +469,9 @@ def freeze(snapshot, snapshot_sha256):
 
     warm = [{**case, "case_id": case["case_id"].replace("cold/", "warm/", 1), "phase": "warm"}
             for case in cold]
+    hot = [{**case, "case_id": case["case_id"].replace("cold/", "head_change/", 1),
+            "phase": "head_change", "head_param": HEAD_CHANGE_PARAMS[case["scenario"]]}
+           for case in cold if case["scenario"] in HEAD_CHANGE_PARAMS]
     return {"version": VERSION, "seed": seed, "snapshot_sha256": snapshot_sha256,
             "replicates": replicates, "head_anchor": anchor, "unavailable": unavailable,
             "requests": cold + warm + hot,

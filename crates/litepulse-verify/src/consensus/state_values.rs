@@ -100,6 +100,14 @@ impl<T> VerifiedCode<T> {
     }
 }
 
+impl<T: AsRef<[u8]>> VerifiedCode<T> {
+    /// Bytes authenticated by this token's code hash.
+    /// A state-root read additionally requires [`TrustedRoot::reuse_code`].
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
 impl VerifiedCode<&[u8]> {
     /// Keep the exact verified bytes and their code hash in owned storage.
     pub fn into_owned(self) -> VerifiedCode<Vec<u8>> {

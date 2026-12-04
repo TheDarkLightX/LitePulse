@@ -16,7 +16,10 @@ use std::{
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
-use litepulse_verify::{consensus::Verified, trie::Hasher};
+use litepulse_verify::{
+    consensus::{Verified, VerifiedAccount},
+    trie::Hasher,
+};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -384,6 +387,17 @@ pub struct PeerPool {
 }
 
 impl PeerPool {
+    #[cfg(test)]
+    pub(crate) fn offline_fixture() -> Self {
+        Self {
+            secret: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+            peers: RwLock::default(),
+            control: RwLock::default(),
+            bootstrapped: AtomicBool::new(false),
+            remembered: None,
+        }
+    }
+
     pub fn new(
         peers_file: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
@@ -907,6 +921,26 @@ impl PeerPool {
         counts: &mut WaveCounts,
         verify: impl FnMut(&[Snap<'_>]) -> Result<Verified<T>, E>,
     ) -> Result<Verified<T>, PoolError<E>> {
+        self.snap_and_remember(requests, deadline, counts, verify)
+    }
+
+    pub(crate) fn snap_verified_account<E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<VerifiedAccount, E>,
+    ) -> Result<VerifiedAccount, PoolError<E>> {
+        self.snap_and_remember(requests, deadline, counts, verify)
+    }
+
+    fn snap_and_remember<T, E>(
+        &self,
+        requests: &[Snap<'_>],
+        deadline: Instant,
+        counts: &mut WaveCounts,
+        verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
         let (value, peer) = self.snap_from(requests, deadline, counts, verify)?;
         if let Some(book) = self.remembered.as_ref() {
             book.record(&peer.address).map_err(PoolError::Persistence)?;

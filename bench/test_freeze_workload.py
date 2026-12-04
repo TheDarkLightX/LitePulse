@@ -145,9 +145,11 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual(cold[0]["params"][1], frozen["head_anchor"]["number"])
         self.assertEqual([(row["method"], row["params"]) for row in cold],
                          [(row["method"], row["params"]) for row in warm])
-        self.assertEqual(len(head_change), PILOT_REPLICATES)
-        warm_balances = {row["params"][0] for row in warm if row["scenario"] == "balance"}
-        self.assertEqual({row["params"][0] for row in head_change}, warm_balances)
+        selectors = {"balance": 1, "storage": 2, "code": 1}
+        self.assertEqual(len(head_change), PILOT_REPLICATES * len(selectors))
+        self.assertEqual([(row["method"], row["params"], row["head_param"]) for row in head_change],
+                         [(row["method"], row["params"], selectors[row["scenario"]])
+                          for row in warm if row["scenario"] in selectors])
         self.assertEqual(len({row["case_id"] for row in frozen["requests"]}), len(frozen["requests"]))
         self.assertTrue(all(row["compare"] == (row["scenario"] not in {"gas_price", "priority_fee"})
                             for row in cold))

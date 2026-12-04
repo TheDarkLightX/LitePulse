@@ -75,9 +75,8 @@ impl DatabaseRef for CallDb {
         let available = self
             .reads
             .state
-            .codes
-            .get(&hash.0)
-            .map(|token| Bytecode::new_legacy(Bytes::copy_from_slice(token.value())));
+            .code(&hash.0)
+            .map(|code| Bytecode::new_legacy(Bytes::copy_from_slice(code)));
         Ok(self
             .pass
             .borrow_mut()

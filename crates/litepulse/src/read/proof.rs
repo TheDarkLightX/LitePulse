@@ -2,12 +2,12 @@
 
 use std::{collections::HashMap, fmt};
 
-use super::Keccak;
+use super::{EMPTY_STORAGE_ROOT, Keccak};
 use litepulse_verify::{
-    consensus::{self, TrustedRoot, Verified},
+    consensus::{StateValueError, TrustedRoot, VerifiedAccount, VerifiedCode, VerifiedStorage},
     hex_prefix::{self, Nibbles},
     rlp,
-    state::{self, Account, Address, Word},
+    state::{self, Address, Word},
     trie::{self, Digest, Hasher, NodeStore, Walk},
 };
 use litepulse_wire::{
@@ -21,7 +21,7 @@ pub enum Error {
     RangeShape,
     ValueMismatch,
     MissingStorageResponse,
-    Kernel(consensus::Error),
+    Kernel(StateValueError),
     Trie(trie::Error),
     Rlp(rlp::Error),
     State(state::Error),
@@ -48,7 +48,7 @@ pub(super) fn account<H: Hasher>(
     root: &TrustedRoot<H>,
     address: &Address,
     response: &Snap<'_>,
-) -> Result<Verified<Option<Account>>, Error> {
+) -> Result<VerifiedAccount, Error> {
     let Snap::AccountRange {
         accounts, proof, ..
     } = response
@@ -62,18 +62,24 @@ pub(super) fn account<H: Hasher>(
     };
     let key = state::secure_account_key(&Keccak, address);
     let row = row.as_ref().map(|(hash, value)| (*hash, value.as_slice()));
-    range_proof(root.digest(), &key, row, proof)?
-        .check(|nodes| root.verify_account(address, nodes).map_err(Error::Kernel))
+    range_proof(root.digest(), &key, row, proof)?.check(|nodes| {
+        root.verify_bound_account(address, nodes)
+            .map_err(Error::Kernel)
+    })
 }
 
 pub(super) fn storage<H: Hasher>(
     root: &TrustedRoot<H>,
-    account: &Verified<Option<Account>>,
+    address: &Address,
+    account: &VerifiedAccount,
     slot: &Word,
     response: Option<&Snap<'_>>,
-) -> Result<Verified<Word>, Error> {
+) -> Result<VerifiedStorage, Error> {
     if account.root() != root.digest() {
-        return Err(Error::Kernel(consensus::Error::DifferentRoot));
+        return Err(Error::Kernel(StateValueError::DifferentRoot));
+    }
+    if account.address() != address {
+        return Err(Error::Kernel(StateValueError::DifferentAddress));
     }
     let (row, proof) = match response {
         Some(Snap::StorageRanges { slots, proof, .. }) => (storage_row(slots)?, proof.as_slice()),
@@ -85,26 +91,28 @@ pub(super) fn storage<H: Hasher>(
             return Err(Error::ValueMismatch);
         }
         return root
-            .verify_storage(account, slot, &[])
+            .verify_bound_storage(address, account, slot, &[])
             .map_err(Error::Kernel);
     };
     let storage_root = account_value.storage_root;
-    if response.is_none() && storage_root != Keccak.hash(trie::EMPTY_TRIE) {
+    if response.is_none() && storage_root != *EMPTY_STORAGE_ROOT {
         return Err(Error::MissingStorageResponse);
     }
     let key = state::secure_storage_key(&Keccak, slot);
     range_proof(storage_root, &key, row, proof)?.check(|nodes| {
-        root.verify_storage(account, slot, nodes)
+        root.verify_bound_storage(address, account, slot, nodes)
             .map_err(Error::Kernel)
     })
 }
 
 pub(super) fn code<'a, H: Hasher>(
     root: &TrustedRoot<H>,
-    account: &Verified<Option<Account>>,
+    address: &Address,
+    account: &VerifiedAccount,
     bytes: &'a [u8],
-) -> Result<Verified<&'a [u8]>, Error> {
-    root.verify_code(account, bytes).map_err(Error::Kernel)
+) -> Result<VerifiedCode<&'a [u8]>, Error> {
+    root.verify_bound_code(address, account, bytes)
+        .map_err(Error::Kernel)
 }
 
 fn storage_row<'a>(slots: &[Vec<Slot<'a>>]) -> Result<Option<(Digest, &'a [u8])>, Error> {
@@ -254,6 +262,7 @@ fn reached_value<'a>(result: Walk<'a, '_>) -> Result<Option<&'a [u8]>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litepulse_verify::state::Account;
 
     fn item(encoded: &[u8]) -> ListItem<'_> {
         ListItem::decode(encoded).unwrap()
