@@ -211,6 +211,10 @@ The dashboard is served at `/dashboard` and to HTML clients at `/`. It reads
 
 ## Loopback fault check
 
+[RELIABILITY.md](RELIABILITY.md) states the service's reliability promises,
+lists every fault check with its evidence, and also covers the Beacon, host
+and caller fault scripts.
+
 Build the Rust binary and the Go fixture with the checkout's toolchains.
 Use a writable temporary directory for the fixture binary and test data.
 
