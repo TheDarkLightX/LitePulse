@@ -303,18 +303,32 @@ GO-2026-4508 (GHSA-689v-6xwf-5jf3, CVE-2026-26313, high memory use from a
 crafted p2p message) is fixed in go-ethereum v1.17.0, and neither the advisory
 nor the release notes name the commit that fixes it.
 
-Until go-pulse has that fix, `--p2p.fixed-peers` limits who can send
-pulselite p2p messages to the peers listed in its file. In that mode pulselite
-opens no p2p listening port and no discovery socket, and it dials only the
-listed peers. By default it listens on `--p2p.port` and runs discovery, so any
-peer can connect and send eth and snap messages. This limits exposure to the
-listed peers; it doesn't fix the advisory.
+Until go-pulse has that fix, any peer can connect to pulselite and send it eth
+and snap messages: by default it listens on `--p2p.port` and runs discovery.
+
+`--p2p.fixed-peers FILE` limits who can send pulselite p2p messages to the
+peers listed in the file. In that mode pulselite opens no p2p listening port
+and no discovery socket, and it dials only the listed peers. It is a
+measurement profile, not a setting for everyday use:
+
+* It needs rpc mode, no `--upstream` or `--p2p.bootnodes`, a `--datadir` and
+  an `--authrpc.jwtsecret` other than the defaults, and a `--beacon` URL with
+  a numeric loopback address and port.
+* It binds RPC, the Engine API and metrics to ephemeral loopback ports.
+* It turns transaction sending off: `eth_sendRawTransaction` answers
+  "transaction propagation not available".
+* The Docker stack in `deploy/` cannot use it: the stack uses the default
+  data and JWT paths and reaches the consensus client by name
+  (`http://consensus:3500`).
+
+It limits exposure to the listed peers; it doesn't fix the advisory.
 
 Without the GO-2026-4511 fix, an attacker may be able to extract bits of the
 p2p node key, and go-ethereum advises a new node key after the update. For
-pulselite, delete `nodekey` in the data folder (`--datadir`) before the first
-start with this build. pulselite then makes a new key, and the node's ID
-changes.
+pulselite, delete `p2p/nodekey` under the data folder (`--datadir`; in the
+Docker stack, `execution/p2p/nodekey` in the data volume, `DATA_DIR`) before
+the first start with this build. pulselite then makes a new key, and the
+node's ID changes.
 
 To change dependencies (or to move to a newer go-pulse), refresh the folder
 on a machine with network access and commit the result. From the repository
