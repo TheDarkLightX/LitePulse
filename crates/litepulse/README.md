@@ -309,6 +309,57 @@ fetch verified data again. Session and input-buffer charges reserve upper
 bounds. Process RSS also includes allocator arenas, thread stacks, mapped
 code and active request scratch.
 
+## Refusals
+
+Every way the service refuses a request, by layer. A JSON-RPC error's
+`message` gives the particular reason; the [source](src/) has each message
+text beside the condition that produces it.
+
+**Connections.** A connection beyond `--http.max-connections` (or
+`--authrpc.max-connections`) is accepted and closed at once, with no answer.
+
+**HTTP**, on both listeners unless noted:
+
+| Status | Body | When |
+| --- | --- | --- |
+| `400 Bad Request` | `bad request` | The request line or a header is malformed, an HTTP/1.1 request has no `Host`, or `Host`, `Origin`, `Authorization` or a CORS preflight header appears twice. |
+| `401 Unauthorized` | `missing token`, `invalid token`, `missing issued-at`, `token is expired`, `stale token`, `future token` or `invalid local clock` | The Engine listener always, and the public listener with `--http.jwtsecret`: the bearer token is absent, badly signed, or its `iat` is more than 60 seconds from the service's clock. |
+| `403 Forbidden` | `invalid host specified` | Public listener: the `Host` names a host outside `--http.vhosts` (see [Flags](#flags)). |
+| `404 Not Found` | empty | A `GET`, `POST` or `OPTIONS` request to a path that is neither `/` nor one of the operations routes. |
+| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside `/ready`, `/api/status`, `/metrics` and `/dashboard`. |
+| `408 Request Timeout` | `request timeout` | The header did not arrive within 10 seconds, or the body within 25 seconds after it. |
+| `413 Request Entity Too Large` | `content length too large (N>5242880)` | The declared body exceeds 5 MiB. A chunked body that grows past it gets the JSON-RPC parse error below instead. |
+| `415 Unsupported Media Type` | `invalid content type, only application/json is supported` | A `POST`, or a `GET` with a body, whose `Content-Type` is not `application/json`, `application/json-rpc` or `application/jsonrequest`. |
+| `417 Expectation Failed` | `unsupported expectation` | An `Expect` other than `100-continue`, or one on HTTP/1.0. |
+| `431 Request Header Fields Too Large` | `request headers too large` | The header exceeds 1 MiB. |
+| `500 Internal Server Error` | `request buffer unavailable` | The service could not allocate the request buffer. |
+| `501 Not Implemented` | `unsupported transfer encoding` | A `Transfer-Encoding` other than one `chunked`, or one on HTTP/1.0. |
+| `503 Service Unavailable` | the readiness JSON | `GET /ready` while a check is not passing (see [Readiness](#readiness-and-failure-behavior)). |
+
+**JSON-RPC errors** on the public listener, and for the `eth_`, `net_` and
+`web3_` methods on the Engine listener:
+
+| Code | Message | When |
+| --- | --- | --- |
+| `-32700` | `parse error` | The body is not JSON. |
+| `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
+| `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
+| `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
+| `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
+| `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |
+
+**Engine API errors**, on the Engine listener only:
+
+| Code | Message | When |
+| --- | --- | --- |
+| `-32602` | `Invalid parameters` or `invalid params` | The parameters do not have the method's form. |
+| `-38001` | `Unknown payload` | `engine_getPayloadV1` or `V2`: the service builds no payloads. |
+| `-38003` | `Invalid payload attributes` | Withdrawals in V1 attributes, or a beacon root in V2 attributes. |
+| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for too many bodies. |
+| `-38005` | `Unsupported fork` | A V3 method (the service follows Shanghai's rules), or `engine_getPayload` with a payload ID of another version. |
+
 ## Metrics and response telemetry
 
 `GET /metrics` serves Prometheus text on the public listener. It samples
