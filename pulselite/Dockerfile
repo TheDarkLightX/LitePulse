@@ -8,8 +8,10 @@ ENV GOFLAGS=-mod=vendor GOPROXY=off
 WORKDIR /src/pulselite
 COPY pulselite/ .
 COPY version.json /src/version.json
-# Windows checkouts with core.autocrlf=true rewrite vendored .c/.h to CRLF;
-# that breaks the C compiler ("invalid digit in octal constant"). Normalize.
+# /.gitattributes keeps vendored files as their modules ship them in every git
+# checkout, whatever core.autocrlf says. This step stays for build contexts
+# copied some other way: CRLF in vendored .c/.h breaks the C compiler
+# ("invalid digit in octal constant"). Normalize.
 RUN find vendor -type f \( -name '*.c' -o -name '*.h' -o -name '*.go' \) \
       -exec sed -i 's/\r$//' {} +
 RUN --mount=type=cache,target=/root/.cache/go-build \
