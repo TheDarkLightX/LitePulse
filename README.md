@@ -261,7 +261,7 @@ with fewer peers.
 ### Go dependencies
 
 Every Go dependency, including the go-pulse packages pulselite uses, is
-checked into `pulselite/vendor/` (~61 MB, 79 modules). The Docker build sets
+checked into `pulselite/vendor/` (~61 MB, 80 modules). The Docker build sets
 `GOFLAGS=-mod=vendor GOPROXY=off`, so it compiles only from that folder and
 fails rather than fetching anything. Builds work offline and can't receive
 a substituted dependency. The vendored code is the code under review, so
