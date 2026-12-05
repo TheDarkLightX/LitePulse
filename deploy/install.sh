@@ -12,6 +12,9 @@
 # Options:
 #   --archive FILE   install LitePulse from a release archive already on this
 #                    machine; FILE.sha256 must sit beside it
+#   --lighthouse-archive FILE
+#                    use a lighthouse-pulse portable archive already on this
+#                    machine; it must match the checksum below
 #   --no-wait        return once the services are started
 #   Other options go to `litepulse service install`, for example
 #   --network pulsechain-testnet-v4 or --listen 127.0.0.1:8546.
@@ -31,6 +34,10 @@ LIGHTHOUSE_BASE=https://gitlab.com/pulsechaincom/lighthouse-pulse/-/jobs/1371757
 LIGHTHOUSE_SHA256_X86_64=687ac0ff9fa690bdea470693013d86855ccba96ad0fe71bde86730faa05afb9b
 LIGHTHOUSE_SHA256_AARCH64=22ebf9d90a7bee06aac4d0ee84dfb8ec5ee74ab4e5cf8c25a3155ef558251e94
 WAIT=${LITEPULSE_WAIT:-}
+# Download retries stop once their waits would pass an hour: GitLab.com counts
+# an address's unauthenticated requests per hour (60 each hour, its rate-limit
+# documentation), so after an hour the address has a new quota.
+RETRY_WINDOW=3600
 
 fail() {
   echo "install: $*" >&2
@@ -38,23 +45,25 @@ fail() {
 }
 
 archive=""
+lighthouse_local=""
 wait=yes
-want_archive=no
+# The option whose value comes next, if any.
+want=""
 for arg in "$@"; do
   shift
-  if [ "$want_archive" = yes ]; then
-    archive=$arg
-    want_archive=no
-    continue
-  fi
+  case $want in
+    --archive) archive=$arg want="" && continue ;;
+    --lighthouse-archive) lighthouse_local=$arg want="" && continue ;;
+  esac
   case $arg in
-    --archive) want_archive=yes ;;
+    --archive | --lighthouse-archive) want=$arg ;;
     --archive=*) archive=${arg#--archive=} ;;
+    --lighthouse-archive=*) lighthouse_local=${arg#--lighthouse-archive=} ;;
     --no-wait) wait=no ;;
     *) set -- "$@" "$arg" ;;
   esac
 done
-[ "$want_archive" = no ] || fail "--archive needs a file"
+[ -z "$want" ] || fail "$want needs a file"
 case $WAIT in
   *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds" ;;
 esac
@@ -78,18 +87,34 @@ else
   fail "curl or wget is required"
 fi
 
-# fetch URL FILE downloads, and waits once if the server asks. GitLab.com
-# answers 429 with a Retry-After header (seconds until the quota resets) once
-# an address has made 60 unauthenticated requests in an hour, as its
-# rate-limit documentation says; after that wait the quota is new, so one
-# more try follows.
+# The last HTTP status code and Retry-After seconds in $work/headers, if any.
+status() { tr -d '\r' < "$work/headers" | sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | tail -n 1; }
+retry_after() { tr -d '\r' < "$work/headers" | sed -n 's/^ *[Rr]etry-[Aa]fter: *\([0-9][0-9]*\)$/\1/p' | tail -n 1; }
+
+# fetch URL FILE downloads. After a transient answer (408, 429, 500, 502, 503
+# or 504, the codes curl's --retry treats as transient) it waits as long as
+# the server's Retry-After says, or else 1 s doubling each time (curl's own
+# retry backoff), and tries again, until the waits would pass RETRY_WINDOW.
+# Any other failure stops at once.
 fetch() {
-  get "$1" "$2" && return 0
-  pause=$(tr -d '\r' < "$work/headers" | sed -n 's/^ *[Rr]etry-[Aa]fter: *\([0-9][0-9]*\)$/\1/p' | tail -n 1)
-  [ -n "$pause" ] || return 1
-  echo "The server asks this address to wait $pause s (a rate limit); waiting. Ctrl-C stops the install."
-  sleep "$pause"
-  get "$1" "$2"
+  waited=0
+  delay=1
+  while :; do
+    : > "$work/headers"
+    get "$1" "$2" && return 0
+    code=$(status)
+    case $code in
+      408 | 429 | 500 | 502 | 503 | 504) ;;
+      *) return 1 ;;
+    esac
+    pause=$(retry_after)
+    [ -n "$pause" ] || pause=$delay
+    [ $((waited + pause)) -le "$RETRY_WINDOW" ] || return 1
+    echo "The server answered $code; waiting $pause s before trying again. Ctrl-C stops the install."
+    sleep "$pause"
+    waited=$((waited + pause))
+    delay=$((delay * 2))
+  done
 }
 
 started=$(date +%s)
@@ -115,9 +140,14 @@ litepulse=$(find "$work/litepulse" -type f -name litepulse | head -n 1)
 [ -n "$litepulse" ] || fail "no litepulse program in $archive"
 
 lighthouse_archive=lighthouse-$LIGHTHOUSE_VERSION-$arch-unknown-linux-gnu-portable.tar.gz
-echo "Downloading lighthouse-pulse $LIGHTHOUSE_VERSION"
-fetch "$LIGHTHOUSE_BASE/$lighthouse_archive" "$work/$lighthouse_archive" \
-  || fail "could not download $lighthouse_archive"
+if [ -n "$lighthouse_local" ]; then
+  [ -f "$lighthouse_local" ] || fail "$lighthouse_local is not a file"
+  cp "$lighthouse_local" "$work/$lighthouse_archive"
+else
+  echo "Downloading lighthouse-pulse $LIGHTHOUSE_VERSION"
+  fetch "$LIGHTHOUSE_BASE/$lighthouse_archive" "$work/$lighthouse_archive" \
+    || fail "could not download $lighthouse_archive"
+fi
 echo "$lighthouse_sha256  $lighthouse_archive" > "$work/lighthouse.sha256"
 (cd "$work" && sha256sum -c --quiet lighthouse.sha256) || fail "lighthouse-pulse archive checksum mismatch"
 mkdir "$work/lighthouse"

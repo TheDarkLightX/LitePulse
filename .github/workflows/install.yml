@@ -86,18 +86,73 @@ jobs:
           sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
           rm -r "$name"
           echo "ARCHIVE=$RUNNER_TEMP/release/$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Name the lighthouse-pulse archive the installer pins
+        id: lighthouse
+        run: |
+          value() { sed -n "s/^$1=//p" deploy/install.sh; }
+          echo "file=lighthouse-$(value LIGHTHOUSE_VERSION)-x86_64-unknown-linux-gnu-portable.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "base=$(value LIGHTHOUSE_BASE)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(value LIGHTHOUSE_SHA256_X86_64)" >> "$GITHUB_OUTPUT"
+          echo "window=$(value RETRY_WINDOW)" >> "$GITHUB_OUTPUT"
+      # GitLab.com allows an address 60 unauthenticated requests an hour, and
+      # runners share addresses, so a job downloads the archive at most once
+      # and saves it for later runs. Every install phase gets it through
+      # --lighthouse-archive, which checks it against the installer's checksum.
+      - name: Restore the lighthouse-pulse archive
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: ${{ steps.lighthouse.outputs.file }}-${{ steps.lighthouse.outputs.sha256 }}
+      - name: Download the lighthouse-pulse archive once
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          FILE: ${{ steps.lighthouse.outputs.file }}
+          BASE: ${{ steps.lighthouse.outputs.base }}
+          WINDOW: ${{ steps.lighthouse.outputs.window }}
+        # curl honours Retry-After and otherwise waits 1 s, doubling. The
+        # retry count is the least whose backoff alone fills the installer's
+        # RETRY_WINDOW, so --retry-max-time (that window) is what ends them.
+        run: |
+          retries=0
+          while [ $(((1 << retries) - 1)) -lt "$WINDOW" ]; do retries=$((retries + 1)); done
+          mkdir -p "$RUNNER_TEMP/lighthouse"
+          start=$(date +%s)
+          curl -fsSL --retry "$retries" --retry-max-time "$WINDOW" -o "$RUNNER_TEMP/lighthouse/$FILE" "$BASE/$FILE"
+          echo "download: NOTE lighthouse-pulse archive downloaded in $(($(date +%s) - start)) s" | tee -a "$CHECK_RESULTS"
+      - name: Check the lighthouse-pulse archive
+        env:
+          FILE: ${{ steps.lighthouse.outputs.file }}
+          SHA256: ${{ steps.lighthouse.outputs.sha256 }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          (cd "$RUNNER_TEMP/lighthouse" && echo "$SHA256  $FILE" | sha256sum -c --quiet)
+          echo "LIGHTHOUSE_ARCHIVE=$RUNNER_TEMP/lighthouse/$FILE" >> "$GITHUB_ENV"
+          if [ "$HIT" = true ]; then from="a saved copy"; else from="this run's download"; fi
+          echo "download: NOTE every install uses the lighthouse-pulse archive from $from," \
+            "so the install times leave out its download" | tee -a "$CHECK_RESULTS"
+      - name: Save the lighthouse-pulse archive for later runs
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: ${{ steps.lighthouse.outputs.file }}-${{ steps.lighthouse.outputs.sha256 }}
       - name: Install as root with one command from an empty folder
-        run: deploy/scripts/check-service-install.sh root "$ARCHIVE" --network "$NETWORK"
+        run: >-
+          deploy/scripts/check-service-install.sh root "$ARCHIVE"
+          --lighthouse-archive "$LIGHTHOUSE_ARCHIVE" --network "$NETWORK"
       - name: Enabled at boot (read from the units; no reboot is run)
         run: deploy/scripts/check-service-install.sh boot
       - name: Restart after each service's main process is killed
         run: deploy/scripts/check-service-install.sh restart
       - name: Upgrade in place by running the installer again, with no options
-        run: deploy/scripts/check-service-install.sh upgrade "$ARCHIVE"
+        run: deploy/scripts/check-service-install.sh upgrade "$ARCHIVE" --lighthouse-archive "$LIGHTHOUSE_ARCHIVE"
       - name: Uninstall with --purge
         run: deploy/scripts/check-service-install.sh uninstall
       - name: Install as the runner user with lingering on, then uninstall
-        run: deploy/scripts/check-service-install.sh user "$ARCHIVE" --network "$NETWORK"
+        run: >-
+          deploy/scripts/check-service-install.sh user "$ARCHIVE"
+          --lighthouse-archive "$LIGHTHOUSE_ARCHIVE" --network "$NETWORK"
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

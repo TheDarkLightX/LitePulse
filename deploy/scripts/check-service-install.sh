@@ -3,7 +3,7 @@
 #
 #   check-service-install.sh root ARCHIVE [INSTALL OPTIONS]   install as root from an empty folder
 #   check-service-install.sh restart                          kill each service; it must come back
-#   check-service-install.sh upgrade ARCHIVE                  install again; the state must stay
+#   check-service-install.sh upgrade ARCHIVE [OPTIONS]        install again; the state must stay
 #   check-service-install.sh boot                             both services are enabled at boot
 #   check-service-install.sh uninstall                        uninstall --purge leaves nothing
 #   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on
@@ -57,7 +57,7 @@ install_from_empty() {
   rmdir "$empty" || fail "the installer left files in the folder it was run from"
   say "PASS one command from an empty folder to a verified read: $took s"
   # The installer's own lines on the downloads, including any wait a server asked for.
-  { grep -E '^(Downloaded and checked|The server asks)' "$output" || true; } |
+  { grep -E '^(Downloaded and checked|The server answered)' "$output" || true; } |
     while read -r line; do say "NOTE $line"; done
   rm "$output"
 }
@@ -96,8 +96,11 @@ case $phase in
     say "PASS verified read again: $(since "$start") s after both restarts"
     ;;
   upgrade)
+    # OPTIONS are the installer's own (such as --lighthouse-archive); no
+    # service option is passed, so the recorded choices must carry over.
     archive=$(realpath "${1:?archive}")
-    extra=()
+    shift
+    extra=("$@")
     # The JWT secret, LitePulse's node key and the recorded install choices.
     kept=(/var/lib/litepulse/jwt.hex /var/lib/litepulse/litepulse/nodekey /var/lib/litepulse/service.json)
     before=$(sudo sha256sum "${kept[@]}")

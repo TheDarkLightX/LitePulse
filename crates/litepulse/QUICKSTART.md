@@ -21,8 +21,11 @@ and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
 release archive and checks it against the checksum file published with the
 release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
 written in the installer itself. GitLab.com allows each address 60
-unauthenticated requests an hour; if it asks the installer to wait, the
-installer says for how long, waits, and tries once more. Nothing needs editing.
+unauthenticated requests an hour. If a download server answers with a
+temporary error, the installer says so, waits as long as the server asks (or
+1 s, doubling), and tries again for up to an hour in all. With
+`--lighthouse-archive FILE` it uses a lighthouse-pulse archive you already
+have, after the same checksum check. Nothing needs editing.
 
 To read the installer before running it, download it first:
 
