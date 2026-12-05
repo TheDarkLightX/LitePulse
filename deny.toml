@@ -4,21 +4,10 @@
 all-features = true
 
 [advisories]
-# Every known vulnerability, unsound crate and yanked version in a resolved package fails the check. Each exception
-# below names where the crate enters and why it is accepted, and is removed when its condition ends.
+# Every known vulnerability, unmaintained or unsound crate and yanked version in a resolved package fails the check,
+# with no exception. The three crates whose latest releases still required k256 0.13, p256 0.13 or paste are patched
+# copies in `third_party/` (see the workspace Cargo.toml).
 yanked = "deny"
-ignore = [
-    # crypto-bigint 0.5.5: timing variability in operations meant to be constant-time; fixed in 0.7.6. It enters only
-    # through k256 0.13 and p256 0.13, which revm (its signature precompiles) and alloy (alloy-primitives,
-    # alloy-eip7702) use to recover or verify public keys from public signatures; no secret passes through them.
-    # LitePulse's own crates use k256 0.14, which resolves crypto-bigint 0.7.8 or later, for the node key, the
-    # handshake and signature recovery (`cargo tree -i crypto-bigint@0.5.5` lists only revm and alloy paths). The
-    # exception is removed when revm and alloy move to k256 0.14.
-    { id = "RUSTSEC-2026-0387", reason = "only revm and alloy, on public signatures; LitePulse's crates use k256 0.14" },
-    # paste: unmaintained, no known vulnerability, no maintained successor; a procedural macro of alloy-primitives
-    # that runs at compile time and puts no code of its own into the binary.
-    { id = "RUSTSEC-2024-0436", reason = "unmaintained compile-time macro of alloy-primitives; no vulnerability" },
-]
 
 [licenses]
 # The project's dependency licence list. LitePulse itself is Apache-2.0. Copyleft (GPL, LGPL, AGPL, MPL, SSPL) and

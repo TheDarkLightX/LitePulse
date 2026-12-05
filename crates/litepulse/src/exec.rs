@@ -1,6 +1,8 @@
 //! PulseChain simulation over caller-supplied state access.
 
 pub mod estimate;
+#[cfg(test)]
+mod precompile_vectors;
 
 use std::marker::PhantomData;
 

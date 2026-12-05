@@ -4,6 +4,8 @@
 !rust-toolchain.toml
 !crates/
 !crates/**
+!third_party/
+!third_party/**
 !pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
 !LICENSE.txt
 **/target

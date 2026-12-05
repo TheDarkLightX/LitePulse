@@ -111,3 +111,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the image as deploy/docker-compose.yml does
         run: docker build --file pulselite/Dockerfile --tag pulselite:check .
+
+  rust-image:
+    name: Rust service container image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build deploy/litepulse.Dockerfile from the repository root
+        run: docker build --file deploy/litepulse.Dockerfile --tag litepulse:check .
+      - name: The image's binary starts
+        run: docker run --rm --entrypoint /usr/local/bin/litepulse litepulse:check --help > /dev/null

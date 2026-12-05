@@ -11,3 +11,11 @@ members = [
     "crates/litepulse-wire",
 ]
 resolver = "3"
+
+# Patched copies of the three crates that still required k256 0.13, p256 0.13 or paste, which brought in crates with
+# open advisories (crypto-bigint 0.5.5 through elliptic-curve 0.13, and the unmaintained paste). Each folder's
+# PATCHED.md gives the upstream version, its checksum and every change.
+[patch.crates-io]
+alloy-eip7702 = { path = "third_party/alloy-eip7702-0.6.4" }
+alloy-primitives = { path = "third_party/alloy-primitives-1.7.3" }
+revm-precompile = { path = "third_party/revm-precompile-43.0.3" }
