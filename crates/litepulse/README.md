@@ -39,9 +39,13 @@ remain optimistic.
 
 ## Flags
 
-`litepulse --help` prints the same defaults. Byte and connection limits accept
-positive values. The port in a listen address can be zero to let the OS
-choose a free port.
+`litepulse --help` prints the same defaults. Each flag takes its value as the
+next argument, as in `--listen 127.0.0.1:8546`; the form `--listen=...` is
+refused. Byte and connection limits accept positive values. The port in a
+listen address can be zero to let the OS choose a free port. `--http.vhosts`,
+`--http.corsdomain` and `--disk.watch` take comma-separated lists. The disk
+limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
+`1.5TB`; a plain number is bytes.
 
 | Flag | Unit | Default | Reason |
 | --- | --- | --- | --- |
@@ -77,8 +81,13 @@ choose a free port.
 | `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
 | `--authrpc.max-connections` | connections | `4` | Reserve independent slots using the measured HTTP connection profile. |
 
-The Go RPC port, four block windows, and two disk limits come from
-[`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L97).
+The Go RPC port and four block windows come from
+[`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L102),
+and the two disk limits from its
+[RPC-mode defaults](../../pulselite/internal/config/config.go#L44).
+As in the Go service, `--logs.window` is raised to at least `--blocks.window`
+and `--headers.window` to at least `--logs.window`, and the headers window
+must then be at least 300 blocks, since `BLOCKHASH` reads 256 ancestors.
 Rust binds loopback by default. The public listener applies three access
 rules, in go-ethereum's order (`node/rpcstack.go`):
 
@@ -100,7 +109,8 @@ rules, in go-ethereum's order (`node/rpcstack.go`):
    `401 Unauthorized`.
 
 A nonloopback `--listen` address exposes the listener to the network, so the
-service refuses to start with one unless `--http.jwtsecret` is set. The
+service refuses to start with one unless `--http.jwtsecret` or
+`--http.unauthenticated` is set. The
 container image listens on all of its own interfaces and passes
 `--http.unauthenticated`; publish its port on loopback only, as
 [`docker-compose.litepulse.yml`](../../deploy/docker-compose.litepulse.yml)
@@ -172,7 +182,7 @@ admitted peers so one can replace a failed peer.
 The signed policy prioritizes signed compatible fork records that advertise
 SNAP. It widens at discovery exhaustion or after the SNAP response interval
 without an eligible preferred candidate. The fork policy uses the Go
-[static fork filter](../../pulselite/internal/p2pnet/node.go#L288).
+[static fork filter](../../pulselite/internal/p2pnet/node.go#L291).
 Session Status is checked again against the active head.
 The default adaptive policy reduces the number of new attempts when a peer is
 held. Set `LITEPULSE_PEER_POLICY=signed` to retain the fixed fan-out.
@@ -183,12 +193,34 @@ are the default 50 peer capacity, the outbound ratio of three, and the
 [dial history and inbound throttle](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/server.go#L45).
 
 A discovery pass caps its identities and queries at the Go discovery table's
-bucket capacity. It uses the Go refresh interval as its deadline. The manager
+capacity: 17 buckets of 16 nodes, 272 in all. It uses the Go refresh interval as its deadline. The manager
 pauses discovery when it holds enough serving peers. The peer book keeps the
 most recent 16 admissions and ignores entries older than the Go discovery seed
 age. It writes the book to `p2p/verified-peers.txt` under the data directory.
 The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 [Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
+
+## JSON-RPC methods
+
+The public listener answers the methods below, and any other method gets
+`-32601`. The Engine listener answers them too, besides its `engine_` methods.
+
+| Methods | Answer |
+| --- | --- |
+| `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | Verified state at a block within `--state.window` of the head. |
+| `eth_call`, `eth_estimateGas` | Executed locally on verified state. |
+| `eth_sendRawTransaction` | Checked, then sent to peers (see [Transaction submission](#transaction-submission)). |
+| `eth_getBlockByNumber`, `eth_getBlockByHash` | Checked headers within `--headers.window`, with bodies within `--logs.window`. |
+| `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getBlockReceipts` | Checked bodies and receipts within `--logs.window`. |
+| `eth_getLogs` | Checked receipts within `--logs.window`. A query that matches more than 10,000 logs is refused with `query returned more than 10000 results` (`-32000`), the Go service's cap. |
+| `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` | Computed from checked recent blocks. |
+| `eth_chainId`, `net_version`, `eth_blockNumber`, `eth_syncing`, `net_peerCount`, `net_listening`, `web3_clientVersion`, `web3_sha3` | The network's identity, the verified head, the peer count, and local facts. |
+| `eth_accounts`, `eth_mining`, `eth_hashrate`, `eth_getUncleCountByBlockHash`, `eth_getUncleCountByBlockNumber` | Constants: `[]`, `false`, `0x0`, `0x0` and `0x0`. |
+
+Two answers differ from the Go service's. `net_peerCount` is the number of
+open `eth` peer sessions; the Go service always answers `0x0`. `net_listening`
+is `false`, since the service only dials out; the Go service listens on its
+devp2p port and answers `true`.
 
 ## Transaction submission
 
@@ -205,30 +237,33 @@ returns it. Admission and relay share the 25-second chain RPC budget.
 | Order | Refusal | Message |
 | --- | --- | --- |
 | 1 | Parameters are not one `0x` byte string (`-32602`) | `expected one 0x-prefixed transaction byte string` |
-| 2 | The bytes are not one canonical transaction | the decoder's reason |
-| 3 | A protected transaction names another chain | `invalid chain id N (want 369)` |
-| 4 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
-| 5 | The signature does not recover a sender | the signature's reason |
-| 6 | The head has no authenticated state root | `verified state root unavailable` |
-| 7 | The service runs without chain data | `verified state reader unavailable` |
-| 8 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
-| 9 | The verified account is for another root | `verified sender state is for a different root` |
-| 10 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
-| 11 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
-| 12 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
-| 13 | No peer session is open | `no p2p peers to broadcast to` |
-| 14 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
-| 15 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
-| 16 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
-| 17 | The service is shutting down | `peer pool closed` |
-| 18 | The peer pool's state cannot be read | `peer pool state unavailable` |
-| 19 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
+| 2 | Memory for the decoded bytes cannot be reserved | `transaction input allocation failed` |
+| 3 | The bytes are not one canonical transaction | the decoder's reason |
+| 4 | A protected transaction names another chain | `invalid chain id N (want 369)` |
+| 5 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
+| 6 | The signature does not recover a sender | the signature's reason |
+| 7 | The head has no authenticated state root | `verified state root unavailable` |
+| 8 | The state reader is missing (only in library use: without `--beacon`, the program refuses at row 5) | `verified state reader unavailable` |
+| 9 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
+| 10 | The verified account is for another root | `verified sender state is for a different root` |
+| 11 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
+| 12 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
+| 13 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
+| 14 | No peer session is open | `no p2p peers to broadcast to` |
+| 15 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
+| 16 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
+| 17 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
+| 18 | The service is shutting down | `peer pool closed` |
+| 19 | The peer pool's state cannot be read | `peer pool state unavailable` |
+| 20 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
 
-Rows 13 to 19 describe one broadcast that completed no write. A stop in rows
-16 to 19 is reported when one ended it; otherwise a failed write is reported
-before a busy session, and a busy session before no session. Rows 1 to 11
-follow the Go service's checks and messages; rows 12 and 13 use its wording.
-The chain ID in row 3 is the selected network's.
+Rows 14 to 20 describe one broadcast that completed no write. A stop in rows
+17 to 20 is reported when one ended it; otherwise a failed write is reported
+before a busy session, and a busy session before no session. Rows 4, 5, 11
+and 12 use the Go service's messages, and rows 13 and 14 its wording. Rows 7
+to 10 are stricter than the Go service: when its state read fails, it skips
+the nonce and balance checks and sends the transaction. The chain ID in row 4
+is the selected network's.
 
 ## Readiness and failure behavior
 
@@ -360,7 +395,7 @@ text beside the condition that produces it.
 | `-32602` | `Invalid parameters` or `invalid params` | The parameters do not have the method's form. |
 | `-38001` | `Unknown payload` | `engine_getPayloadV1` or `V2`: the service builds no payloads. |
 | `-38003` | `Invalid payload attributes` | Withdrawals in V1 attributes, or a beacon root in V2 attributes. |
-| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for too many bodies. |
+| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for more than 1024 bodies. |
 | `-38005` | `Unsupported fork` | A V3 method (the service follows Shanghai's rules), or `engine_getPayload` with a payload ID of another version. |
 
 ## Metrics and response telemetry

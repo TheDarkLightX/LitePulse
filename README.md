@@ -11,9 +11,9 @@ Apache-2.0.
 ## Credit
 
 LitePulse started as a fork of [PulseChain Lite RPC](https://gitlab.com/DevJuyoung/pulsechain-lite-rpc) by
-DevJuyoung, taken at commit `ea16eb2`. The Go service in `pulselite/`, its deployment scripts in `deploy/` and
-the second half of this document are their work. So is the idea everything here builds on: a private RPC that
-trusts only a consensus client and verifies whatever peers send. Thank you, DevJuyoung.
+DevJuyoung, taken at commit `ea16eb2`. The Go service in `pulselite/`, its Compose stack, scripts and proxy in
+`deploy/` and the second half of this document are their work. So is the idea everything here builds on: a private
+RPC that trusts only a consensus client and verifies whatever peers send. Thank you, DevJuyoung.
 
 From that commit on, the two projects are developed separately. Questions, issues and requests about LitePulse
 belong in this repository, not upstream.
@@ -95,14 +95,17 @@ implementation, a capture from a live network session, or raw data for a timing 
 crates/                 the Rust crates listed above
 bench/                  workload sampling and freezing, analysis of benchmark rows
 pulselite/              the Go service (from upstream); every Go dependency is vendored in vendor/
-deploy/                 Docker Compose files, scripts and proxy for the Go service (from upstream)
+deploy/                 Compose files, scripts and proxy for the Go service (from upstream), and LitePulse's
+                        installer, systemd unit, Dockerfile, Compose overlay and their check scripts
 pulsechain-mainnet/     PulseChain mainnet node configuration and notes, as shipped upstream
+third_party/            patched copies of three Rust crates (see each PATCHED.md), used through
+                        [patch.crates-io] in Cargo.toml
 ```
 
 ## Licence
 
-Apache-2.0, see [LICENSE.txt](LICENSE.txt). The Go dependencies vendored under `pulselite/vendor/` keep their
-own licences.
+Apache-2.0, see [LICENSE.txt](LICENSE.txt). The Go dependencies vendored under `pulselite/vendor/` and the
+crates under `third_party/` keep their own licences.
 
 ---
 
@@ -126,8 +129,8 @@ estimates, receipts and recent logs, and broadcasts your transactions.
 
 It runs next to an **official, unmodified** PulseChain consensus client
 (lighthouse-pulse; checkpoint sync, JWT Engine API) and gets all execution
-data from the **PulseChain devp2p network**, using the same `eth/69` and `snap/1`
-protocols go-pulse nodes use to sync each other:
+data from the **PulseChain devp2p network**, using the same `eth/68`, `eth/69` and
+`snap/1` protocols go-pulse nodes use to sync each other:
 
 * **No full state on disk.** The accounts, storage slots and contract code a
   request touches are fetched from ordinary go-pulse peers and **verified
@@ -150,8 +153,8 @@ protocols go-pulse nodes use to sync each other:
              verified partial state (trie.VerifyProof, hash links)
                             │                                   ▲
              bounded cache + recent block window                │ snap/1: range proofs, trie nodes, code
-                                                                │ eth/68: headers, bodies, receipts,
-                                         PulseChain devp2p peers   tx broadcast
+                                                                │ eth/68, eth/69: headers, bodies,
+                                         PulseChain devp2p peers   receipts, tx broadcast
 ```
 
 ## At a glance
@@ -213,11 +216,12 @@ bash scripts/setup.sh
 ```
 
 The script writes the settings into `deploy/.env`, runs
-`docker compose up -d --build`, and **waits until the node reports ready**:
+`docker compose up -d --build`, and **waits until the node reports ready**
+(at most 20 minutes):
 
 ```
 Dashboard + RPC: http://127.0.0.1:8545  (open it in a browser)
-Waiting for the node to become ready ...
+Waiting for the node to become ready (Ctrl+C to stop waiting; the node keeps running)...
   [21:31:01] Starting: waiting for the consensus client.
 READY: serving verified state and accepting transactions.
 Wallet settings: RPC URL http://127.0.0.1:8545 | Chain ID 369 | Symbol PLS | Explorer https://scan.pulsechain.com
@@ -228,8 +232,8 @@ network), `-Proxy` / `--proxy` (single endpoint on :8080 that also exposes
 the Beacon API), `-NoWait` / `--no-wait`.
 
 For more peers, open/forward **TCP+UDP 30303** (execution p2p) and
-**TCP+UDP 13000** (consensus p2p) on your router. It works without this,
-with fewer peers.
+**TCP+UDP 13000** (consensus p2p; with prysm, TCP 13000 and UDP 12000) on
+your router. It works without this, with fewer peers.
 
 ### Troubleshooting the first start
 
@@ -263,9 +267,9 @@ with fewer peers.
 ### Go dependencies
 
 Every Go dependency, including the go-pulse packages pulselite uses, is
-checked into `pulselite/vendor/` (~61 MB, 80 modules). The Docker build sets
-`GOFLAGS=-mod=vendor GOPROXY=off`, so it compiles only from that folder and
-fails rather than fetching anything. Builds work offline and can't receive
+checked into `pulselite/vendor/` (~56 MB in 3,150 files, 80 modules). The
+Docker build sets `GOFLAGS=-mod=vendor GOPROXY=off`, so it compiles only from
+that folder and fails rather than fetching anything. Builds work offline and can't receive
 a substituted dependency. The vendored code is the code under review, so
 changes to it show up in diffs like any other source.
 
@@ -361,15 +365,17 @@ badge (**Ready** / Syncing / Starting / Not working) and four checks. Each
 check shows a green ✓ when done, a **spinner** while it is still working
 (starting up, syncing, connecting to peers, retrying a read), and a red ✕
 only when something has stopped working: the consensus client unreachable
-5 minutes after startup, no new blocks for 5 minutes although it is synced,
-no peers 5 minutes after startup, or state reads failing for 2 minutes.
+for 3 minutes (after the first 5 minutes), its sync stalled for 5 minutes,
+no new block for 5 minutes although it is synced, no execution peer or no
+peer serving state 5 minutes after startup, or state reads failing for
+2 minutes.
 The node is ready (serving verified state and accepting transactions) when
 all four are green:
 
 | Check | Passes when |
 |---|---|
 | Consensus client synced | lighthouse is reachable and at most 2 slots behind the wall clock (its head is reported "optimistic", which is expected with validation off) |
-| Following the chain head | the newest block is less than 90 s old and at most 3 blocks behind the network |
+| Following the chain head | the newest block is at most 90 s old and at most 3 blocks behind the network |
 | Connected to PulseChain peers | at least one execution peer, and one serving state (snap) |
 | Verified state reads working | a Merkle-verified state read at (or within 6 blocks of) the newest block succeeded |
 
@@ -380,10 +386,11 @@ latest blocks.
 For scripts and monitoring:
 
 * `GET http://127.0.0.1:8545/ready` returns **200** when ready and **503**
-  otherwise, with the failing checks in the JSON body.
+  otherwise, with every check and its state in the JSON body.
 * `GET /api/status` returns the full dashboard data as JSON.
 * `eth_syncing` returns `false` once the head is within 3 blocks of the
-  network, and a `{currentBlock, highestBlock}` object while catching up.
+  network, and a `{startingBlock, currentBlock, highestBlock}` object while
+  catching up.
 
 **Start time:** every start (first or later) checkpoint-syncs lighthouse to
 the current finalized block; in testing the node was **ready 42 s** after
@@ -415,9 +422,14 @@ settings off (`LH_FRESH_START=false`, `LH_DB_BUDGET_MB=0`).
 
 Smaller footprint: `LH_DB_BUDGET_MB=1000` (re-checkpoints about every 4 h of
 uptime instead of every ~9 h) and `CACHE_MAX_BYTES=512MiB` keep chain data
-under ~2 GB. Lighthouse's own debug log files are disabled
-(`--logfile-max-number=0`), and Docker keeps at most 3 × 10 MB of console
-logs per container.
+under ~2 GB. Set them in `deploy/.env` and run `docker compose up -d`: the
+setup scripts write `LH_DB_BUDGET_MB=2000` (0 in the validator modes) on every
+run, together with `PULSELITE_MODE`, `PULSELITE_EXPERIMENTAL_VALIDATOR`,
+`LH_FRESH_START`, `LIGHTHOUSE_EXTRA_FLAGS`, `COMPOSE_PROFILES` and `RPC_BIND`.
+Lighthouse's own debug log files are disabled (`--logfile-max-number=0`).
+Docker keeps at most 3 × 10 MB of console logs for the execution and
+lighthouse containers and 3 × 50 MB for prysm; the proxy and validator
+containers use Docker's own log settings.
 
 ## Point your wallet or dapp at it
 
@@ -449,10 +461,12 @@ Batch requests are supported (up to 100 per batch).
 
 ## Sending transactions
 
-`eth_sendRawTransaction` checks the signed transaction against verified
-state (chain ID, nonce not already used, enough balance for gas + value),
-then **broadcasts it directly to the connected PulseChain peers**, the same
-way a full node propagates transactions. It returns the hash immediately. Once a
+`eth_sendRawTransaction` checks the signed transaction's chain ID (when the
+transaction is replay-protected) and, against verified state, that its nonce
+is not already used and the balance covers gas + value. If that state read
+fails, it skips the nonce and balance checks. It then **broadcasts the
+transaction directly to the connected PulseChain peers**, the same way a full
+node propagates transactions. It returns the hash immediately. Once a
 validator includes it, `eth_getTransactionReceipt` returns the receipt
 (usually within one or two 10 s blocks). There's no local mempool: pending
 transactions aren't visible through this node, and wallets track their own
@@ -464,8 +478,9 @@ pending nonces as usual.
   (≈ 20 minutes), because that's what snap peers serve.
 * Blocks/receipts/logs only for the latest **~1024 blocks**; there's no
   archive, `debug_*`/`trace_*`, `eth_getProof`, filters/subscriptions or
-  txpool. Use an explorer for history. Out-of-window requests fail fast with
-  a clear `not available` error.
+  txpool. Use an explorer for history. State and log requests outside the
+  window fail fast with a `not available` error (-32000); block, transaction
+  and receipt lookups outside it return `null`.
 * Cold reads cost a network round trip (~150–500 ms); cached reads take a few ms.
 
 ## Managing the stack
@@ -482,8 +497,9 @@ Run from `deploy/`:
 | Erase all data | `docker compose down -v` |
 
 Data lives in the Docker named volume `pulselite-data` (`DATA_DIR` in
-`.env`). On Linux you can use a host path such as `./data` instead; on
-Docker Desktop keep the named volume, because bind mounts are very slow for databases.
+`.env`), which Docker lists as `pulselite_pulselite-data`. On Linux you can
+use a host path such as `./data` instead; on Docker Desktop keep the named
+volume, because bind mounts are very slow for databases.
 
 | Endpoint | Address |
 |---|---|
@@ -507,7 +523,7 @@ not affected, which is why it is the default.
 | Mode | Executes every block | Validator duties | Public RPC |
 |---|---|---|---|
 | `rpc` (default) | no: consensus client runs optimistically | **no** | full |
-| `validator` (experimental) | yes | yes (attest + propose) | status methods only (`eth_chainId`, `eth_blockNumber`, `eth_syncing`) |
+| `validator` (experimental) | yes | yes (attest + propose) | status methods only (`eth_chainId`, `eth_blockNumber`, `eth_syncing`, and the `net_*` and `web3_*` methods) |
 | `full` (experimental) | yes | yes (attest + propose) | full |
 
 In `rpc` mode lighthouse runs with `--disable-deposit-contract-sync`
@@ -535,7 +551,8 @@ validates payloads and builds blocks.
 1. Run in `full` or `validator` mode with the experimental flag.
 2. Import keys with the lighthouse-pulse (or prysm-pulse) validator tooling
    into `<DATA_DIR>/validator/<client>`, set `FEE_RECIPIENT` in `.env`.
-3. Start with `-Validator` (adds the `validator` profile).
+3. Start with `-Validator` (adds the `validator` profile, or `validator-prysm`
+   with prysm).
 
 * **Attesting** needs a non-optimistic head, i.e. pulselite must answer
   `VALID` in time. Check `curl 127.0.0.1:3500/eth/v1/node/syncing`
@@ -557,7 +574,7 @@ validates payloads and builds blocks.
 | Headers | eth `GetBlockHeaders` | by hash, or parent-hash linkage to a consensus-trusted header |
 | Bodies / receipts | eth `GetBlockBodies` / `GetReceipts` | transactions/withdrawals/uncles roots, receipts root |
 | Deposit logs | headers (bloom filter) + receipts of matching blocks | header chain linked back from the finalized block; receipts root |
-| Checkpoint state (consensus client) | `checkpoint.pulsechain.com`, once at first start | weak-subjectivity checkpoint (inherent to checkpoint sync) |
+| Checkpoint state (consensus client) | `checkpoint.pulsechain.com`, at every start in rpc mode (`LH_FRESH_START=true`), otherwise at the first start | weak-subjectivity checkpoint (inherent to checkpoint sync) |
 
 No RPC provider is contacted. `--upstream` can opt in to RPC endpoints
 instead of p2p (same verification), but is empty by default.
@@ -590,21 +607,31 @@ imports optimistically. `INVALID` is only returned for malformed payloads.
 
 | Method | Notes |
 |---|---|
-| `eth_chainId`, `net_version`, `net_listening`, `net_peerCount`, `web3_clientVersion`, `web3_sha3`, `eth_syncing`, `eth_blockNumber`, `eth_accounts`, `eth_mining`, `eth_hashrate` | |
+| `eth_chainId`, `net_version`, `net_listening`, `net_peerCount`, `web3_clientVersion`, `web3_sha3`, `eth_syncing`, `eth_blockNumber`, `eth_accounts`, `eth_mining`, `eth_hashrate` | `net_peerCount` always returns `0x0` |
 | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | verified; `latest`/`safe`/`finalized`/number/hash within the state window (~120 blocks, what snap peers serve) |
 | `eth_call`, `eth_estimateGas` | verified state; state/block overrides not supported |
 | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, … | headers for 8192 blocks, bodies for 1024 blocks |
 | `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getLogs` | 1024-block window only (no log history) |
 | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` | computed from the window |
-| `eth_sendRawTransaction` | checked against verified nonce/balance, broadcast to devp2p peers |
+| `eth_sendRawTransaction` | checked against verified nonce/balance when that state read succeeds, broadcast to devp2p peers |
 
 Not supported: historical state beyond the window, archive/`debug_*`/`trace_*`,
-`eth_getProof`, filters/subscriptions, pending state, txpool. Outside-window
-requests fail fast with a clear `-32000 ... not available` error.
+`eth_getProof`, filters/subscriptions, txpool. `pending` is answered as
+`latest` (there is no mempool). State and log requests outside the window
+(state methods, `eth_call`, `eth_estimateGas`, `eth_getLogs`,
+`eth_getBlockReceipts`, `eth_feeHistory`) fail fast with a
+`-32000 ... not available` error; block, transaction and receipt lookups
+outside it return `null`.
 
 ## Configuration
 
-All flags have `PULSELITE_*` environment equivalents (see `deploy/.env`).
+Every flag has a `PULSELITE_*` environment variable: the flag's name in
+capitals, with `.` and `-` written as `_` (`--logs.window` is
+`PULSELITE_LOGS_WINDOW`). The one exception is `--authrpc.jwtsecret`, which is
+`PULSELITE_JWT`. The Compose stack passes only the variables listed in
+`deploy/docker-compose.yml`, mostly from settings in `deploy/.env`.
+`PULSELITE_TRACE=FILE`, which has no flag, appends one JSON line per JSON-RPC
+request to FILE with its timings; tracing is off when it is unset.
 
 | Flag | Default | |
 |---|---|---|
@@ -615,8 +642,19 @@ All flags have `PULSELITE_*` environment equivalents (see `deploy/.env`).
 | `--p2p.fixed-peers` | unset | RPC isolation profile with one numeric enode per line, a loopback Beacon URL, explicit data and JWT paths, and ephemeral loopback listeners. Disables peer discovery, inbound devp2p and transaction propagation. |
 | `--upstream` | *(empty)* | opt-in RPC endpoints instead of p2p |
 | `--logs.window` / `--headers.window` / `--blocks.window` | 1024 / 8192 / 128 | bodies+receipts / headers / side-chain retention |
-| `--cache.max-bytes` / `--disk.limit` / `--disk.total-limit` | rpc: `1GiB` / `3GiB` / `8GB`; validator/full: `4GiB` / `10GiB` / `25GB` | cache cap; hard limits (execution / execution+consensus), exceeding them exits non-zero. Empty env values use the mode default |
+| `--cache.max-bytes` / `--disk.limit` / `--disk.total-limit` | rpc: `1GiB` / `3GiB` / `8GB`; validator/full: `4GiB` / `10GiB` / `25GB` | cache cap; hard limits (execution / execution+consensus), exceeding them exits non-zero, and Compose then restarts the container. Empty env values use the mode default |
 | `--exec.deadline` | `7s` | experimental modes: max time `newPayload` waits before answering `SYNCING` |
+| `--datadir` | `/blockchain/execution` | data directory |
+| `--rpc.addr` | `0.0.0.0` | public RPC listen address inside the container |
+| `--authrpc.addr` / `--authrpc.port` / `--authrpc.jwtsecret` | `0.0.0.0` / 8551 / `/blockchain/jwt.hex` | Engine API for the consensus client, and the path of the shared JWT secret |
+| `--beacon` | `http://consensus:3500` | the consensus client's Beacon REST endpoint |
+| `--metrics.addr` | `0.0.0.0:6060` | metrics, `/health` and `/ready`; empty turns them off |
+| `--state.window` | 120 | blocks behind the head for which upstream state is assumed available |
+| `--disk.watch` / `--disk.interval` / `--disk.fail-hard` | empty / `1m` / `true` | comma-separated extra directories counted in the total (Compose: the consensus data); how often disk use is measured; whether exceeding a hard limit exits |
+| `--exec.max-rounds` / `--exec.sibling-depth` / `--exec.prefetch-parallel` | 40 / 6 / -1 | fetch-and-execute rounds per block or call; trie depth (nibbles) searched for collapse siblings; per-transaction prefetch runs (-1: 0 with p2p, 64 with `--upstream`) |
+| `--rpc.gascap` / `--rpc.evmtimeout` | 50000000 / `20s` | gas cap and time limit for `eth_call` and `eth_estimateGas` |
+| `--miner.gaslimit` / `--miner.extradata` | 0 / `pulselite` | experimental modes: built payloads' target gas limit (0 keeps the parent's) and extra data |
+| `--log.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 
 ## Reproduce the Go and Rust comparison
 
@@ -645,9 +683,9 @@ Run from `deploy/` while the stack is up (`.sh` and `.ps1` versions):
 | `compare-rpc` | balances, nonces, code, storage (incl. mapping slots), `eth_call`, `eth_estimateGas`, logs, receipts at the same block against an independent reference node (test oracle only, default `https://rpc.pulsechain.com`); exits 1 on any mismatch |
 | `measure-disk` | consensus + execution disk usage → `measurements.csv`; exits 1 above 25 GB |
 | `bloat-test` | query load → restart cycles; fails if the cache exceeds its cap or the datadir grows unboundedly |
-| `soak` | multi-hour disk + health + comparison loop; **resumable** (progress in `data/soak-state.json`, downtime not counted); `soak-autoresume.ps1` installs a logon task that resumes it after a reboot |
+| `soak` | multi-hour disk + health + comparison loop; **resumable** (progress in `data/soak-state` for `soak.sh` and `data\soak-state.json` for `soak.ps1`, downtime not counted); `soak-autoresume.ps1` installs a logon task that resumes it after a reboot |
 
-Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.27-trixie go test ./...`):
+Unit/integration tests, offline from the vendor folder, run from the repository root rather than `deploy/` (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.27-trixie go test ./...`):
 
 * `internal/proof` — mainnet `eth_getProof` fixtures against a real state
   root; every tamper case (balance, nonce, code hash, storage root, values,
@@ -682,8 +720,8 @@ Upstream's measurements of the Go service, on upstream's machine: see
 * **Validation latency over p2p (experimental modes).** Every cold trie node is a network round
   trip to peers that serve requests one at a time. Measured on a home
   connection with ~12 snap peers over 100 minutes: median 9.8 s, p90 37 s,
-  47% of blocks within the 9 s deadline. Blocks not validated within
-  `exec.deadline` are answered `SYNCING`; the next `VALID` block restores
+  47% of blocks within 9 s. Blocks not validated within `--exec.deadline`
+  (7 s by default) are answered `SYNCING`; the next `VALID` block restores
   the head. Until latency is consistently below a few seconds, attestations
   will be missed in a fraction of slots. More/closer peers, a larger warm
   cache, or the opt-in `--upstream` (median ≈ 5 s with access-list hints)
@@ -712,7 +750,7 @@ pulselite/              Go module (imports ../go-pulse via replace; all deps ven
   cmd/pulselite         the service
   cmd/litecheck         compare / disk / load / health checks (in the image)
   cmd/capture           fixture capture, live p2p smoke test, benchmark
-  internal/p2pnet       devp2p client (eth/68 + snap/1) and p2p state backend
+  internal/p2pnet       devp2p client (eth/68, eth/69 + snap/1) and p2p state backend
   internal/proof        EIP-1186 verification (trie.VerifyProof)
   internal/verified     partial-trie state reader, discovery rounds, bulk fetch, collapse siblings
   internal/exec         block execution, payload building, eth_call/estimate
@@ -724,6 +762,11 @@ pulselite/              Go module (imports ../go-pulse via replace; all deps ven
   internal/store        bounded 2-generation cache (ethdb.KeyValueStore)
   internal/follow       beacon API follower, header/body/receipt backfill
   internal/upstream     opt-in RPC upstream pool
+  internal/config       flags and PULSELITE_* environment variables
+  internal/disk         disk measurement and hard limits
+  internal/metrics      Prometheus metrics
+  internal/rpctrace     opt-in request tracing (PULSELITE_TRACE)
+  internal/testutil     shared test helpers
 deploy/                 docker compose, .env, proxy, scripts
 go-pulse/ prysm-pulse/  upstream clients (not committed; go-pulse carries pulselite/patches/)
 ```
