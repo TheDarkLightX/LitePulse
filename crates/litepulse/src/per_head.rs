@@ -1158,10 +1158,25 @@ fn quantity(value: U256) -> String {
     format!("0x{value:x}")
 }
 
+/// A gas-used ratio spelled as the Go service's encoding/json spells it, so that both give the
+/// same bytes: a whole ratio (an empty or a full block) has no fraction, where serde_json would
+/// write `0.0` and `1.0`. Any other ratio is at least 21,000 (one transaction's intrinsic gas)
+/// over the gas limit, so it is at least 1e-5 for every gas limit below 2.1e9. From 1e-5 up,
+/// serde_json's shortest decimal and Go's are the same digits.
+fn ratio_json(ratio: f64) -> Value {
+    if ratio == 0.0 {
+        Value::from(0)
+    } else if ratio == 1.0 {
+        Value::from(1)
+    } else {
+        Value::from(ratio)
+    }
+}
+
 fn fee_history_json(result: fees::FeeHistory) -> Value {
     let mut json = json!({
         "oldestBlock": format!("0x{:x}", result.oldest_block),
-        "gasUsedRatio": result.gas_used_ratio,
+        "gasUsedRatio": result.gas_used_ratio.into_iter().map(ratio_json).collect::<Vec<_>>(),
     });
     if let Some(fields) = json.as_object_mut() {
         if !result.base_fee_per_gas.is_empty() {
@@ -1342,6 +1357,27 @@ mod tests {
 
     fn limit(bytes: usize) -> NonZeroUsize {
         NonZeroUsize::new(bytes).unwrap()
+    }
+
+    #[test]
+    fn fee_history_spells_gas_used_ratios_as_the_go_service() {
+        let history = fees::FeeHistory {
+            oldest_block: 41,
+            base_fee_per_gas: Vec::new(),
+            gas_used_ratio: vec![
+                0.0,
+                1.0,
+                0.5,
+                21_000.0 / 30_000_000.0,
+                21_000.0 / 2_000_000_000.0,
+            ],
+            reward: None,
+        };
+        // Go's encoding/json output for the same []float64.
+        assert_eq!(
+            serde_json::to_string(&fee_history_json(history)).unwrap(),
+            r#"{"gasUsedRatio":[0,1,0.5,0.0007,0.0000105],"oldestBlock":"0x29"}"#
+        );
     }
 
     #[test]
