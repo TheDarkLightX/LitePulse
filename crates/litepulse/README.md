@@ -52,13 +52,13 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--help, -h` | switch | `off` | Print this reference and exit. |
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
-| `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
+| `--http.max-connections` | connections | `4` | A sizing choice: one slot each for a wallet, a readiness poll, a control call and a metrics sampler. A connection past them is closed (Limits). |
 | `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
 | `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
 | `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
-| `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
+| `--beacon.max-response-bytes` | bytes | `5242880` | A sizing choice. A longer Beacon response is refused, and no head is taken from it (Limits). |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
 | `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
 | `--no-transaction-relay` | switch | `off` | Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off. |
@@ -67,19 +67,19 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--logs.window` | blocks | `1024` | Match the Go body and receipt window. |
 | `--blocks.window` | blocks | `128` | Match the Go reorganization window. |
 | `--state.window` | blocks | `120` | Match the Go state availability window. |
-| `--headers.cache-bytes` | bytes | `16777216` | Use the measured full-window header and index allowance. |
-| `--history.body-cache-bytes` | bytes | `67108864` | Use the measured full-window checked-body allowance. |
-| `--history.receipt-cache-bytes` | bytes | `67108864` | Round observed full-window packed receipt backing up to the next binary power of two. |
-| `--state.cache-entries` | entries | `15540` | Use the measured state arena profile. |
-| `--state.cache-bytes` | bytes | `16777216` | Use the measured state arena and index allowance. |
-| `--state.code-cache-bytes` | bytes | `1032192` | Use the measured bytecode allowance. |
-| `--exec.read-set-bytes` | bytes | `995456` | Use the measured allowance for completed call read sets. |
+| `--headers.cache-bytes` | bytes | `16777216` | A sizing choice. A header that does not fit is refused; the previous verified chain stays (Limits). |
+| `--history.body-cache-bytes` | bytes | `67108864` | A sizing choice. A body that does not fit is not kept, and the request that needs it is refused (Limits). |
+| `--history.receipt-cache-bytes` | bytes | `67108864` | A sizing choice. Receipts that do not fit are not kept, and the request that needs them is refused (Limits). |
+| `--state.cache-entries` | entries | `15540` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
+| `--state.cache-bytes` | bytes | `16777216` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
+| `--state.code-cache-bytes` | bytes | `1032192` | A sizing choice: 42 contracts of the EIP-170 maximum, 24,576 bytes. Past it, checked code is used but not kept (Limits). |
+| `--exec.read-set-bytes` | bytes | `995456` | A sizing choice. Past it, a completed call's read set is not remembered and is discovered again (Limits). |
 | `--disk.limit` | bytes | `3221225472` | Match the Go RPC data directory allowance. |
 | `--disk.total-limit` | bytes | `8000000000` | Match the Go RPC combined disk allowance. |
 | `--disk.watch` | directory paths | `empty` | Monitor only the execution data directory by default. |
 | `--authrpc.listen` | IP:port | `unset` | The authenticated Engine listener is opt-in. |
 | `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
-| `--authrpc.max-connections` | connections | `4` | Reserve independent slots using the measured HTTP connection profile. |
+| `--authrpc.max-connections` | connections | `4` | A sizing choice: four slots, held apart from the public listener's. A connection past them is closed (Limits). |
 
 The Go RPC port and four block windows come from
 [`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L102),
@@ -118,8 +118,8 @@ does. Wallets cannot send a token. To use a wallet on another machine, keep
 LitePulse on loopback and forward the port over SSH
 (`ssh -N -L 8545:127.0.0.1:8545 HOST`).
 
-The measured wallet profile sizes the HTTP connection registry. Engine
-connections use a separate registry. For the Engine API, set both
+`--http.max-connections` sizes the public listener's connection registry
+(see [Limits](#limits)). Engine connections use a separate registry. For the Engine API, set both
 `--authrpc.listen` and `--authrpc.jwtsecret`. The JWT secret file contains a
 32-byte hexadecimal JWT key shared with the consensus client. Engine requests
 require an HS256 bearer token.
@@ -132,6 +132,37 @@ configured peers come first, followed by remembered hints and discovery.
 `LITEPULSE_DIAL_JOURNAL` can name an existing shared attempt journal. The first
 line of a journal is a positive decimal limit padded to 20 digits. Each `+`
 after the newline reserves an attempt before the socket is opened.
+
+## Limits
+
+The ten connection and memory limits in the flag table have no recorded
+measurement: no run of this service has recorded each store's peak charge
+over a full window with its command, machine and date. Each default is
+therefore a sizing choice. A caller can change it with its flag, and
+reaching it fails closed: the service closes the connection, refuses the
+input or the request, or uses a freshly checked value without keeping it.
+It never keeps more than the cap, and it never answers from unchecked data.
+The constants and these reasons are in [`settings.rs`](src/settings.rs).
+`/api/status` reports each store's charge and cap under `retainedMemory`,
+and their sum as `ceilingBytes`.
+
+| Limit | Flag | Default | Reaching it | Test that reaches it |
+| --- | --- | --- | --- | --- |
+| Public connections | `--http.max-connections` | 4 connections | A further connection is closed at once, and memory stays at the cap. The four slots allow a wallet, a readiness poll, a control call and a metrics sampler at once. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
+| Engine connections | `--authrpc.max-connections` | 4 connections | As above, on the Engine listener, whose slots are separate. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers`; both listeners use `Server::with_connection_limit` |
+| Beacon response | `--beacon.max-response-bytes` | 5 MiB | A longer Beacon response, or event line, is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
+| Header cache | `--headers.cache-bytes` | 16 MiB | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
+| Body cache | `--history.body-cache-bytes` | 64 MiB | A body that does not fit is not kept, and the request that needs it gets `-32000` `recent block cache byte limit`. | `per_head.rs` `body_admission_refuses_and_counts_an_evicted_block_until_last_reader` |
+| Receipt cache | `--history.receipt-cache-bytes` | 64 MiB | As for bodies, with receipts. | `per_head.rs` `receipt_admission_refuses_and_keeps_a_shared_result_charged` |
+| State values | `--state.cache-entries` | 15,540 entries | A checked account or storage value is served but not kept, so the next read fetches and checks it again. | `read/store.rs` `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot` |
+| State bytes | `--state.cache-bytes` | 16 MiB | As for entries. | `read/store.rs` `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry` |
+| Code cache | `--state.code-cache-bytes` | 1,032,192 bytes, 42 times the EIP-170 maximum contract size of 24,576 bytes | Checked bytecode is used but not kept. | `read/store.rs` `code_retention_charges_spare_capacity_and_preserves_exact_fit` |
+| Remembered read sets | `--exec.read-set-bytes` | 995,456 bytes | A completed call's read set is not remembered, and the next call with the same input discovers its reads again. | `discover.rs` `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint` |
+
+Each test sets a small cap and drives the store or listener to it. The
+other limits in the flag table come from the Go service: its four block
+windows, its two disk limits and its 300-block floor for the headers
+window, which leaves room for the 256 ancestors `BLOCKHASH` reads.
 
 ## Networks
 

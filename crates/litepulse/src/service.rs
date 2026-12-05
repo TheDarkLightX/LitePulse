@@ -76,8 +76,9 @@ const LIGHTHOUSE_STOP: &str = "3min";
 const ACCOUNT: &str = "litepulse";
 /// The address whose balance `status` reads, as the quickstart's check does.
 const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
-/// The largest answer `status` reads from a local service: the measured Beacon
-/// input profile, which also bounds what LitePulse reads from lighthouse.
+/// The largest answer `status` reads from a local service: the default
+/// `--beacon.max-response-bytes`, which also bounds what LitePulse reads from
+/// lighthouse.
 const ANSWER_BYTES: usize = settings::BEACON_BYTES.get();
 
 const USAGE: &str = "\
