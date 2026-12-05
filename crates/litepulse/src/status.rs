@@ -135,17 +135,19 @@ pub(crate) struct HistoryCoverage {
     pub(crate) canonical_headers: u64,
     pub(crate) canonical_bodies: u64,
     pub(crate) canonical_receipts: u64,
+    pub(crate) bodies_from: Option<u64>,
+    pub(crate) receipts_from: Option<u64>,
 }
 
 impl HistoryCoverage {
-    fn json(self, head: &Block) -> Option<Value> {
-        let hash = format!("0x{}", hex::encode(self.head_hash));
-        if self.head_number != head.number || hash != head.hash {
-            return None;
-        }
-        Some(json!({
+    fn matches(self, head: &Block) -> bool {
+        self.head_number == head.number && format!("0x{}", hex::encode(self.head_hash)) == head.hash
+    }
+
+    fn json(self) -> Value {
+        json!({
             "headNumber": self.head_number,
-            "headHash": hash,
+            "headHash": format!("0x{}", hex::encode(self.head_hash)),
             "expectedBlocks": self.expected_blocks,
             "canonicalHeaders": self.canonical_headers,
             "canonicalBodies": self.canonical_bodies,
@@ -153,7 +155,7 @@ impl HistoryCoverage {
             "complete": self.canonical_headers == self.expected_blocks
                 && self.canonical_bodies == self.expected_blocks
                 && self.canonical_receipts == self.expected_blocks,
-        }))
+        })
     }
 }
 
@@ -850,6 +852,10 @@ impl Snapshot {
             }
         }
         let head = self.chain.recent.first();
+        let coverage = self
+            .usage
+            .history_coverage
+            .filter(|coverage| head.is_some_and(|head| coverage.matches(head)));
         if let Some(head) = head {
             status.insert("head".into(), head.json());
         }
@@ -876,9 +882,9 @@ impl Snapshot {
                 StateProbe::json,
             )),
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
-            ("historyCoverage".into(), head.and_then(|head| self.usage.history_coverage?.json(head)).unwrap_or(Value::Null)),
+            ("historyCoverage".into(), coverage.map_or(Value::Null, HistoryCoverage::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
-            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
+            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from, "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from), "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from)})),
             ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
             ("rpc".into(), json!({
                 "requests": self.rpc.map(|rpc| rpc.requests),
@@ -1469,6 +1475,32 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("pulselite_p2p_peers "))
         );
+    }
+
+    #[test]
+    fn status_reports_held_history_floors_for_the_sampled_head() {
+        let mut snapshot = Status::new().snapshot(None, Usage::default());
+        let mut head = block(0);
+        let hash = [7; 32];
+        head.hash = format!("0x{}", hex::encode(hash));
+        snapshot.usage.history_coverage = Some(HistoryCoverage {
+            head_number: head.number,
+            head_hash: hash,
+            expected_blocks: 10,
+            canonical_headers: 10,
+            canonical_bodies: 4,
+            canonical_receipts: 2,
+            bodies_from: Some(97),
+            receipts_from: Some(99),
+        });
+        snapshot.chain.recent.push(head);
+        let status = snapshot.status_json();
+        assert_eq!(status["window"]["bodiesFrom"], 97);
+        assert_eq!(status["window"]["receiptsFrom"], 99);
+        snapshot.chain.recent[0].number += 1;
+        let stale = snapshot.status_json();
+        assert_eq!(stale.pointer("/window/bodiesFrom"), Some(&Value::Null));
+        assert_eq!(stale.pointer("/window/receiptsFrom"), Some(&Value::Null));
     }
 
     // A wall-clock step larger than any head age, in either direction.

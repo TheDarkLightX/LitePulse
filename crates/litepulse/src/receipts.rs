@@ -506,6 +506,28 @@ pub fn bloom_has(bloom: &[u8; BLOOM_BYTES], value: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn log_fixture(address: [u8; 20], gas: u64) -> (Vec<u8>, Digest, [u8; BLOOM_BYTES]) {
+    let mut payload = Vec::new();
+    rlp::encode_bytes(&mut payload, &address);
+    payload.push(0xc0); // Empty topic list.
+    rlp::encode_bytes(&mut payload, &[]);
+    let mut log = Vec::new();
+    rlp::encode_list(&mut log, &payload);
+    let mut receipt = Vec::new();
+    rlp::encode_uint(&mut receipt, 0); // Legacy type in ETH/69.
+    rlp::encode_uint(&mut receipt, 1); // Successful execution.
+    rlp::encode_uint(&mut receipt, gas);
+    rlp::encode_list(&mut receipt, &log);
+    let mut item = Vec::new();
+    rlp::encode_list(&mut item, &receipt);
+    let (receipt, packed) = normalize(EthVersion::V69, Item::decode(&item).unwrap()).unwrap();
+    let mut wire = Vec::new();
+    rlp::encode_list(&mut wire, &item);
+    let root = litepulse_verify::ordered::root(&Keccak, &[&packed]).unwrap();
+    (wire, root, receipt.bloom)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

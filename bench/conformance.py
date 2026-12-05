@@ -3,6 +3,7 @@
 
     conformance.py run --upstream URL --upstream-ready URL --candidate URL --candidate-ready URL
                        --driver PATH --out DIR --deadline EPOCH
+    conformance.py status --candidate URL --out FILE
     conformance.py reserve
     conformance.py go-listeners --log FILE --pid PID --deadline EPOCH
     conformance.py extend --snapshot FILE --workload FILE --out FILE
@@ -33,12 +34,13 @@ import subprocess
 import sys
 import time
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 import compare
-from freeze_workload import (QUOTE_ATTEMPTS_PER_REPLICATE, RECENT_BLOCKS, SCENARIO_METHODS, ABI_WORD,
+from freeze_workload import (QUOTE_ATTEMPTS_PER_REPLICATE, RECENT_BLOCKS, SCENARIO_METHODS, ABI_WORD, NoRedirect,
                              normalized, phases, verify_header)
 import report
+from scan_results import sanitize
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = "litepulse-conformance-v1"
@@ -92,6 +94,7 @@ AVAILABILITY_REFUSALS = {
     "no verified serving peers": "no serving peers",
     "no head yet: waiting for the consensus client": "no head",
     "latest verified head is stale": "stale head",
+    "recent block data is not held": "history not held",
     "block not linked to the head yet: older headers are still being fetched": "not linked",
 }
 # compare.py attach reads each service's version and readiness, and the anchor block before and
@@ -101,6 +104,8 @@ CONTROL_READS = 4
 # driver's run: after readiness, before the cohort, before each anchor read (two before and two
 # after the driver), once the driver ends, after the driver, and at the end.
 READINESS_CHECKS = 9
+# A single local control read, with the same allowance as compare.py's readiness reads.
+STATUS_SECONDS = compare.LOCAL_TIMEOUT_SECONDS
 
 
 class Number(str):
@@ -578,6 +583,20 @@ def run(args):
     return 0 if verdict["status"] == "pass" else 1
 
 
+def sample_status(candidate, output):
+    """Save one final LitePulse status response with machine identities redacted."""
+    http = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with http.open(candidate + "/api/status", timeout=STATUS_SECONDS) as response:
+            sample = json.load(response)
+        if not isinstance(sample, dict):
+            raise ValueError("expected a status object")
+        output.write_text(sanitize(json.dumps(sample, indent=2, sort_keys=True)) + "\n")
+    except (OSError, ValueError):
+        # Request and decoding errors can include private endpoints or response text.
+        raise SystemExit("could not save the final LitePulse status sample") from None
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     modes = cli.add_subparsers(dest="mode", required=True)
@@ -587,6 +606,9 @@ def main(argv=None):
     start.add_argument("--driver", type=Path, required=True)
     start.add_argument("--out", type=Path, required=True)
     start.add_argument("--deadline", type=float, required=True, help="seconds since the epoch")
+    status = modes.add_parser("status")
+    status.add_argument("--candidate", type=compare.url, required=True)
+    status.add_argument("--out", type=Path, required=True)
     modes.add_parser("reserve")
     listeners = modes.add_parser("go-listeners")
     listeners.add_argument("--log", type=Path, required=True)
@@ -604,7 +626,9 @@ def main(argv=None):
         args.driver = args.driver.resolve(strict=True)
         args.out = args.out.resolve()
         return run(args)
-    if args.mode == "reserve":
+    if args.mode == "status":
+        sample_status(args.candidate, args.out)
+    elif args.mode == "reserve":
         print(reserve_seconds())
     elif args.mode == "go-listeners":
         print(json.dumps(go_listeners(args.log, args.pid, args.deadline), sort_keys=True))

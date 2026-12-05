@@ -77,8 +77,11 @@ jobs:
           UPLOAD_SECONDS: 1
         run: |
           stop=$(cd bench && python3.12 -B -c 'import compare; print(compare.STOP_SECONDS)')
-          echo "CHECK_DEADLINE=$((JOB_START + JOB_MINUTES * 60 - 3 * stop - LOGS_SECONDS - UPLOAD_SECONDS))" \
-            >> "$GITHUB_ENV"
+          status=$(cd bench && python3.12 -B -c 'import conformance; print(conformance.STATUS_SECONDS)')
+          {
+            echo "STATUS_SECONDS=$status"
+            echo "CHECK_DEADLINE=$((JOB_START + JOB_MINUTES * 60 - status - 3 * stop - LOGS_SECONDS - UPLOAD_SECONDS))"
+          } >> "$GITHUB_ENV"
       - name: Record the machine and the inputs
         run: |
           {
@@ -171,7 +174,14 @@ jobs:
           deploy/scripts/check-conformance.sh start "$ARCHIVE" "$RUNNER_TEMP/pulselite-go"
           --lighthouse-archive "$LIGHTHOUSE_ARCHIVE" --network pulsechain
       - name: Send both the same block-pinned and constant requests and compare the answers
+        id: compare
         run: deploy/scripts/check-conformance.sh compare target/release/litepulse-bench
+      - name: Save the final LitePulse status
+        if: "!cancelled() && steps.compare.outcome != 'skipped' && steps.compare.outcome != ''"
+        run: |
+          listen=$(sudo jq -r .listen /var/lib/litepulse/service.json)
+          timeout "$STATUS_SECONDS" python3.12 -B bench/conformance.py status \
+            --candidate "http://$listen" --out "$CONFORMANCE_OUT/litepulse-status.json"
       - name: Stop the Go service; record LitePulse's memory and check its logs
         if: always()
         run: deploy/scripts/check-conformance.sh finish

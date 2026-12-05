@@ -264,8 +264,8 @@ devp2p port and answers `true`.
   ([eth.go line 514](../../pulselite/internal/rpcapi/eth.go#L514)), and
   `marshalBlock` returns the header's fields for a missing body
   ([marshal.go lines 54 to 59](../../pulselite/internal/rpcapi/marshal.go#L54)).
-  With `true`, the read waits for the body and refuses with `-32000` when no
-  peer sends it.
+  With `true`, or when the block's body was evicted, the read waits for the
+  body and refuses with `-32000` when it cannot supply it.
 - **Block numbers.** The service keeps the latest `--headers.window` headers
   (8,192 by default). A number above the head, or below those headers,
   answers null. At a start or after
@@ -284,7 +284,9 @@ devp2p port and answers `true`.
   as in the Go service, which answers null for a transaction it has not
   indexed from a body it holds
   ([eth.go lines 627 to 630](../../pulselite/internal/rpcapi/eth.go#L627)).
-  It is found once its block is linked and its body fetched.
+  It is found once its block is linked and its body fetched. If a body was
+  evicted and the transaction could be in it, a lookup that finds no match
+  refuses with `recent block data is not held`.
 - **Uncle counts.** `eth_getUncleCountByBlockNumber` and
   `eth_getUncleCountByBlockHash` answer `0x0` for a block the service holds,
   since a proof-of-stake block has no uncles (EIP-3675). They follow the
@@ -410,7 +412,7 @@ omitted until they can be reported.
 | `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
 | `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
-| `window` | Retained `headers`, `txs`, and earliest `logsFrom` and `stateFrom` block numbers. |
+| `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest canonical blocks with a held body (`bodiesFrom`) and held receipts (`receiptsFrom`). A held floor is null when no such block is held. The floors can have holes above them. |
 | `verified` | Reserved fields `proofs`, `proofsFailed`, `headers`, `receipts`, `codes`, and `cacheHitRatio` currently report null. |
 | `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
 | `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
@@ -421,8 +423,11 @@ they leave a live index, and their backing stays charged until it is released.
 
 Header, body and receipt charges include their indexes. The header index
 admits an inclusive canonical window and leaves room for the next checked
-batch. If checked history exceeds its byte allowance, a request can receive
-a capacity error even inside its block window.
+batch. Each history cache makes room for a newer block by dropping the
+oldest held entries first. Prefetch starts at the head and stops when older
+data cannot fit. A caller can fetch evicted data again within its deadline.
+When required data cannot be supplied, the service refuses the request.
+A block that cannot fit its cache can produce a capacity error.
 
 The state, code and call read-set limits may cause subsequent requests to
 fetch verified data again. Session and input-buffer charges reserve upper
@@ -465,7 +470,7 @@ text beside the condition that produces it.
 | `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
 | `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
 | `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
-| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `recent block data is not held`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
 | `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
 | `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
 | `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |

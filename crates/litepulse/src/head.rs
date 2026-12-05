@@ -266,6 +266,15 @@ pub(crate) fn fixture_advance(window: &mut HeaderWindow, state_root: Digest) -> 
     claim
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_claim_for_wire(claim: HeadClaim, wire: &[u8]) -> HeadClaim {
+    use litepulse_verify::trie::Hasher;
+    HeadClaim {
+        hash: Keccak.hash(wire),
+        ..claim
+    }
+}
+
 /// A fixture header numbered NUMBER with PARENT and STATE_ROOT, its claim and its bytes, not yet
 /// published.
 #[cfg(test)]
@@ -579,19 +588,8 @@ impl HeaderWindow {
         self.config
     }
 
-    pub(crate) fn canonical_hashes_from(&self, floor: u64) -> impl Iterator<Item = &Digest> {
-        self.canonical.from(&floor).map(|(_, hash)| hash)
-    }
-
-    pub(crate) fn canonical_hashes_through(
-        &self,
-        floor: u64,
-        tip: u64,
-    ) -> impl Iterator<Item = &Digest> {
-        self.canonical
-            .from(&floor)
-            .take_while(move |(number, _)| *number <= tip)
-            .map(|(_, hash)| hash)
+    pub(crate) fn canonical_blocks_from(&self, floor: u64) -> impl Iterator<Item = &(u64, Digest)> {
+        self.canonical.from(&floor)
     }
 
     /// Publish a consensus-named head. Earlier canonical headers beyond a gap

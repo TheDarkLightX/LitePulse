@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from functools import partial
 from hashlib import sha256
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import compare
 import conformance
@@ -183,7 +185,7 @@ class DefinitionTest(unittest.TestCase):
     def test_availability_refusals_are_the_rust_services_own(self):
         readme = (HERE.parent / "crates/litepulse/README.md").read_text()
         row = next(line for line in readme.splitlines() if line.startswith(f"| `{conformance.AVAILABILITY_CODE}` |"))
-        sources = "".join((HERE.parent / "crates/litepulse/src" / name).read_text() for name in ("peers.rs", "head.rs"))
+        sources = "".join((HERE.parent / "crates/litepulse/src" / name).read_text() for name in ("peers.rs", "head.rs", "per_head.rs"))
         for message in conformance.AVAILABILITY_REFUSALS:
             self.assertIn(f"`{message}`", row)
             # rustfmt may put the argument on a line of its own, with a trailing comma.
@@ -605,6 +607,22 @@ class Chain(Fixture):
             case "eth_hashrate":
                 return "0x0"
         raise workload.RPCError(f"the fixture does not serve {method}")
+
+
+class StatusTest(unittest.TestCase):
+    def test_saves_one_address_free_status_sample(self):
+        sample = {"window": {"bodiesFrom": 41, "receiptsFrom": 42},
+                  "consensus": {"error": "connection to 192.0.2.1 failed"}}
+        with TemporaryDirectory() as directory, patch.object(conformance, "build_opener") as opener:
+            output = Path(directory) / "litepulse-status.json"
+            read = opener.return_value.open
+            read.return_value = BytesIO(json.dumps(sample).encode())
+            conformance.main(["status", "--candidate", "http://localhost", "--out", str(output)])
+            read.assert_called_once_with("http://localhost/api/status", timeout=conformance.STATUS_SECONDS)
+            sample = json.loads(output.read_text())
+            self.assertEqual(sample["window"], {"bodiesFrom": 41, "receiptsFrom": 42})
+            self.assertEqual(sample["consensus"]["error"], "connection to [IP address] failed")
+            self.assertEqual(list(findings(directory)), [])
 
 
 class RunTest(unittest.TestCase):
