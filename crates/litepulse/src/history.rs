@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     head::Header,
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{MinedLocation, Transaction, TxError, body_envelope},
 };
@@ -424,11 +424,13 @@ impl VerifiedBody {
 
 pub fn fetch_body(
     peers: &PeerPool,
+    requester: Requester,
     header: Arc<Header>,
     deadline: Instant,
 ) -> Result<Arc<VerifiedBody>, PoolError<Error>> {
     fetch_body_observed(
         peers,
+        requester,
         header,
         deadline,
         usize::MAX,
@@ -438,6 +440,7 @@ pub fn fetch_body(
 
 pub fn fetch_body_observed(
     peers: &PeerPool,
+    requester: Requester,
     header: Arc<Header>,
     deadline: Instant,
     max_attempts: usize,
@@ -449,6 +452,7 @@ pub fn fetch_body_observed(
     };
     peers.eth_observed(
         &request,
+        requester,
         deadline,
         max_attempts,
         counts,

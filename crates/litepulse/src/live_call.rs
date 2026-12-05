@@ -26,7 +26,7 @@ use crate::{
     discover::{self, DEFAULT_MAX_ROUNDS, Discovery, Pass, ReadKey, Stats},
     exec::{self, Engine, estimate::EstimateError},
     head::{Header, HeaderWindow},
-    peers::{PeerPool, WaveCounts},
+    peers::{PeerPool, Requester, WaveCounts},
     read::{Keccak, Reader, Witness},
     rpc::envelope::RpcError,
 };
@@ -187,6 +187,7 @@ impl Calls {
                     .reader
                     .hydrate(
                         source.peers,
+                        Requester::Caller,
                         source.root,
                         keys,
                         &mut reads.state,

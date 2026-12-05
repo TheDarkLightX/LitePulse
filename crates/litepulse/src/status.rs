@@ -15,7 +15,7 @@ use crate::{
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, PoolError, WaveCounts},
+    peers::{PeerStatus, PoolError, Requester, WaveCounts},
     read::{self, Reader},
 };
 
@@ -341,14 +341,17 @@ impl Status {
         }
         let start = Instant::now();
         // A one-entry fresh reader exercises the peer for the single probe key.
+        // The probe gives way to callers: it never waits for a peer answering another request.
         let read = Reader::new(NonZeroUsize::MIN).account(
             follower.peers(),
+            Requester::Background,
             &root,
             STATE_PROBE_ACCOUNT,
             start + STATUS_POLL_BUDGET,
             &mut WaveCounts::default(),
         );
-        // Every serving peer answering another request is not a failed read.
+        // Every serving peer answering another request, or a caller's read waiting for one, is
+        // not a failed read.
         // The last result stands, and it still expires after MAX_PROBE_LAG
         // blocks; a peer that cannot serve ends its session, which the next
         // probe records as a failure.

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     head::Header,
     history::{HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{Transaction, TxError},
 };
@@ -286,11 +286,13 @@ fn receipt_json(
 
 pub fn fetch(
     peers: &PeerPool,
+    requester: Requester,
     body: &VerifiedBody,
     deadline: Instant,
 ) -> Result<VerifiedReceipts, PoolError<Error>> {
     fetch_observed(
         peers,
+        requester,
         body,
         deadline,
         usize::MAX,
@@ -300,6 +302,7 @@ pub fn fetch(
 
 pub fn fetch_observed(
     peers: &PeerPool,
+    requester: Requester,
     body: &VerifiedBody,
     deadline: Instant,
     max_attempts: usize,
@@ -311,6 +314,7 @@ pub fn fetch_observed(
     };
     peers.eth_observed(
         &request,
+        requester,
         deadline,
         max_attempts,
         counts,

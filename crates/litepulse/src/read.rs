@@ -21,7 +21,7 @@ use litepulse_verify::{
 use litepulse_wire::messages::Snap;
 use sha3::{Digest as _, Keccak256};
 
-use crate::peers::{PeerPool, PoolError, WaveCounts};
+use crate::peers::{PeerPool, PoolError, Requester, WaveCounts};
 use store::Store;
 
 #[derive(Clone)]
@@ -261,6 +261,7 @@ impl Reader {
     pub fn account(
         &self,
         peers: &PeerPool,
+        requester: Requester,
         root: &TrustedRoot<Keccak>,
         address: Address,
         deadline: Instant,
@@ -271,6 +272,7 @@ impl Reader {
         }
         let account = peers.snap_verified(
             &[account_request(root, address)],
+            requester,
             deadline,
             counts,
             |replies| {
@@ -283,9 +285,14 @@ impl Reader {
         self.remember_account(address, account)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "who waits for the read goes beside the pool it is read from"
+    )]
     pub fn storage(
         &self,
         peers: &PeerPool,
+        requester: Requester,
         root: &TrustedRoot<Keccak>,
         address: Address,
         slot: Word,
@@ -311,7 +318,7 @@ impl Reader {
             {
                 proof::storage(root, &account, &slot, None)?
             } else {
-                peers.snap(&[request], deadline, counts, |replies| {
+                peers.snap(&[request], requester, deadline, counts, |replies| {
                     let [reply] = replies else {
                         return Err(ReplyError::Shape);
                     };
@@ -321,6 +328,7 @@ impl Reader {
         } else {
             let (account, storage) = peers.snap(
                 &[account_request(root, address), request],
+                requester,
                 deadline,
                 counts,
                 |replies| {
@@ -347,9 +355,14 @@ impl Reader {
 
     /// Borrow a checked code value for immediate use. Reuse an owned token at
     /// its root, or recheck its bytecode against the requested root's account.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "who waits for the read goes beside the pool it is read from"
+    )]
     pub fn with_code<T>(
         &self,
         peers: &PeerPool,
+        requester: Requester,
         root: &TrustedRoot<Keccak>,
         address: Address,
         deadline: Instant,
@@ -370,18 +383,19 @@ impl Reader {
                 // Wave-local IDs distinguish these two concurrently sent messages.
                 requests.push(code_request(hash, 1));
             }
-            let (account, code) = peers.snap(&requests, deadline, counts, |replies| {
-                let (reply, code) = match (prediction, replies) {
-                    (None, [account]) => (account, None),
-                    (Some(_), [account, code]) => (account, Some(code)),
-                    _ => return Err(ReplyError::Shape),
-                };
-                let account = proof::account(root, &address, reply)?;
-                let code = predicted_code_bytes(account.value().as_ref(), prediction, code)?
-                    .map(|bytes| CheckedCode::verify(root, &account, bytes))
-                    .transpose()?;
-                Ok((account, code))
-            })?;
+            let (account, code) =
+                peers.snap(&requests, requester, deadline, counts, |replies| {
+                    let (reply, code) = match (prediction, replies) {
+                        (None, [account]) => (account, None),
+                        (Some(_), [account, code]) => (account, Some(code)),
+                        _ => return Err(ReplyError::Shape),
+                    };
+                    let account = proof::account(root, &address, reply)?;
+                    let code = predicted_code_bytes(account.value().as_ref(), prediction, code)?
+                        .map(|bytes| CheckedCode::verify(root, &account, bytes))
+                        .transpose()?;
+                    Ok((account, code))
+                })?;
             (self.remember_account(address, account)?, code)
         };
         let Some(fields) = account.value() else {
@@ -408,13 +422,19 @@ impl Reader {
                 let code = proof::code(root, &account, &[])?;
                 return Ok(consume(Code(CodeValue::Borrowed(code))));
             }
-            peers.snap(&[code_request(hash, 0)], deadline, counts, |replies| {
-                let [reply] = replies else {
-                    return Err(ReplyError::Shape);
-                };
-                let bytes = code_bytes(reply)?.ok_or(ReplyError::MissingCode)?;
-                CheckedCode::verify(root, &account, bytes)
-            })?
+            peers.snap(
+                &[code_request(hash, 0)],
+                requester,
+                deadline,
+                counts,
+                |replies| {
+                    let [reply] = replies else {
+                        return Err(ReplyError::Shape);
+                    };
+                    let bytes = code_bytes(reply)?.ok_or(ReplyError::MissingCode)?;
+                    CheckedCode::verify(root, &account, bytes)
+                },
+            )?
         };
         let code = self
             .cache

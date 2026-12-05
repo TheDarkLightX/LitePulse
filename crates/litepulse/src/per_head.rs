@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     fmt,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use crate::{
     follow::{Follower, POLL_INTERVAL},
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
     history::{self, HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     receipts,
     retention::{Budget, Index, Lease, Usage as RetentionUsage, shared_bytes},
@@ -275,6 +275,8 @@ pub(crate) struct Context<'a> {
     pub(crate) peers: Option<&'a PeerPool>,
     meter: Option<Meter<'a>>,
     latest: Option<&'a Cell<Option<u64>>>,
+    /// Who waits for the bodies and receipts this context fetches.
+    requester: Requester,
 }
 
 #[derive(Clone, Copy)]
@@ -284,21 +286,23 @@ struct Meter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub(crate) fn from_follower(follower: &'a Follower) -> Self {
+    pub(crate) fn from_follower(follower: &'a Follower, requester: Requester) -> Self {
         Self {
             window: follower.window(),
             peers: Some(follower.peers()),
             meter: None,
             latest: None,
+            requester,
         }
     }
 
-    pub(crate) fn from_window(window: &'a RwLock<HeaderWindow>) -> Self {
+    pub(crate) fn from_window(window: &'a RwLock<HeaderWindow>, requester: Requester) -> Self {
         Self {
             window,
             peers: None,
             meter: None,
             latest: None,
+            requester,
         }
     }
 
@@ -315,6 +319,7 @@ impl<'a> Context<'a> {
             peers: self.peers,
             meter: Some(Meter { counts, limit }),
             latest: self.latest,
+            requester: self.requester,
         }
     }
 
@@ -337,6 +342,11 @@ impl<'a> Context<'a> {
             meter.counts.set(counts);
         }
         result
+    }
+
+    /// The same context for fetches that REQUESTER waits for.
+    fn for_requester(self, requester: Requester) -> Self {
+        Self { requester, ..self }
     }
 
     pub(crate) fn track_latest<'b>(self, latest: &'b Cell<Option<u64>>) -> Context<'b>
@@ -518,8 +528,9 @@ impl History {
 
     pub(crate) fn prepare(&self, follower: &Follower) {
         let counts = Cell::new(WaveCounts::default());
-        let ctx =
-            Context::from_follower(follower).measured(&counts, Some(HISTORY_REQUESTS_PER_HEAD));
+        // The prefetch gives way to callers' reads.
+        let ctx = Context::from_follower(follower, Requester::Background)
+            .measured(&counts, Some(HISTORY_REQUESTS_PER_HEAD));
         let Ok(head) = ctx.lookup(BlockSelector::Latest) else {
             return;
         };
@@ -675,7 +686,14 @@ impl History {
             }
             return history::header_json(&header).map_err(Error::Block);
         }
-        match self.body(ctx, &header, deadline()?) {
+        // Without full transactions the body is optional: when no peer can send it now, the
+        // header-only block comes at once, as the Go service gives it for a body it lacks.
+        let fetch = if full {
+            ctx
+        } else {
+            ctx.for_requester(Requester::Background)
+        };
+        match self.body(fetch, &header, deadline()?) {
             Ok(block) => block.block_json(full).map_err(Error::Block),
             Err(error) if full || matches!(error, Error::Capacity) => Err(error),
             Err(_) => history::header_json(&header).map_err(Error::Block),
@@ -931,9 +949,17 @@ impl History {
         if let Some(block) = self.cached(&header.hash())? {
             return Ok(block);
         }
+        let requester = ctx.requester;
         let body = ctx.fetch(|peers, attempts, counts| {
-            history::fetch_body_observed(peers, Arc::clone(header), deadline, attempts, counts)
-                .map_err(Error::Body)
+            history::fetch_body_observed(
+                peers,
+                requester,
+                Arc::clone(header),
+                deadline,
+                attempts,
+                counts,
+            )
+            .map_err(Error::Body)
         })?;
         // Pin the new reachability and floor while publishing the checked body.
         // History lookups always take the window before the cache.
@@ -987,7 +1013,15 @@ impl History {
         block: &Block,
         deadline: Instant,
     ) -> Result<Arc<PreparedReceipts>, Error> {
-        let mut cache = block.receipts.lock().map_err(|_| Error::Unavailable)?;
+        // A fetch holds this lock while it waits for a peer. Background work gives way to it.
+        let mut cache = match ctx.requester {
+            Requester::Caller => block.receipts.lock().map_err(|_| Error::Unavailable)?,
+            Requester::Background => match block.receipts.try_lock() {
+                Ok(cache) => cache,
+                Err(TryLockError::WouldBlock) => return Err(Error::Receipt(PoolError::InUse)),
+                Err(TryLockError::Poisoned(_)) => return Err(Error::Unavailable),
+            },
+        };
         if let Some(receipts) = &cache.value {
             return Ok(Arc::clone(receipts));
         }
@@ -999,8 +1033,9 @@ impl History {
             )
             .map_err(|_| Error::Unavailable)?
         } else {
+            let requester = ctx.requester;
             ctx.fetch(|peers, attempts, counts| {
-                receipts::fetch_observed(peers, &block.body, deadline, attempts, counts)
+                receipts::fetch_observed(peers, requester, &block.body, deadline, attempts, counts)
                     .map_err(Error::Receipt)
             })?
         };
@@ -1442,6 +1477,36 @@ mod tests {
         assert_eq!(receipt_usage(), 0);
         assert!(history.retain_receipts(&mut slot, fixture()).is_ok());
         assert_eq!(receipt_usage(), usage);
+    }
+
+    /// A receipt fetch holds its block's receipt lock while it waits for a peer. The prefetch
+    /// gives way to it at once rather than wait on the lock; a caller's read waits its turn.
+    #[test]
+    fn background_receipts_give_way_to_a_fetch_in_progress() {
+        let history = History::default();
+        let window = RwLock::new(HeaderWindow::new(crate::head::WindowConfig::default()).unwrap());
+        let block = Block::prepare(history::empty_body_fixture()).unwrap();
+        let deadline = Instant::now();
+        let (history, window, block) = (&history, &window, &block);
+        // In its own thread, so that a fetch that waits on the lock fails the test rather than
+        // hang it: the lock is held inside the scope, and a failure there releases it.
+        std::thread::scope(|scope| {
+            let held = block.receipts.lock().unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let background = Context::from_window(window, Requester::Background);
+                let result = history.receipts(background, block, deadline);
+                sent.send(matches!(result, Err(Error::Receipt(PoolError::InUse))))
+                    .unwrap();
+            });
+            assert_eq!(received.recv_timeout(RPC_DEADLINE), Ok(true));
+            drop(held);
+        });
+        // With the lock free, either computes an empty block's receipts without a peer.
+        for requester in [Requester::Background, Requester::Caller] {
+            let ctx = Context::from_window(window, requester);
+            assert!(history.receipts(ctx, block, deadline).is_ok());
+        }
     }
 
     #[test]
