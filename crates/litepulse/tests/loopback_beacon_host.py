@@ -230,11 +230,33 @@ def beacon_faults(args, root, resources):
     resources["beacon_faults"] = maxima
 
 
+# The fixture peer ends a session that has sent it no frame for this long:
+# frameReadTimeout in the vendored go-ethereum p2p/server.go:57.
+PEER_FRAME_TIMEOUT = 30
+# The fixture peer pings every session this often (p2p/peer.go:48 pingInterval);
+# the service's pong is its only frame to a peer it asks nothing.
+PEER_PING_INTERVAL = 15
+# The longest from a ping's arrival to the idle poll that answers it, while the
+# service runs: one status cycle, STATUS_POLL_BUDGET (4 s) for the idle poll and
+# STATUS_POLL_INTERVAL (5 s) between polls (status.rs). The Beacon and probe
+# polls in between answer at once from loopback fixtures.
+SERVICE_PONG_DELAY = 4 + 5
+# A pause delays the pong to a ping by at most its own length, and the fixture
+# peer waits PEER_FRAME_TIMEOUT from the pong before that ping, at least
+# PEER_PING_INTERVAL earlier. A pause shorter than this therefore never meets
+# the peer's frame timeout, whatever the ping's phase: 30 - 15 - 9 = 6 s.
+PAUSE_LIMIT = PEER_FRAME_TIMEOUT - PEER_PING_INTERVAL - SERVICE_PONG_DELAY
+# The pause starts this long before the head's whole-second age passes the rule,
+# and ends at the first TICK after: one TICK for that, one for the signals.
+PAUSE = PAUSE_LIMIT - 2 * TICK
+
+
 def pause_past_head_age(args, root, resources):
-    """The service is paused until the last head it verified is older than the
-    age rule. Expected: on resume `latest` is refused as stale and readiness is
-    false; with a fresh head from Beacon, readiness and a refereed answer return
-    within two GRACE periods on the same process."""
+    """The service is paused while the last head it verified becomes older than
+    the age rule, for PAUSE, however fast the service started. Expected: on
+    resume `latest` is refused as stale and readiness is false; with a fresh
+    head from Beacon, readiness and a refereed answer return within two GRACE
+    periods on the same process."""
     with contextlib.ExitStack() as stack:
         timestamp = int(time.time()) - (HEAD_MAX_AGE - 3 * GRACE)
         _, _, endpoint, head = peer(stack, args.peer, root, 13, timestamp)
@@ -245,12 +267,18 @@ def pause_past_head_age(args, root, resources):
         until(lambda: available(url).get("ready"))
         assert refereed(url, "before-pause")[0] == "answer"
         pid = process.pid
+        # The age in whole seconds passes HEAD_MAX_AGE at this wall-clock time.
+        stale_at = timestamp + HEAD_MAX_AGE + AGE_ROUNDING
+        pause_at = stale_at - PAUSE
+        assert time.time() < pause_at, ("the service took too long to start", pause_at - time.time())
+        time.sleep(pause_at - time.time())
         process.send_signal(signal.SIGSTOP)
         paused = time.monotonic()
         while int(time.time()) - timestamp <= HEAD_MAX_AGE:
             time.sleep(TICK)
         process.send_signal(signal.SIGCONT)
         pause = time.monotonic() - paused
+        assert pause < PAUSE_LIMIT, ("the pause reached the peer's frame timeout", pause)
         outcome, seconds = refereed(url, "after-pause")
         ready = request(url + "/ready")[0]
         assert outcome == "latest verified head is stale", outcome
