@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     discover::ReadKey,
-    peers::{PeerPool, WaveCounts},
+    peers::{PeerPool, Requester, WaveCounts},
 };
 use litepulse_verify::{
     consensus::{TrustedRoot, Verified},
@@ -73,9 +73,14 @@ struct Group {
 }
 
 impl Reader {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "who waits for the read goes beside the pool it is read from"
+    )]
     pub(crate) fn hydrate(
         &self,
         peers: &PeerPool,
+        requester: Requester,
         root: &TrustedRoot<Keccak>,
         keys: &[ReadKey],
         witness: &mut Witness,
@@ -95,7 +100,7 @@ impl Reader {
         let group = if requests.is_empty() {
             plan.verify(root, witness, &[]).map_err(Error::Proof)?
         } else {
-            peers.snap(&requests, deadline, counts, |replies| {
+            peers.snap(&requests, requester, deadline, counts, |replies| {
                 plan.verify(root, witness, replies)
             })?
         };

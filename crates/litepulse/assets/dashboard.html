@@ -146,11 +146,8 @@ tr.new td { animation: arrive 1.8s ease-out; }
     <dl>
       <dt>Requests served</dt><dd id="requests">&ndash;</dd>
       <dt>Average time</dt><dd id="latency">&ndash;</dd>
-      <dt>Proofs checked</dt><dd id="proofs">&ndash;</dd>
-      <dt>Proofs refused</dt><dd id="proofsFailed">&ndash;</dd>
     </dl>
-    <div style="margin-top:10px"><span class="sub">Verified cache</span><div class="meter" role="img" aria-label="Verified cache in use"><i id="cacheBar"></i></div><div id="cache" class="sub">&ndash;</div></div>
-    <div style="margin-top:8px"><span class="sub">Disk</span><div class="meter" role="img" aria-label="Disk in use"><i id="diskBar"></i></div><div id="disk" class="sub">&ndash;</div></div>
+    <div style="margin-top:10px"><span class="sub">Disk</span><div class="meter" role="img" aria-label="Disk in use"><i id="diskBar"></i></div><div id="disk" class="sub">&ndash;</div></div>
   </section>
 
   <section class="card" aria-labelledby="h-blocks">
@@ -266,13 +263,10 @@ function render(s) {
   set("probe", probe.ok === true ? (num(probe.latencyMs) ? Math.round(probe.latencyMs) + " ms" : "passing") : probe.ok === false ? "failing" : "–");
   $("probe").className = probe.ok === false ? "bad" : "";
 
-  const rpc = s.rpc || {}, v = s.verified || {};
+  const rpc = s.rpc || {};
   set("requests", int(rpc.requests));
   set("latency", num(rpc.avgLatencyMs) ? rpc.avgLatencyMs.toFixed(rpc.avgLatencyMs < 10 ? 2 : 1) + " ms" : "–");
-  set("proofs", int(v.proofs)); set("proofsFailed", int(v.proofsFailed));
-  $("proofsFailed").className = num(v.proofsFailed) && v.proofsFailed > 0 ? "wait" : "";
-  const cache = s.cache || {}, disk = s.disk || {};
-  set("cache", meter("cacheBar", cache.bytes, cache.cap));
+  const disk = s.disk || {};
   set("disk", meter("diskBar", disk.total, disk.limit));
 
   const rows = Array.isArray(s.recentBlocks) ? s.recentBlocks : [];

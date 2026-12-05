@@ -1,14 +1,15 @@
 //! Authenticated PulseChain sessions and bounded wallet exchanges.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     convert::Infallible,
     fmt, fs,
     io::{self, Read, Write},
     net::SocketAddr,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -16,7 +17,11 @@ use std::{
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
-use litepulse_verify::{consensus::Verified, network::Network, trie::Hasher};
+use litepulse_verify::{
+    consensus::Verified,
+    network::Network,
+    trie::{Digest, Hasher},
+};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -50,6 +55,19 @@ const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
 pub(crate) const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
 pub(crate) const MAX_REMEMBERED_PEERS: usize = 16;
+/// The longest one request holds a peer slot. An exchange holds it for one reply timeout:
+/// NODE_TIMEOUT (5 s) for code and trie nodes, RANGE_TIMEOUT (4 s) for account and storage
+/// ranges, headers, bodies and receipts. A transaction write gets the same
+/// ([`TRANSACTION_WRITE_TIMEOUT`]); idle maintenance gets its share of the status pass budget
+/// (status.rs STATUS_POLL_BUDGET, 4 s). The service's pool is managed: sessions open outside the
+/// slots, so no dial holds one. Every other request gives way to a waiting head fetch, so it
+/// takes the first slot released: it waits at most this long.
+pub(crate) const SLOT_HOLD: Duration = NODE_TIMEOUT;
+const _: () = assert!(RANGE_TIMEOUT.as_millis() <= SLOT_HOLD.as_millis());
+/// A transaction write holds its session's slot as an exchange does, so it gets no longer than
+/// the longest exchange; a peer that cannot take it in that time is not reading, and the write
+/// ends its session.
+const TRANSACTION_WRITE_TIMEOUT: Duration = SLOT_HOLD;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
 // address, and optionally the 16-bit discovery port. Bound even an IPv6
 // address with a numeric interface index, embedded IPv4 and a CRLF ending.
@@ -234,10 +252,20 @@ impl From<disk::Error> for PersistenceError {
     }
 }
 
-#[derive(Debug)]
 pub struct Attempt<E> {
     pub endpoint: SocketAddr,
+    pub peer_id: PeerId,
     pub failure: AttemptError<E>,
+}
+
+impl<E: fmt::Debug> fmt::Debug for Attempt<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Pool errors can reach service logs through a boxed error's Debug formatter.
+        f.debug_struct("Attempt")
+            .field("peer_id", &hex::encode(self.peer_id))
+            .field("failure", &self.failure)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -338,7 +366,189 @@ impl Slot {
     }
 }
 
+/// Counts the releases of held peer slots, the admitted peers and the shutdown, so that a
+/// request that found every serving slot held can wait for a change instead of refusing at once,
+/// and keeps the requests that wait, in their order.
+///
+/// The slot scan of an exchange runs under `state` and takes no slot for longer than the scan,
+/// so one scan never sees another scan's brief lock as a held slot. Every other holder releases
+/// through [`SlotGuard`], which counts after the unlock. A scan that found a slot held has read a
+/// count that precedes that slot's release, so the wait cannot miss it.
+///
+/// Order: a waiting head fetch ([`Requester::Follower`]) goes first; waiting callers' requests
+/// take released slots in the order they first waited; background work gives way to any waiter.
+#[derive(Default)]
+struct Releases {
+    state: Mutex<Released>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Released {
+    count: u64,
+    /// The tickets of callers' requests that wait, in the order they first waited. Each request
+    /// joins at its first refusal and leaves when it takes a slot or returns, so the queue never
+    /// holds more than the requests in progress.
+    callers: VecDeque<u64>,
+    next_ticket: u64,
+    /// Head fetches that wait for a slot. The follower runs one at a time.
+    followers: usize,
+}
+
+impl Released {
+    /// Whether REQUESTER, holding TICKET if it already waits, may take a free slot now.
+    fn may_take(&self, requester: Requester, ticket: Option<u64>) -> bool {
+        match requester {
+            Requester::Follower => true,
+            // A caller that does not wait yet goes behind every caller that does.
+            Requester::Caller => {
+                self.followers == 0
+                    && match ticket {
+                        Some(ticket) => self.callers.front() == Some(&ticket),
+                        None => self.callers.is_empty(),
+                    }
+            }
+            Requester::Background => self.followers == 0 && self.callers.is_empty(),
+        }
+    }
+}
+
+impl Releases {
+    fn announce(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.count = state.count.wrapping_add(1);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Waits until the count differs from SEEN, for at most TIMEOUT. False when it did not.
+    fn wait<E>(&self, seen: u64, timeout: Duration) -> Result<bool, PoolError<E>> {
+        let state = self.state.lock().map_err(|_| PoolError::Poisoned)?;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| state.count == seen)
+            .map_err(|_| PoolError::Poisoned)?;
+        Ok(state.count != seen)
+    }
+
+    /// Enter REQUESTER in the order of waiting requests, under the state lock STATE. Background
+    /// work does not wait.
+    fn enter<'a>(&'a self, state: &mut Released, requester: Requester) -> Option<Waiting<'a>> {
+        let place = match requester {
+            Requester::Caller => {
+                let ticket = state.next_ticket;
+                state.next_ticket = state.next_ticket.wrapping_add(1);
+                state.callers.push_back(ticket);
+                Place::Caller(ticket)
+            }
+            Requester::Follower => {
+                // At most one per thread in an exchange, so the count cannot overflow.
+                state.followers = state.followers.saturating_add(1);
+                Place::Follower
+            }
+            Requester::Background => return None,
+        };
+        Some(Waiting {
+            releases: self,
+            place,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
+enum Place {
+    Caller(u64),
+    Follower,
+}
+
+/// A request in the order of waiting requests, from its first refusal until it takes a slot or
+/// returns.
+struct Waiting<'a> {
+    releases: &'a Releases,
+    place: Place,
+}
+
+impl Waiting<'_> {
+    fn ticket(&self) -> Option<u64> {
+        match self.place {
+            Place::Caller(ticket) => Some(ticket),
+            Place::Follower => None,
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // The request must leave even after a panic elsewhere, or no one behind it would run.
+        let mut state = self
+            .releases
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.place {
+            Place::Caller(ticket) => state.callers.retain(|waiting| *waiting != ticket),
+            Place::Follower => state.followers = state.followers.saturating_sub(1),
+        }
+        // The next request in order may take a free slot now.
+        state.count = state.count.wrapping_add(1);
+        drop(state);
+        self.releases.changed.notify_all();
+    }
+}
+
+/// A peer slot held beyond a scan. The fields drop in declaration order, so the slot is unlocked
+/// before its release is counted: a waiter woken by the count finds the slot free.
+struct SlotGuard<'a> {
+    slot: MutexGuard<'a, Slot>,
+    _release: Announce<'a>,
+}
+
+struct Announce<'a>(&'a Releases);
+
+impl Drop for Announce<'_> {
+    fn drop(&mut self) {
+        self.0.announce();
+    }
+}
+
+impl Deref for SlotGuard<'_> {
+    type Target = Slot;
+
+    fn deref(&self) -> &Slot {
+        &self.slot
+    }
+}
+
+impl DerefMut for SlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Slot {
+        &mut self.slot
+    }
+}
+
+/// Who waits for a peer request's answer. It decides what the request does when every serving
+/// peer is answering another request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Requester {
+    /// A caller waits on the answer: an RPC read of state, of a block's transactions, receipts
+    /// or logs, a call's state, or a transaction's sender check. The request waits for a release
+    /// while more than one reply timeout is left before its deadline, then refuses as in use.
+    /// Waiting callers take released slots in the order they first waited, after a waiting head
+    /// fetch.
+    Caller,
+    /// The head follower's fetch of the header the consensus client names as head. Every answer
+    /// at `latest` depends on it, so it waits as a caller does, within its own pass budget, and
+    /// takes the first slot released ahead of every waiting caller. Its wait is therefore at most
+    /// one slot hold in progress (`SLOT_HOLD`, 5 s).
+    Follower,
+    /// No caller waits on it, or the caller can be answered without it: the follower's backfill
+    /// of older headers, the history prefetch, the state probe, the engine API's body lookups
+    /// and the body of a block read without full transactions. The request refuses as in use at
+    /// once when every serving slot is held, and while any request waits, so it never takes a
+    /// peer a waiting request needs.
+    Background,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Protocol {
     Eth,
     Snap { timeout: Duration },
@@ -356,8 +566,16 @@ impl Protocol {
 
     fn delays(self, slot: &mut Slot) -> (&mut Delays, Duration) {
         match self {
-            Self::Eth => (&mut slot.eth_delays, RANGE_TIMEOUT),
-            Self::Snap { timeout } => (&mut slot.snap_delays, timeout),
+            Self::Eth => (&mut slot.eth_delays, self.reply_timeout()),
+            Self::Snap { .. } => (&mut slot.snap_delays, self.reply_timeout()),
+        }
+    }
+
+    /// The longest an honest peer may take to answer one exchange.
+    fn reply_timeout(self) -> Duration {
+        match self {
+            Self::Eth => RANGE_TIMEOUT,
+            Self::Snap { timeout } => timeout,
         }
     }
 }
@@ -382,8 +600,12 @@ impl Peer {
         self.observe(event, at, detail);
     }
 
+    fn id(&self) -> PeerId {
+        node_id(&self.address.key)
+    }
+
     fn observe(&self, event: &str, at: u128, detail: fmt::Arguments<'_>) {
-        let id = hex::encode(node_id(&self.address.key));
+        let id = hex::encode(self.id());
         let _ = writeln!(
             io::stderr().lock(),
             "LitePulse peer event={event} peer_id={id} unix_ms={at} {detail}"
@@ -427,6 +649,20 @@ pub struct PeerPool {
     control: RwLock<Control>,
     bootstrapped: AtomicBool,
     remembered: Option<RememberedPeers>,
+    releases: Releases,
+    verified: Mutex<Option<VerifiedRead>>,
+}
+
+/// A caller's state read that a peer answered during the read and that the reader verified
+/// against the state root of BLOCK. Readiness counts it as a state check (status.rs).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedRead {
+    pub(crate) block: u64,
+    pub(crate) hash: Digest,
+    /// Unix seconds when the read returned.
+    pub(crate) at: u64,
+    pub(crate) completed: Instant,
+    pub(crate) latency: Duration,
 }
 
 impl PeerPool {
@@ -503,6 +739,8 @@ impl PeerPool {
             control: RwLock::default(),
             bootstrapped: AtomicBool::new(false),
             remembered,
+            releases: Releases::default(),
+            verified: Mutex::default(),
         })
     }
 
@@ -566,6 +804,8 @@ impl PeerPool {
                 control: RwLock::default(),
                 bootstrapped: AtomicBool::new(false),
                 remembered: None,
+                releases: Releases::default(),
+                verified: Mutex::default(),
             },
             managed_peers::Config {
                 fixed: roster,
@@ -648,11 +888,27 @@ impl PeerPool {
             }),
             connected: AtomicBool::new(true),
         }));
+        drop((peers, control));
+        // A new serving slot, for a read waiting on held ones.
+        self.releases.announce();
         Ok(())
     }
 
     fn slots<E>(&self) -> Result<Vec<Arc<Peer>>, PoolError<E>> {
         Ok(self.peers.read().map_err(|_| PoolError::Poisoned)?.clone())
+    }
+
+    /// Every slot held beyond an exchange's scan is locked through here, so that its release is
+    /// counted.
+    fn try_slot<'a>(&'a self, peer: &'a Peer) -> Result<SlotGuard<'a>, TryLockError<()>> {
+        match peer.slot.try_lock() {
+            Ok(slot) => Ok(SlotGuard {
+                slot,
+                _release: Announce(&self.releases),
+            }),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+            Err(TryLockError::Poisoned(_)) => Err(TryLockError::Poisoned(PoisonError::new(()))),
+        }
     }
 
     /// The beacon-named metadata seeds ETH Status on future dials.
@@ -712,6 +968,20 @@ impl PeerPool {
         Ok(())
     }
 
+    /// Keep the verified read at the highest block: a read at an older block, such as one a
+    /// caller names by number, never replaces a newer one.
+    pub(crate) fn note_verified_read(&self, read: VerifiedRead) {
+        if let Ok(mut last) = self.verified.lock()
+            && last.is_none_or(|last| read.block >= last.block)
+        {
+            *last = Some(read);
+        }
+    }
+
+    pub(crate) fn last_verified_read(&self) -> Option<VerifiedRead> {
+        self.verified.lock().ok().and_then(|read| *read)
+    }
+
     pub fn status(&self) -> Result<PeerStatus, PoolError<Infallible>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         let peers = self.peers.read().map_err(|_| PoolError::Poisoned)?;
@@ -741,7 +1011,7 @@ impl PeerPool {
             if control.shutdown.is_some() {
                 return Err(PoolError::Closed);
             }
-            let mut slot = match peer.slot.try_lock() {
+            let mut slot = match self.try_slot(peer) {
                 Ok(slot) => slot,
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
@@ -811,7 +1081,7 @@ impl PeerPool {
         let mut idle = Vec::with_capacity(peers.len());
         let mut held = Vec::new();
         for peer in &peers {
-            match peer.slot.try_lock() {
+            match self.try_slot(peer) {
                 Ok(slot) if slot.session.is_some() => {
                     idle.push((slot.eth_delays.preference(), peer));
                 }
@@ -851,7 +1121,7 @@ impl PeerPool {
         if control.shutdown.is_some() {
             return Err(BroadcastError::Closed);
         }
-        let mut slot = match peer.slot.try_lock() {
+        let mut slot = match self.try_slot(peer) {
             Ok(slot) => slot,
             Err(TryLockError::WouldBlock) => return Ok(Delivery::Busy),
             Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
@@ -860,7 +1130,7 @@ impl PeerPool {
         let Some(session) = slot.session.as_mut() else {
             return Ok(Delivery::Gone);
         };
-        let until = attempt_deadline(now, deadline, remaining);
+        let until = attempt_deadline(now, deadline, remaining).min(now + TRANSACTION_WRITE_TIMEOUT);
         let sent = match session.send_transaction(packet, until) {
             Ok(_) => Delivery::Written,
             Err(error) => {
@@ -892,11 +1162,13 @@ impl PeerPool {
     pub fn eth<T, E>(
         &self,
         request: &Eth<'_>,
+        requester: Requester,
         deadline: Instant,
         verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
         self.eth_observed(
             request,
+            requester,
             deadline,
             MAX_OUTBOUND,
             &mut WaveCounts::default(),
@@ -909,10 +1181,32 @@ impl PeerPool {
     pub fn eth_observed<T, E>(
         &self,
         request: &Eth<'_>,
+        requester: Requester,
         deadline: Instant,
         max_attempts: usize,
         counts: &mut WaveCounts,
         mut verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
+    ) -> Result<T, PoolError<E>> {
+        self.eth_checked(
+            request,
+            requester,
+            deadline,
+            max_attempts,
+            counts,
+            |version, payload| verify(version, payload).map(Some),
+        )
+    }
+
+    /// A checked reply can be insufficient for this request. The pool leaves that peer
+    /// connected and ranks only replies whose data the caller can use.
+    pub(crate) fn eth_checked<T, E>(
+        &self,
+        request: &Eth<'_>,
+        requester: Requester,
+        deadline: Instant,
+        max_attempts: usize,
+        counts: &mut WaveCounts,
+        mut verify: impl FnMut(EthVersion, &[u8]) -> Result<Option<T>, E>,
     ) -> Result<T, PoolError<E>> {
         if !matches!(
             request,
@@ -923,18 +1217,26 @@ impl PeerPool {
         if max_attempts == 0 {
             return Err(PoolError::Exhausted(Vec::new()));
         }
-        self.exchange(Protocol::Eth, deadline, max_attempts, |session, until| {
-            let version = session.eth_version();
-            let mut timing = RequestTiming::default();
-            let response = session.request_eth(request, until, &mut timing);
-            counts.record_attempt([(&timing, response.is_ok())]);
-            let response = response.map_err(AttemptError::Wire)?;
-            if response.empty {
-                return Err(AttemptError::Empty);
-            }
-            let value = verify(version, &response.payload).map_err(AttemptError::Invalid)?;
-            Ok((value, timing.elapsed))
-        })
+        self.exchange(
+            Protocol::Eth,
+            requester,
+            deadline,
+            max_attempts,
+            |session, until| {
+                let version = session.eth_version();
+                let mut timing = RequestTiming::default();
+                let response = session.request_eth(request, until, &mut timing);
+                counts.record_attempt([(&timing, response.is_ok())]);
+                let response = response.map_err(AttemptError::Wire)?;
+                if response.empty {
+                    return Err(AttemptError::Empty);
+                }
+                let value = verify(version, &response.payload)
+                    .map_err(AttemptError::Invalid)?
+                    .ok_or(AttemptError::Empty)?;
+                Ok((value, timing.elapsed))
+            },
+        )
         .map(|(value, _)| value)
     }
 
@@ -944,11 +1246,12 @@ impl PeerPool {
     pub fn snap<T, E>(
         &self,
         requests: &[Snap<'_>],
+        requester: Requester,
         deadline: Instant,
         counts: &mut WaveCounts,
         verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
-        self.snap_from(requests, deadline, counts, verify)
+        self.snap_from(requests, requester, deadline, counts, verify)
             .map(|(value, _)| value)
     }
 
@@ -958,11 +1261,12 @@ impl PeerPool {
     pub fn snap_verified<T, E>(
         &self,
         requests: &[Snap<'_>],
+        requester: Requester,
         deadline: Instant,
         counts: &mut WaveCounts,
         verify: impl FnMut(&[Snap<'_>]) -> Result<Verified<T>, E>,
     ) -> Result<Verified<T>, PoolError<E>> {
-        let (value, peer) = self.snap_from(requests, deadline, counts, verify)?;
+        let (value, peer) = self.snap_from(requests, requester, deadline, counts, verify)?;
         if let Some(book) = self.remembered.as_ref() {
             book.record(&peer.address).map_err(PoolError::Persistence)?;
         }
@@ -972,6 +1276,7 @@ impl PeerPool {
     fn snap_from<T, E>(
         &self,
         requests: &[Snap<'_>],
+        requester: Requester,
         deadline: Instant,
         counts: &mut WaveCounts,
         mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
@@ -979,6 +1284,7 @@ impl PeerPool {
         let timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
         self.exchange(
             Protocol::Snap { timeout },
+            requester,
             deadline,
             MAX_OUTBOUND,
             |session, until| {
@@ -998,12 +1304,14 @@ impl PeerPool {
     fn exchange<T, E>(
         &self,
         protocol: Protocol,
+        requester: Requester,
         deadline: Instant,
         max_attempts: usize,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         self.exchange_with(
             protocol,
+            requester,
             deadline,
             max_attempts,
             Instant::now,
@@ -1013,13 +1321,94 @@ impl PeerPool {
         )
     }
 
+    /// A caller's request or a head fetch that finds every serving slot held by another exchange
+    /// waits for a release while more than one reply timeout is left before its deadline, and
+    /// only then refuses as in use. An exchange started with less could be cut short by the
+    /// deadline, and a cut exchange ends an honest peer's session. The wait adds no limit: the
+    /// deadline is the requester's, the reply timeout the protocol's, and the waiters are
+    /// requests the service admitted. Waiting requests take released slots in the order
+    /// [`Releases`] keeps. Background requests refuse as in use instead of waiting.
     fn exchange_with<T, E>(
         &self,
         protocol: Protocol,
+        requester: Requester,
         deadline: Instant,
         max_attempts: usize,
         now: impl Fn() -> Instant,
         mut attempt: impl FnMut(&Peer, &mut Slot, Head, Instant) -> Result<T, AttemptError<E>>,
+    ) -> Result<(T, Arc<Peer>), PoolError<E>> {
+        // How long a request may still wait: the time left less one reply timeout.
+        let patience = || {
+            deadline
+                .saturating_duration_since(now())
+                .saturating_sub(protocol.reply_timeout())
+        };
+        // The request's place among waiting requests: taken at its first refusal, given up when
+        // it takes a slot or returns. Requests behind it, and background work, give way to it
+        // in between, even to a slot just released for it.
+        let mut waiting = None;
+        // Whether the request has waited: once it has, a pass with no time left refuses.
+        let mut waited = false;
+        loop {
+            // A pass after a wait that ran out refuses as the pass before it did.
+            if waited && patience().is_zero() {
+                return Err(PoolError::InUse);
+            }
+            let mut seen = 0;
+            match self.exchange_once(
+                protocol,
+                requester,
+                deadline,
+                max_attempts,
+                &now,
+                &mut attempt,
+                &mut seen,
+                &mut waiting,
+            ) {
+                Err(PoolError::InUse) if requester != Requester::Background => {
+                    let left = patience();
+                    if left.is_zero() {
+                        return Err(PoolError::InUse);
+                    }
+                    if waiting.is_none() {
+                        // A slot taken by another request between this pass's scan and its
+                        // attempt: wait from the back.
+                        let mut state = self
+                            .releases
+                            .state
+                            .lock()
+                            .map_err(|_| PoolError::Poisoned)?;
+                        waiting = self.releases.enter(&mut state, requester);
+                    }
+                    waited = true;
+                    if !self.releases.wait(seen, left)? {
+                        return Err(PoolError::InUse);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// One pass over the slots. It refuses as in use when no attempt started and a slot was held
+    /// by another exchange, and when a request ahead of this one waits; SEEN is the release count
+    /// its scan read. A refused caller or head fetch takes its place in WAITING under the scan's
+    /// lock, and gives it up once it holds a slot.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one pass of exchange_with, with its arguments, the release count it read and \
+                  the request's place among waiting requests"
+    )]
+    fn exchange_once<'a, T, E>(
+        &'a self,
+        protocol: Protocol,
+        requester: Requester,
+        deadline: Instant,
+        max_attempts: usize,
+        now: &impl Fn() -> Instant,
+        attempt: &mut impl FnMut(&Peer, &mut Slot, Head, Instant) -> Result<T, AttemptError<E>>,
+        seen: &mut u64,
+        waiting: &mut Option<Waiting<'a>>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
@@ -1038,19 +1427,35 @@ impl PeerPool {
         // A slot held by another exchange belongs to a peer answering now;
         // a free slot without a session, or waiting to redial, does not.
         let mut held = false;
-        for peer in peers {
+        let mut released = self
+            .releases
+            .state
+            .lock()
+            .map_err(|_| PoolError::Poisoned)?;
+        *seen = released.count;
+        if !released.may_take(requester, waiting.as_ref().and_then(Waiting::ticket)) {
+            if waiting.is_none() {
+                *waiting = self.releases.enter(&mut released, requester);
+            }
+            return Err(PoolError::InUse);
+        }
+        for peer in &peers {
             match peer.slot.try_lock() {
                 Ok(slot)
                     if slot.can_exchange(now())
                         && (!self.is_managed() || slot.session.is_some()) =>
                 {
-                    eligible.push((protocol.score(&slot), Arc::clone(&peer)));
+                    eligible.push((protocol.score(&slot), Arc::clone(peer)));
                 }
                 Ok(_) => {}
                 Err(TryLockError::WouldBlock) => held = true,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
+        if eligible.is_empty() && held && waiting.is_none() {
+            *waiting = self.releases.enter(&mut released, requester);
+        }
+        drop(released);
         drop(control);
         eligible.sort_by_key(|(preference, _)| *preference);
         eligible.truncate(max_attempts);
@@ -1069,7 +1474,7 @@ impl PeerPool {
             }
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
             let head = control.head::<E>()?;
-            let mut slot = match peer.slot.try_lock() {
+            let mut slot = match self.try_slot(&peer) {
                 Ok(slot) => slot,
                 Err(TryLockError::WouldBlock) => {
                     held = true;
@@ -1078,6 +1483,9 @@ impl PeerPool {
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
+            // Holding a slot, the request no longer waits: the next one in order may take
+            // another.
+            drop(waiting.take());
             let started = now();
             if started >= deadline {
                 break;
@@ -1105,6 +1513,7 @@ impl PeerPool {
                 }
                 Err(failure) => failures.push(Attempt {
                     endpoint: peer.address.endpoint,
+                    peer_id: peer.id(),
                     failure,
                 }),
             }
@@ -1210,12 +1619,14 @@ impl PeerPool {
             .shutdown = Some(deadline);
         let mut busy = false;
         for peer in &self.slots()? {
-            match peer.slot.try_lock() {
+            match self.try_slot(peer) {
                 Ok(mut slot) => close(peer, &mut slot, deadline),
                 Err(TryLockError::WouldBlock) => busy = true,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
+        // A read waiting on held slots wakes and finds the pool closed.
+        self.releases.announce();
         if busy { Err(PoolError::Busy) } else { Ok(()) }
     }
 }
@@ -1623,6 +2034,57 @@ fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
     Ok(published)
 }
 
+/// A pool with one loopback slot per port under a checked head, tried in the order given.
+#[cfg(test)]
+pub(crate) fn loopback_pool<const N: usize>(claim: &HeadClaim, ports: [u16; N]) -> PeerPool {
+    let peers = ports.map(|port| {
+        let key = u8::try_from(port).unwrap();
+        Arc::new(Peer {
+            address: Enode {
+                endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                key: SecretKey::from_slice(&[key; 32]).unwrap().public_key(),
+            },
+            slot: Mutex::default(),
+            connected: AtomicBool::new(false),
+        })
+    });
+    PeerPool {
+        secret: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+        peers: RwLock::new(peers.into()),
+        control: RwLock::new(Control {
+            head: Some(claim.wire_head()),
+            ..Control::default()
+        }),
+        bootstrapped: AtomicBool::new(true),
+        remembered: None,
+        releases: Releases::default(),
+        verified: Mutex::default(),
+    }
+}
+
+#[cfg(test)]
+impl PeerPool {
+    /// Run WORK with every slot held, as exchanges in progress hold them.
+    pub(crate) fn with_slots_held<R>(&self, work: impl FnOnce() -> R) -> R {
+        let peers = self.slots::<()>().unwrap();
+        let _held: Vec<_> = peers.iter().map(|peer| peer.slot.lock().unwrap()).collect();
+        work()
+    }
+
+    /// The callers' requests and the head fetches that wait for a slot.
+    pub(crate) fn waiting_requests(&self) -> (usize, usize) {
+        let state = self.releases.state.lock().unwrap();
+        (state.callers.len(), state.followers)
+    }
+
+    /// Make every slot wait to redial, so a request finds no peer to ask and no peer answering.
+    pub(crate) fn defer_redials(&self) {
+        for peer in self.slots::<()>().unwrap() {
+            peer.slot.lock().unwrap().defer_redial(Instant::now());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,29 +2101,7 @@ mod tests {
     /// A pool with two loopback slots under a checked head. The exchange
     /// loop tries them in order: port 1, then port 2.
     fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
-        let key = SecretKey::from_slice(&[1; 32]).unwrap();
-        let peers = [1, 2].map(|port| {
-            Arc::new(Peer {
-                address: Enode {
-                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
-                    key: SecretKey::from_slice(&[port as u8; 32])
-                        .unwrap()
-                        .public_key(),
-                },
-                slot: Mutex::default(),
-                connected: AtomicBool::new(false),
-            })
-        });
-        PeerPool {
-            secret: Some(key),
-            peers: RwLock::new(peers.into()),
-            control: RwLock::new(Control {
-                head: Some(claim.wire_head()),
-                ..Control::default()
-            }),
-            bootstrapped: AtomicBool::new(true),
-            remembered: None,
-        }
+        loopback_pool(claim, [1, 2])
     }
 
     #[test]
@@ -1725,6 +2165,7 @@ mod tests {
             let mut script = steps.iter();
             let result = pool.exchange_with(
                 protocol,
+                Requester::Caller,
                 deadline,
                 steps.len().max(1),
                 || clock.now(),
@@ -1788,14 +2229,21 @@ mod tests {
                 });
                 last.get()
             };
-            let result = pool.exchange_with(protocol, deadline, 2, now, |_, _, _, _| {
-                assert!(
-                    last.get() < deadline,
-                    "an attempt started after clock read {} returned the deadline",
-                    reads.get()
-                );
-                Err::<(), _>(AttemptError::<()>::Empty)
-            });
+            let result = pool.exchange_with(
+                protocol,
+                Requester::Caller,
+                deadline,
+                2,
+                now,
+                |_, _, _, _| {
+                    assert!(
+                        last.get() < deadline,
+                        "an attempt started after clock read {} returned the deadline",
+                        reads.get()
+                    );
+                    Err::<(), _>(AttemptError::<()>::Empty)
+                },
+            );
             match result {
                 Err(PoolError::Deadline(_) | PoolError::Exhausted(_)) => {}
                 Err(error) => panic!("{error:?}"),
@@ -1842,6 +2290,7 @@ mod tests {
             };
             let outcome = pool.exchange_with(
                 protocol,
+                Requester::Caller,
                 deadline,
                 attempts,
                 || clock.now(),
@@ -1925,6 +2374,7 @@ mod tests {
             let (late, _) = pool
                 .exchange_with(
                     protocol,
+                    Requester::Caller,
                     deadline,
                     1,
                     || clock.now(),
@@ -1940,6 +2390,7 @@ mod tests {
             // No attempt starts at or after the deadline.
             let expired = pool.exchange_with(
                 protocol,
+                Requester::Caller,
                 deadline,
                 attempts,
                 || clock.now(),
@@ -1970,58 +2421,550 @@ mod tests {
         });
     }
 
-    /// A request that finds a slot held by another exchange says so: that
-    /// peer is answering now. Slots that only wait to redial are busy, so a
-    /// caller can tell a working peer from an unavailable one.
+    /// The held slots in these tests are released only when a test says so, so any positive wait
+    /// shows that a read waited as long as it may; a short one keeps the tests fast.
+    const HELD_WAIT: Duration = Duration::from_millis(50);
+    /// A state read and a block read. A caller's read waits until its protocol's reply timeout is
+    /// left.
+    const READS: [Protocol; 2] = [
+        Protocol::Snap {
+            timeout: NODE_TIMEOUT,
+        },
+        Protocol::Eth,
+    ];
+
+    fn held_read(
+        pool: &PeerPool,
+        protocol: Protocol,
+        requester: Requester,
+        deadline: Instant,
+    ) -> Result<u16, PoolError<()>> {
+        pool.exchange_with(
+            protocol,
+            requester,
+            deadline,
+            MAX_OUTBOUND,
+            Instant::now,
+            |_, _, _, _| -> Result<u16, AttemptError<()>> {
+                panic!("an attempt started without a free slot")
+            },
+        )
+        .map(|(port, _)| port)
+    }
+
+    /// A request that finds a slot held by another exchange says so: that peer is answering now.
+    /// Slots that only wait to redial are busy, so a caller can tell a working peer from an
+    /// unavailable one. Background work refuses on a held slot at once; a caller's read refuses
+    /// only when no more than one reply timeout is left with every slot still held.
     #[test]
     fn a_held_slot_is_in_use_and_a_waiting_slot_is_busy() {
-        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
-        let peers = [1, 2].map(|port| {
-            Arc::new(Peer {
-                address: Enode {
-                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
-                    key: SecretKey::from_slice(&[port as u8; 32])
-                        .unwrap()
-                        .public_key(),
-                },
-                slot: Mutex::default(),
-                connected: AtomicBool::new(false),
-            })
-        });
-        let pool = PeerPool {
-            secret: Some(SecretKey::from_slice(&[3; 32]).unwrap()),
-            peers: RwLock::new(peers.to_vec()),
-            control: RwLock::new(Control {
-                head: Some(claim.wire_head()),
-                ..Control::default()
-            }),
-            bootstrapped: AtomicBool::new(true),
-            remembered: None,
-        };
-        let request = || {
-            pool.exchange_with(
-                Protocol::Snap {
-                    timeout: NODE_TIMEOUT,
-                },
+        for protocol in READS {
+            let reply = protocol.reply_timeout();
+            let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+            let pool = two_peer_pool(&claim);
+            let peers = pool.slots::<()>().unwrap();
+            let now = Instant::now();
+            for peer in &peers {
+                peer.slot.lock().unwrap().defer_redial(now);
+            }
+            for requester in [Requester::Background, Requester::Caller] {
+                let deadline = Instant::now() + RPC_DEADLINE;
+                let busy = held_read(&pool, protocol, requester, deadline);
+                assert!(
+                    matches!(busy, Err(PoolError::Busy)),
+                    "{protocol:?} {requester:?}"
+                );
+            }
+            let first = peers[0].slot.lock().unwrap();
+            // A caller's wait would last until one reply timeout before the deadline: nothing
+            // releases the slot.
+            let start = Instant::now();
+            let refused = held_read(&pool, protocol, Requester::Background, start + RPC_DEADLINE);
+            assert!(matches!(refused, Err(PoolError::InUse)), "{protocol:?}");
+            assert!(start.elapsed() < RPC_DEADLINE - reply, "{protocol:?}");
+            let second = peers[1].slot.lock().unwrap();
+            // With no more than one reply timeout left, a caller's read does not wait.
+            let start = Instant::now();
+            let refused = held_read(&pool, protocol, Requester::Caller, start + reply);
+            assert!(matches!(refused, Err(PoolError::InUse)), "{protocol:?}");
+            assert!(start.elapsed() < reply, "{protocol:?}");
+            let deadline = Instant::now() + reply + HELD_WAIT;
+            let refused = held_read(&pool, protocol, Requester::Caller, deadline);
+            assert!(matches!(refused, Err(PoolError::InUse)), "{protocol:?}");
+            let returned = Instant::now();
+            assert!(
+                returned >= deadline - reply && returned < deadline,
+                "{protocol:?}"
+            );
+            drop((first, second));
+            let busy = held_read(
+                &pool,
+                protocol,
+                Requester::Caller,
                 Instant::now() + RPC_DEADLINE,
-                peers.len(),
+            );
+            assert!(matches!(busy, Err(PoolError::Busy)), "{protocol:?}");
+        }
+    }
+
+    /// What a read in its own thread sends back: its deadline, when it returned, and its result.
+    type ReadResult = (Instant, Instant, Result<u16, String>);
+
+    /// One caller's read in its own thread, with a deadline WAIT after it starts, counting its
+    /// clock reads in READS. A read's first pass reads the clock twice before it waits: against
+    /// the deadline before its scan, and for the time left after it.
+    fn spawn_read(
+        pool: &Arc<PeerPool>,
+        protocol: Protocol,
+        reads: &Arc<AtomicUsize>,
+        wait: Duration,
+        results: &std::sync::mpsc::Sender<ReadResult>,
+    ) {
+        let (pool, reads, results) = (Arc::clone(pool), Arc::clone(reads), results.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + wait;
+            let result = pool
+                .exchange_with(
+                    protocol,
+                    Requester::Caller,
+                    deadline,
+                    MAX_OUTBOUND,
+                    || {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        Instant::now()
+                    },
+                    |peer, _, _, _| Ok::<_, AttemptError<()>>(peer.address.endpoint.port()),
+                )
+                .map(|(port, _)| port)
+                .map_err(|error| format!("{error:?}"));
+            results.send((deadline, Instant::now(), result)).unwrap();
+        });
+    }
+
+    /// Returns once READS reaches COUNT. A read that waits reaches its second clock read at
+    /// once; one that refuses without waiting never does, and the test fails at the bound.
+    fn await_reads(reads: &AtomicUsize, count: usize) {
+        let bound = Instant::now() + RPC_DEADLINE;
+        while reads.load(Ordering::SeqCst) < count {
+            assert!(Instant::now() < bound, "a read refused without waiting");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Returns once COUNT callers' reads are counted as waiting.
+    fn await_callers(pool: &PeerPool, count: usize) {
+        let bound = Instant::now() + RPC_DEADLINE;
+        while pool.waiting_requests().0 < count {
+            assert!(
+                Instant::now() < bound,
+                "a caller's read was not counted as waiting"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// A caller's read that finds every serving slot held takes the first one released before
+    /// its deadline.
+    #[test]
+    fn a_read_that_finds_every_slot_held_waits_for_a_release() {
+        for protocol in READS {
+            let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+            let pool = Arc::new(two_peer_pool(&claim));
+            let peers = pool.slots::<()>().unwrap();
+            let first = pool.try_slot(&peers[0]).unwrap();
+            let second = pool.try_slot(&peers[1]).unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (results, finished) = std::sync::mpsc::channel();
+            spawn_read(&pool, protocol, &reads, RPC_DEADLINE, &results);
+            await_reads(&reads, 2);
+            drop(second);
+            // A read that returns at all returns by its deadline; a hang never does.
+            let (_, _, result) = finished.recv_timeout(RPC_DEADLINE * 2).unwrap();
+            assert_eq!(result, Ok(2), "{protocol:?}");
+            drop(first);
+        }
+    }
+
+    /// A shutdown wakes a caller's read waiting on a held slot, which then refuses as closed.
+    #[test]
+    fn a_shutdown_ends_a_read_waiting_on_a_held_slot() {
+        for protocol in READS {
+            let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+            let pool = Arc::new(two_peer_pool(&claim));
+            let peers = pool.slots::<()>().unwrap();
+            let first = pool.try_slot(&peers[0]).unwrap();
+            let second = pool.try_slot(&peers[1]).unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (results, finished) = std::sync::mpsc::channel();
+            spawn_read(&pool, protocol, &reads, RPC_DEADLINE, &results);
+            await_reads(&reads, 2);
+            // Both slots are still held, so the shutdown reports them busy.
+            assert!(matches!(
+                pool.shutdown(Instant::now()),
+                Err(PoolError::Busy)
+            ));
+            let (deadline, returned, result) = finished.recv_timeout(RPC_DEADLINE * 2).unwrap();
+            assert_eq!(result, Err("Closed".to_owned()), "{protocol:?}");
+            assert!(returned < deadline, "{protocol:?}");
+            drop((first, second));
+        }
+    }
+
+    /// Several callers' reads wait on one slot. Those that run out of time while it is held
+    /// refuse as in use, one reply timeout before their deadline; after it is released, each of
+    /// the others takes it in turn, since every release wakes the reads still waiting. None
+    /// hangs.
+    #[test]
+    fn waiters_on_one_slot_take_it_in_turn_or_refuse_when_out_of_time() {
+        // More readers than the one slot, so a release wakes readers that lose the race for it
+        // and wait again.
+        const READERS: usize = 4;
+        for protocol in READS {
+            let reply = protocol.reply_timeout();
+            let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+            let pool = Arc::new(two_peer_pool(&claim));
+            let peers = pool.slots::<()>().unwrap();
+            // The second peer waits to redial: free, but not serving.
+            peers[1].slot.lock().unwrap().defer_redial(Instant::now());
+            let slot = pool.try_slot(&peers[0]).unwrap();
+            let (results, finished) = std::sync::mpsc::channel();
+            // Only the long reads are counted: they are all waiting before the slot is released.
+            let long = Arc::new(AtomicUsize::new(0));
+            let short = Arc::new(AtomicUsize::new(0));
+            for _ in 0..READERS {
+                spawn_read(&pool, protocol, &short, reply + HELD_WAIT, &results);
+                spawn_read(&pool, protocol, &long, RPC_DEADLINE, &results);
+            }
+            await_reads(&long, 2 * READERS);
+            // A read that returns at all returns by its deadline; a hang never does.
+            let bound = RPC_DEADLINE * 2;
+            for _ in 0..READERS {
+                let (deadline, returned, result) = finished.recv_timeout(bound).unwrap();
+                assert_eq!(result, Err("InUse".to_owned()), "{protocol:?}");
+                assert!(
+                    returned >= deadline - reply && returned < deadline,
+                    "{protocol:?}"
+                );
+            }
+            drop(slot);
+            for _ in 0..READERS {
+                let (_, _, result) = finished.recv_timeout(bound).unwrap();
+                assert_eq!(result, Ok(1), "{protocol:?}");
+            }
+        }
+    }
+
+    /// While a caller's read waits, background work (the history prefetch, the head follower)
+    /// gives way at once, even to a slot just freed, so it cannot take the peer the caller waits
+    /// for and make it miss its deadline. Once no caller waits, background work takes a free
+    /// slot.
+    #[test]
+    fn background_work_gives_way_while_a_callers_read_waits() {
+        let port = |peer: &Peer, _: &mut Slot, _, _| {
+            Ok::<_, AttemptError<()>>(peer.address.endpoint.port())
+        };
+        for protocol in READS {
+            let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+            let pool = Arc::new(two_peer_pool(&claim));
+            let peers = pool.slots::<()>().unwrap();
+            peers[1].slot.lock().unwrap().defer_redial(Instant::now());
+            // Locked directly, so that unlocking it frees the slot without waking the caller.
+            let held = peers[0].slot.lock().unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (results, finished) = std::sync::mpsc::channel();
+            spawn_read(&pool, protocol, &reads, RPC_DEADLINE, &results);
+            await_callers(&pool, 1);
+            drop(held);
+            let start = Instant::now();
+            let background = pool.exchange_with(
+                protocol,
+                Requester::Background,
+                start + RPC_DEADLINE,
+                MAX_OUTBOUND,
+                Instant::now,
+                port,
+            );
+            assert!(matches!(background, Err(PoolError::InUse)), "{protocol:?}");
+            assert!(start.elapsed() < RPC_DEADLINE - protocol.reply_timeout());
+            pool.releases.announce();
+            let (_, _, result) = finished.recv_timeout(RPC_DEADLINE * 2).unwrap();
+            assert_eq!(result, Ok(1), "{protocol:?}");
+            let background = pool.exchange_with(
+                protocol,
+                Requester::Background,
+                Instant::now() + RPC_DEADLINE,
+                MAX_OUTBOUND,
+                Instant::now,
+                port,
+            );
+            assert!(matches!(background, Ok((1, _))), "{protocol:?}");
+        }
+    }
+
+    /// A request in its own thread on POOL's one slot: its attempt records LABEL in ORDER and
+    /// holds the slot for HOLD.
+    fn spawn_labelled(
+        pool: &Arc<PeerPool>,
+        requester: Requester,
+        label: &'static str,
+        hold: Duration,
+        order: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> std::thread::JoinHandle<Result<(), String>> {
+        let (pool, order) = (Arc::clone(pool), Arc::clone(order));
+        std::thread::spawn(move || {
+            pool.exchange_with(
+                Protocol::Eth,
+                requester,
+                Instant::now() + RPC_DEADLINE,
+                MAX_OUTBOUND,
                 Instant::now,
                 |_, _, _, _| -> Result<(), AttemptError<()>> {
-                    panic!("an attempt started without a free slot")
+                    order.lock().unwrap().push(label);
+                    std::thread::sleep(hold);
+                    Ok(())
                 },
             )
-        };
-        let now = Instant::now();
-        for peer in &peers {
-            peer.slot.lock().unwrap().defer_redial(now);
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    fn await_followers(pool: &PeerPool, count: usize) {
+        let bound = Instant::now() + RPC_DEADLINE;
+        while pool.waiting_requests().1 < count {
+            assert!(
+                Instant::now() < bound,
+                "a head fetch was not counted as waiting"
+            );
+            std::thread::yield_now();
         }
-        assert!(matches!(request(), Err(PoolError::Busy)));
-        let first = peers[0].slot.lock().unwrap();
-        assert!(matches!(request(), Err(PoolError::InUse)));
-        let second = peers[1].slot.lock().unwrap();
-        assert!(matches!(request(), Err(PoolError::InUse)));
-        drop((first, second));
-        assert!(matches!(request(), Err(PoolError::Busy)));
+    }
+
+    /// While an exchange holds the only slot and callers wait, a head fetch that arrives last
+    /// takes the slot as soon as that exchange ends, ahead of every waiting caller: it waits for
+    /// one exchange in progress, not for the queue.
+    #[test]
+    fn a_head_fetch_waits_for_one_exchange_ahead_of_waiting_callers() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1]));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let in_progress = {
+            let (pool, order) = (Arc::clone(&pool), Arc::clone(&order));
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<(), AttemptError<()>> {
+                        order.lock().unwrap().push("in progress");
+                        released.recv_timeout(RPC_DEADLINE).unwrap();
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        while order.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let mut callers = Vec::new();
+        for (waiting, label) in ["first caller", "second caller", "third caller"]
+            .into_iter()
+            .enumerate()
+        {
+            callers.push(spawn_labelled(
+                &pool,
+                Requester::Caller,
+                label,
+                Duration::ZERO,
+                &order,
+            ));
+            await_callers(&pool, waiting + 1);
+        }
+        let head = spawn_labelled(&pool, Requester::Follower, "head", Duration::ZERO, &order);
+        await_followers(&pool, 1);
+        release.send(()).unwrap();
+        for request in [in_progress, head].into_iter().chain(callers) {
+            assert_eq!(request.join().unwrap(), Ok(()));
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                "in progress",
+                "head",
+                "first caller",
+                "second caller",
+                "third caller"
+            ]
+        );
+    }
+
+    /// Waiting callers take a released slot in the order they first waited. A caller that
+    /// arrives while others wait goes behind them, even when it finds the slot free before they
+    /// wake.
+    #[test]
+    fn waiting_callers_take_released_slots_in_arrival_order() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1]));
+        let peers = pool.slots::<()>().unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // Locked directly, so that unlocking it frees the slot without waking the waiters.
+        let held = peers[0].slot.lock().unwrap();
+        let mut requests = Vec::new();
+        for (waiting, label) in ["first", "second", "third"].into_iter().enumerate() {
+            requests.push(spawn_labelled(
+                &pool,
+                Requester::Caller,
+                label,
+                Duration::ZERO,
+                &order,
+            ));
+            await_callers(&pool, waiting + 1);
+        }
+        drop(held);
+        requests.push(spawn_labelled(
+            &pool,
+            Requester::Caller,
+            "late",
+            Duration::ZERO,
+            &order,
+        ));
+        await_callers(&pool, 4);
+        assert!(
+            order.lock().unwrap().is_empty(),
+            "a request passed the waiting callers"
+        );
+        pool.releases.announce();
+        for request in requests {
+            assert_eq!(request.join().unwrap(), Ok(()));
+        }
+        assert_eq!(*order.lock().unwrap(), ["first", "second", "third", "late"]);
+    }
+
+    /// A waiting caller that takes a slot leaves the queue at once, so the caller behind it
+    /// takes another free slot while the first exchange is still in progress.
+    #[test]
+    fn a_caller_that_takes_a_slot_lets_the_next_take_another() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1, 2]));
+        let peers = pool.slots::<()>().unwrap();
+        let held: Vec<_> = peers.iter().map(|peer| peer.slot.lock().unwrap()).collect();
+        let (started, second_started) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<bool, AttemptError<()>> {
+                        Ok(second_started.recv_timeout(RPC_DEADLINE).is_ok())
+                    },
+                )
+                .map(|(overlapped, _)| overlapped)
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        await_callers(&pool, 1);
+        let second = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<(), AttemptError<()>> {
+                        started.send(()).unwrap();
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        await_callers(&pool, 2);
+        drop(held);
+        pool.releases.announce();
+        assert_eq!(second.join().unwrap(), Ok(()));
+        assert_eq!(
+            first.join().unwrap(),
+            Ok(true),
+            "the second caller waited for the first caller's exchange"
+        );
+    }
+
+    /// The block fetchers hand their requester to the pool: with every slot held, a caller's
+    /// fetch waits until one reply timeout is left, and background work refuses at once.
+    #[test]
+    fn block_fetches_wait_only_for_a_caller() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = two_peer_pool(&claim);
+        let peers = pool.slots::<()>().unwrap();
+        let held = (peers[0].slot.lock().unwrap(), peers[1].slot.lock().unwrap());
+        let body = crate::history::empty_body_fixture();
+        let header =
+            crate::head::fixture_header(body.header().hash(), body.header().wire()).unwrap();
+        let request = Eth::GetBlockBodies {
+            id: 0,
+            hashes: vec![header.hash()],
+        };
+        let eth = |requester, deadline| {
+            let verify = |_, _: &[u8]| Ok::<_, Infallible>(());
+            let counts = &mut WaveCounts::default();
+            let result =
+                pool.eth_observed(&request, requester, deadline, MAX_OUTBOUND, counts, verify);
+            matches!(result, Err(PoolError::InUse))
+        };
+        let body_fetch = |requester, deadline| {
+            let counts = &mut WaveCounts::default();
+            let header = Arc::clone(&header);
+            let result = crate::history::fetch_body_observed(
+                &pool,
+                requester,
+                header,
+                deadline,
+                MAX_OUTBOUND,
+                counts,
+            );
+            matches!(result, Err(PoolError::InUse))
+        };
+        let receipt_fetch = |requester, deadline| {
+            let counts = &mut WaveCounts::default();
+            let result = crate::receipts::fetch_observed(
+                &pool,
+                requester,
+                &body,
+                deadline,
+                MAX_OUTBOUND,
+                counts,
+            );
+            matches!(result, Err(PoolError::InUse))
+        };
+        // Whether a fetch by REQUESTER with DEADLINE refused as in use.
+        type Fetch<'a> = &'a dyn Fn(Requester, Instant) -> bool;
+        let fetches: [(&str, Fetch<'_>); 3] = [
+            ("eth_observed", &eth),
+            ("fetch_body_observed", &body_fetch),
+            ("receipts::fetch_observed", &receipt_fetch),
+        ];
+        let reply = Protocol::Eth.reply_timeout();
+        for (name, fetch) in fetches {
+            let start = Instant::now();
+            assert!(fetch(Requester::Background, start + RPC_DEADLINE), "{name}");
+            assert!(start.elapsed() < RPC_DEADLINE - reply, "{name}");
+            let deadline = Instant::now() + reply + HELD_WAIT;
+            assert!(fetch(Requester::Caller, deadline), "{name}");
+            assert!(Instant::now() >= deadline - reply, "{name} did not wait");
+        }
+        drop(held);
     }
 
     #[test]
@@ -2257,12 +3200,12 @@ mod tests {
         let verify = |_, _: &[u8]| Ok::<_, Infallible>(());
         let mut counts = WaveCounts::default();
         assert!(matches!(
-            pool.eth_observed(&request, deadline, 0, &mut counts, verify),
+            pool.eth_observed(&request, Requester::Caller, deadline, 0, &mut counts, verify),
             Err(PoolError::Exhausted(attempts)) if attempts.is_empty()
         ));
         assert_eq!(counts, WaveCounts::default());
         assert!(matches!(
-            pool.eth(&request, deadline, verify),
+            pool.eth(&request, Requester::Caller, deadline, verify),
             Err(PoolError::NoHead)
         ));
         pool.set_head(Head {
@@ -2272,12 +3215,12 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            pool.eth(&request, deadline, verify),
+            pool.eth(&request, Requester::Caller, deadline, verify),
             Err(PoolError::Deadline(attempts)) if attempts.is_empty()
         ));
         pool.shutdown(deadline).unwrap();
         assert!(matches!(
-            pool.eth(&request, deadline, verify),
+            pool.eth(&request, Requester::Caller, deadline, verify),
             Err(PoolError::Closed)
         ));
         assert!(pool.status().unwrap().closed);

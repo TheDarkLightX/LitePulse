@@ -8,14 +8,15 @@ use std::{
 };
 
 use litepulse_verify::{network::Network, state::Address, trie::Digest};
+use litepulse_wire::session::RANGE_TIMEOUT;
 use serde_json::{Map, Value, json};
 
 use crate::{
     exec::chain_id,
-    follow::Follower,
+    follow::{Follower, HEAD_RANGE_BUDGET},
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, PoolError, WaveCounts},
+    peers::{PeerStatus, PoolError, Requester, SLOT_HOLD, VerifiedRead, WaveCounts},
     read::{self, Reader},
 };
 
@@ -87,6 +88,17 @@ fn unix_millis(wall: SystemTime) -> u128 {
         .map_or(0, |time| time.as_millis())
 }
 const MAX_HEAD_LAG: u64 = 3;
+/// One execution block per consensus slot: `SECONDS_PER_SLOT: 10` in the `pulsechain` network
+/// configuration built into lighthouse-pulse v2.5.1 (the one with `DEPOSIT_CHAIN_ID: 369`).
+const BLOCK_INTERVAL: Duration = Duration::from_secs(10);
+// Allow the optional range and one slot hold plus one responsive singleton exchange.
+// Together they take up to 18 s, under the 30 s in which MAX_HEAD_LAG blocks arrive.
+const _: () = assert!(
+    HEAD_RANGE_BUDGET.as_millis() + SLOT_HOLD.as_millis() + RANGE_TIMEOUT.as_millis()
+        < BLOCK_INTERVAL.as_millis() * MAX_HEAD_LAG as u128
+);
+// Idle maintenance holds a slot for at most its share of the status pass budget.
+const _: () = assert!(STATUS_POLL_BUDGET.as_millis() <= SLOT_HOLD.as_millis());
 const MAX_PROBE_LAG: u64 = 6;
 const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
 const HEAD_STALL: i64 = 5 * 60;
@@ -107,8 +119,6 @@ pub struct Usage {
     pub execution_bytes: Option<u64>,
     pub watched_bytes: Option<u64>,
     pub disk_limit: Option<u64>,
-    pub cache_bytes: Option<u64>,
-    pub cache_cap: Option<u64>,
     pub transactions: Option<usize>,
     pub head_transactions: Option<usize>,
     pub gas_price_gwei: Option<f64>,
@@ -124,17 +134,19 @@ pub(crate) struct HistoryCoverage {
     pub(crate) canonical_headers: u64,
     pub(crate) canonical_bodies: u64,
     pub(crate) canonical_receipts: u64,
+    pub(crate) bodies_from: Option<u64>,
+    pub(crate) receipts_from: Option<u64>,
 }
 
 impl HistoryCoverage {
-    fn json(self, head: &Block) -> Option<Value> {
-        let hash = format!("0x{}", hex::encode(self.head_hash));
-        if self.head_number != head.number || hash != head.hash {
-            return None;
-        }
-        Some(json!({
+    fn matches(self, head: &Block) -> bool {
+        self.head_number == head.number && format!("0x{}", hex::encode(self.head_hash)) == head.hash
+    }
+
+    fn json(self) -> Value {
+        json!({
             "headNumber": self.head_number,
-            "headHash": hash,
+            "headHash": format!("0x{}", hex::encode(self.head_hash)),
             "expectedBlocks": self.expected_blocks,
             "canonicalHeaders": self.canonical_headers,
             "canonicalBodies": self.canonical_bodies,
@@ -142,7 +154,7 @@ impl HistoryCoverage {
             "complete": self.canonical_headers == self.expected_blocks
                 && self.canonical_bodies == self.expected_blocks
                 && self.canonical_receipts == self.expected_blocks,
-        }))
+        })
     }
 }
 
@@ -223,12 +235,43 @@ impl StateProbe {
                 .is_ok_and(|header| header.hash() == self.hash)
     }
 
+    /// A caller's read that a peer answered and that verified is a successful state check.
+    fn read(read: VerifiedRead) -> Self {
+        Self {
+            block: read.block,
+            hash: read.hash,
+            at: read.at,
+            completed: read.completed,
+            latency: read.latency,
+            ok: true,
+        }
+    }
+
     fn json(self) -> Value {
         json!({
             "block": self.block, "ok": self.ok, "at": self.at,
             "latencyMs": self.latency.as_secs_f64() * 1000.0,
             "error": (!self.ok).then_some("verified account read failed"),
         })
+    }
+}
+
+/// The latest state check: the probe's last result, or the last verified read a caller's request
+/// got from a peer while the freshness rule still accepts it, whichever finished later. The later
+/// one decides: a probe that fails after a read clears readiness, and a read after a failed probe
+/// restores it.
+fn last_check(
+    probe: Option<StateProbe>,
+    read: Option<VerifiedRead>,
+    window: &HeaderWindow,
+) -> Option<StateProbe> {
+    let read = read
+        .map(StateProbe::read)
+        .filter(|read| read.is_current(window));
+    match (probe, read) {
+        (Some(probe), Some(read)) if read.completed > probe.completed => Some(read),
+        (None, read) => read,
+        (probe, _) => probe,
     }
 }
 
@@ -324,16 +367,18 @@ impl Status {
 
     /// Check one account through the proof reader on each observed head.
     pub fn poll_state(&self, follower: &Follower) {
-        let last = self.probe.lock().ok().and_then(|probe| *probe);
+        let probe = self.probe.lock().ok().and_then(|probe| *probe);
         let Ok(window) = follower.window().read() else {
             return;
         };
         let Ok((header, root)) = window.resolve_state(BlockSelector::Latest) else {
             return;
         };
+        let last = last_check(probe, follower.peers().last_verified_read(), &window);
         drop(window);
         // Recheck a quiet chain after one normal head poll interval so a
-        // half-open serving socket cannot mask a failed state check.
+        // half-open serving socket cannot mask a failed state check. A
+        // caller's read that a peer answered at this head is such a check.
         if last.is_some_and(|probe| {
             probe.ok
                 && probe.hash == header.hash()
@@ -343,17 +388,21 @@ impl Status {
         }
         let start = Instant::now();
         // A one-entry fresh reader exercises the peer for the single probe key.
+        // The probe gives way to callers: it never waits for a peer answering another request.
         let read = Reader::new(NonZeroUsize::MIN).account(
             follower.peers(),
+            Requester::Background,
             &root,
             STATE_PROBE_ACCOUNT,
             start + STATUS_POLL_BUDGET,
             &mut WaveCounts::default(),
         );
-        // Every serving peer answering another request is not a failed read.
+        // Every serving peer answering another request, or a caller's read waiting for one, is
+        // not a failed read.
         // The last result stands, and it still expires after MAX_PROBE_LAG
-        // blocks; a peer that cannot serve ends its session, which the next
-        // probe records as a failure.
+        // blocks unless callers' verified reads keep the check current; a
+        // peer that cannot serve ends its session, which the next probe
+        // records as a failure.
         if matches!(read, Err(read::Error::Peer(PoolError::InUse))) {
             return;
         }
@@ -395,15 +444,20 @@ impl Status {
             },
         );
         let probe = self.probe.lock().ok().and_then(|probe| *probe);
-        let (chain, current_probe) = follower
-            .and_then(|follower| follower.window().read().ok())
-            .map_or_else(Default::default, |window| {
-                let unix = unix.max(unix_now_since(window.acceptance()));
-                (
-                    ChainStatus::read(&window, unix, usage.head_transactions),
-                    probe.filter(|probe| probe.is_current(&window)),
-                )
-            });
+        let (chain, probe, current_probe) = follower
+            .and_then(|follower| Some((follower, follower.window().read().ok()?)))
+            .map_or_else(
+                || (ChainStatus::default(), probe, None),
+                |(follower, window)| {
+                    let unix = unix.max(unix_now_since(window.acceptance()));
+                    let last = last_check(probe, follower.peers().last_verified_read(), &window);
+                    (
+                        ChainStatus::read(&window, unix, usage.head_transactions),
+                        last,
+                        last.filter(|probe| probe.is_current(&window)),
+                    )
+                },
+            );
         let peers = follower.and_then(|follower| follower.peers().status().ok());
         let network_head = consensus
             .sample
@@ -797,6 +851,10 @@ impl Snapshot {
             }
         }
         let head = self.chain.recent.first();
+        let coverage = self
+            .usage
+            .history_coverage
+            .filter(|coverage| head.is_some_and(|head| coverage.matches(head)));
         if let Some(head) = head {
             status.insert("head".into(), head.json());
         }
@@ -822,12 +880,10 @@ impl Snapshot {
                 || json!({"block": null, "ok": false, "latencyMs": null, "at": null, "error": NO_STATE_PROBE}),
                 StateProbe::json,
             )),
-            ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
-            ("historyCoverage".into(), head.and_then(|head| self.usage.history_coverage?.json(head)).unwrap_or(Value::Null)),
+            ("historyCoverage".into(), coverage.map_or(Value::Null, HistoryCoverage::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
-            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from})),
-            ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
+            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from, "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from), "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from)})),
             ("rpc".into(), json!({
                 "requests": self.rpc.map(|rpc| rpc.requests),
                 "avgLatencyMs": self.rpc.filter(|rpc| rpc.requests > 0).map(|rpc| rpc.duration.as_secs_f64() * 1000.0 / rpc.requests as f64),
@@ -843,7 +899,6 @@ impl Snapshot {
         for (name, kind, help) in METRICS {
             let _ = writeln!(output, "# HELP {name} {help}\n# TYPE {name} {kind}");
             match *name {
-                "pulselite_cache_bytes" => sample(&mut output, name, self.usage.cache_bytes),
                 "pulselite_head_block" => sample(
                     &mut output,
                     name,
@@ -1010,6 +1065,13 @@ const METRICS: &[(&str, &str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        head::{WindowConfig, fixture_advance, fixture_authority},
+        peers::loopback_pool,
+        read::Keccak,
+    };
+    use litepulse_verify::consensus::HeadAuthority;
+    use std::sync::Arc;
 
     fn block(age: i64) -> Block {
         Block {
@@ -1117,6 +1179,165 @@ mod tests {
         );
     }
 
+    /// A follower over a fixture chain of one head, with one loopback peer slot. The window holds
+    /// the test authority until the test returns it.
+    fn one_slot_follower(authority: &mut Option<HeadAuthority<Keccak>>) -> Follower {
+        let mut window =
+            HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap())
+                .unwrap();
+        let claim = fixture_advance(&mut window, [7; 32]);
+        Follower::new(
+            Beacon::new("http://127.0.0.1:1", NonZeroUsize::MIN).unwrap(),
+            loopback_pool(&claim, [1]),
+            window,
+        )
+    }
+
+    fn latest(follower: &Follower) -> Arc<Header> {
+        follower
+            .window()
+            .read()
+            .unwrap()
+            .resolve(BlockSelector::Latest)
+            .unwrap()
+    }
+
+    fn advance(follower: &Follower) -> Arc<Header> {
+        fixture_advance(&mut follower.window().write().unwrap(), [7; 32]);
+        latest(follower)
+    }
+
+    /// What poll_state records when the probe's read verifies at HEADER.
+    fn probe_result(status: &Status, header: &Header, ok: bool) {
+        *status.probe.lock().unwrap() = Some(StateProbe {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: Duration::ZERO,
+            ok,
+        });
+    }
+
+    /// What a caller's read records when a peer answers it and it verifies at HEADER.
+    fn verified_read(follower: &Follower, header: &Header) {
+        follower.peers().note_verified_read(VerifiedRead {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: Duration::ZERO,
+        });
+    }
+
+    fn state_check(status: &Status, follower: &Follower) -> CheckState {
+        let snapshot = status.snapshot(Some(follower), Usage::default());
+        let check = snapshot
+            .readiness
+            .checks
+            .iter()
+            .find(|check| check.id == "state");
+        check.unwrap().state
+    }
+
+    /// Callers' reads keep the only peer's slot busy for more than MAX_PROBE_LAG blocks, so every
+    /// probe gives way. Each read succeeds at the new head, and the state check stays current.
+    #[test]
+    fn verified_reads_keep_the_state_check_while_the_probe_gives_way() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        let first = latest(&follower);
+        probe_result(&status, &first, true);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        follower.peers().with_slots_held(|| {
+            for _ in 0..=MAX_PROBE_LAG {
+                let head = advance(&follower);
+                status.poll_state(&follower);
+                let probe = status.probe.lock().unwrap().map(|probe| probe.block);
+                assert_eq!(probe, Some(first.number()), "the probe gave way");
+                verified_read(&follower, &head);
+                assert_eq!(state_check(&status, &follower), CheckState::Ok);
+            }
+        });
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// Reads fail while every probe gives way, so nothing refreshes the last success, here a
+    /// caller's read after the probe's: the state check clears once the head is more than
+    /// MAX_PROBE_LAG blocks past it.
+    #[test]
+    fn the_state_check_expires_when_reads_fail_and_the_probe_gives_way() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        probe_result(&status, &latest(&follower), true);
+        let success = advance(&follower);
+        verified_read(&follower, &success);
+        follower.peers().with_slots_held(|| {
+            for lag in 1..=MAX_PROBE_LAG + 1 {
+                advance(&follower);
+                status.poll_state(&follower);
+                let expected = if lag > MAX_PROBE_LAG {
+                    CheckState::Fail
+                } else {
+                    CheckState::Ok
+                };
+                assert_eq!(state_check(&status, &follower), expected, "lag {lag}");
+            }
+        });
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// The later of the probe's result and a caller's verified read decides. A read too old for
+    /// the freshness rule, or at an older block than the last one recorded, changes nothing.
+    #[test]
+    fn the_later_state_check_decides() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        let oldest = latest(&follower);
+        for _ in 0..=MAX_PROBE_LAG {
+            advance(&follower);
+        }
+        let parent = latest(&follower);
+        let head = advance(&follower);
+        probe_result(&status, &head, true);
+        verified_read(&follower, &oldest);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        verified_read(&follower, &head);
+        probe_result(&status, &head, false);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        verified_read(&follower, &parent);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        verified_read(&follower, &head);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        probe_result(&status, &head, false);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// A caller's read verified at the current head within one head poll interval stands in for
+    /// the probe, which then does not ask the peers; at a new head the probe runs again.
+    #[test]
+    fn a_verified_read_at_the_head_stands_in_for_the_probe() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        // A probe that ran would find no peer to ask, and record a failure.
+        follower.peers().defer_redials();
+        verified_read(&follower, &latest(&follower));
+        status.poll_state(&follower);
+        assert!(status.probe.lock().unwrap().is_none());
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        advance(&follower);
+        status.poll_state(&follower);
+        let probe = status.probe.lock().unwrap().map(|probe| probe.ok);
+        assert_eq!(probe, Some(false));
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
     #[test]
     fn differentiates_startup_syncing_and_stalled_sources() {
         let cold = evaluate(&Consensus::default(), None, 0, None, Duration::ZERO, None);
@@ -1219,7 +1440,6 @@ mod tests {
             execution_bytes: Some(46),
             watched_bytes: Some(4),
             disk_limit: Some(120),
-            cache_bytes: Some(0),
             ..Usage::default()
         };
         let snapshot = status.snapshot(None, usage);
@@ -1230,9 +1450,17 @@ mod tests {
             Some(20.0)
         );
         assert_eq!(report.pointer("/disk/total"), Some(&json!(50)));
+        // Per-store memory charges and caps are reported once, in
+        // retainedMemory; there is no separate verified-cache total.
+        assert!(report.get("cache").is_none());
         let metrics = snapshot.metrics();
+        assert!(metrics.contains("# TYPE pulselite_cache_bytes gauge\n"));
+        assert!(
+            !metrics
+                .lines()
+                .any(|line| line.starts_with("pulselite_cache_bytes"))
+        );
         for line in [
-            "pulselite_cache_bytes 0",
             "pulselite_disk_bytes{component=\"total\"} 50",
             "pulselite_rpc_http_requests_total 2",
             "pulselite_rpc_http_seconds_sum 0.04",
@@ -1245,6 +1473,38 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("pulselite_p2p_peers "))
         );
+    }
+
+    #[test]
+    fn status_reports_held_history_floors_for_the_sampled_head() {
+        let mut snapshot = Status::new().snapshot(None, Usage::default());
+        let mut head = block(0);
+        let hash = [7; 32];
+        head.hash = format!("0x{}", hex::encode(hash));
+        snapshot.usage.history_coverage = Some(HistoryCoverage {
+            head_number: head.number,
+            head_hash: hash,
+            expected_blocks: 10,
+            canonical_headers: 10,
+            canonical_bodies: 4,
+            canonical_receipts: 2,
+            bodies_from: Some(97),
+            receipts_from: Some(99),
+        });
+        snapshot.chain.recent.push(head);
+        let status = snapshot.status_json();
+        assert_eq!(status["window"]["bodiesFrom"], 97);
+        assert_eq!(status["window"]["receiptsFrom"], 99);
+        snapshot.chain.recent[0].number += 1;
+        let stale = snapshot.status_json();
+        assert_eq!(stale.pointer("/window/bodiesFrom"), Some(&Value::Null));
+        assert_eq!(stale.pointer("/window/receiptsFrom"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn status_omits_unused_verification_counters() {
+        let status = Status::new().snapshot(None, Usage::default()).status_json();
+        assert!(status.get("verified").is_none());
     }
 
     // A wall-clock step larger than any head age, in either direction.

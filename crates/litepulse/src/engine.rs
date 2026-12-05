@@ -20,6 +20,7 @@ use crate::{
     head::{BlockSelector, Header},
     history::{BLOOM_BYTES, VerifiedBody, fetch_body},
     jwt::JwtSecret,
+    peers::Requester,
     read::Keccak,
     rpc::{
         Rpc,
@@ -551,7 +552,9 @@ fn payload_bodies(
             .map(|header| {
                 let body = header.and_then(|header| {
                     let deadline = Instant::now().checked_add(BODY_TIMEOUT)?;
-                    fetch_body(follower.peers(), header, deadline).ok()
+                    // A body it cannot fetch is answered null, and each has its own
+                    // BODY_TIMEOUT, so waiting would add up across a range: it gives way.
+                    fetch_body(follower.peers(), Requester::Background, header, deadline).ok()
                 });
                 body.map_or(Value::Null, |body| payload_body_json(&body))
             })

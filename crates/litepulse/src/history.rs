@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     head::Header,
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{MinedLocation, Transaction, TxError, body_envelope},
 };
@@ -424,11 +424,13 @@ impl VerifiedBody {
 
 pub fn fetch_body(
     peers: &PeerPool,
+    requester: Requester,
     header: Arc<Header>,
     deadline: Instant,
 ) -> Result<Arc<VerifiedBody>, PoolError<Error>> {
     fetch_body_observed(
         peers,
+        requester,
         header,
         deadline,
         usize::MAX,
@@ -438,6 +440,7 @@ pub fn fetch_body(
 
 pub fn fetch_body_observed(
     peers: &PeerPool,
+    requester: Requester,
     header: Arc<Header>,
     deadline: Instant,
     max_attempts: usize,
@@ -449,6 +452,7 @@ pub fn fetch_body_observed(
     };
     peers.eth_observed(
         &request,
+        requester,
         deadline,
         max_attempts,
         counts,
@@ -484,6 +488,16 @@ pub(crate) fn empty_body_fixture() -> Arc<VerifiedBody> {
     let wire = tests::fixture_header(&[], &empty, None);
     let header = crate::head::fixture_header(Keccak.hash(&wire), &wire).unwrap();
     Arc::new(VerifiedBody::check(header, &tests::list(&[&empty, &empty])).unwrap())
+}
+
+/// A body of LEGACY transactions and no ommers, as a peer sends it, with the ommers hash and the
+/// transactions root that a header commits to for it.
+#[cfg(test)]
+pub(crate) fn legacy_body_fixture(legacy: &[&[u8]]) -> (Digest, Digest, Vec<u8>) {
+    let empty = [0xc0];
+    let root = litepulse_verify::ordered::root(&Keccak, legacy).unwrap();
+    let body = tests::list(&[&tests::list(legacy), &empty]);
+    (Keccak.hash(&empty), root, body)
 }
 
 #[cfg(test)]

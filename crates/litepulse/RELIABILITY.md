@@ -47,6 +47,7 @@ scripts' 10-second grace periods, and 55 s is their recovery limit: a
 | Slow but honest reply | Used, if checked before its attempt deadline. A value checked as the deadline expires is still the answer; no new attempt starts after it. | 25 s per request | seeded: same test; unit: `peers::tests::request_model_traces_replay_through_the_exchange_loop`, `peers::tests::no_attempt_starts_once_a_clock_read_reaches_the_deadline`; model: the request loop |
 | Invalid proof, proof for another root | Refused by the kernel; never an answer. | 25 s per request | seeded: same test; loopback: `bad-admission`, `bad-serving-reply` |
 | A fault on each of two peers at once | The first honest peer answers; with none, a typed refusal (deadline or exhausted). | 25 s per request | seeded: every ordered pair of the ten peer faults |
+| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one reply timeout (4 s for blocks, receipts, account and storage proofs, 5 s for code) is left of its deadline, so an exchange it starts has the peer's full reply time; then a typed refusal (`-32000`). Every release of a peer wakes the waiting reads. Waiting reads take released peers in the order they first waited. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks. The follower's fetch of a new head's header waits as well, ahead of every waiting read, so it takes the first peer released. A peer is held at most 5 s (`SLOT_HOLD`: the code reply timeout, the longest; 4 s for state ranges, headers, bodies and receipts; a transaction write is held to 5 s, and idle maintenance to the 4-second status budget), so the fetch waits at most 5 s and then takes its own 4-second header exchange: 9 s, under the 30 s in which the readiness head-lag threshold of three blocks arrives at 10 s per block (a compile-time check in `status.rs`). This holds for the service's pool, which opens sessions outside the slots; the fixed dial-on-demand pool that library callers can choose may also dial inside a slot. The follower's fetch of older headers, the history prefetch and the state probe never wait: they give way at once while any read waits, even to a peer just released, so they cannot make it miss its deadline. The state check keeps its last result, and callers' reads that a peer answers and that verify refresh it, so readiness holds while they succeed; once reads fail, it clears six blocks after the last success. | 25 s per request; a refusal 4 or 5 s before it (with each state reply held 2 s, 16 reads served and none refused in 30 s, slowest 2.0 s, debug build). The followed head stays at most 2 blocks behind Beacon with 0 to 8 readers (see Not covered) | unit, for state and block reads: `peers::tests::a_read_that_finds_every_slot_held_waits_for_a_release`, `peers::tests::waiters_on_one_slot_take_it_in_turn_or_refuse_when_out_of_time`, `peers::tests::a_held_slot_is_in_use_and_a_waiting_slot_is_busy`, `peers::tests::a_shutdown_ends_a_read_waiting_on_a_held_slot`; unit: `peers::tests::background_work_gives_way_while_a_callers_read_waits`, `peers::tests::block_fetches_wait_only_for_a_caller`, `per_head::tests::background_receipts_give_way_to_a_fetch_in_progress`, `status::tests::verified_reads_keep_the_state_check_while_the_probe_gives_way`, `status::tests::the_state_check_expires_when_reads_fail_and_the_probe_gives_way`; unit, for the order: `peers::tests::a_head_fetch_waits_for_one_exchange_ahead_of_waiting_callers`, `peers::tests::waiting_callers_take_released_slots_in_arrival_order`, `peers::tests::a_caller_that_takes_a_slot_lets_the_next_take_another`, `follow::tests::the_head_fetch_waits_ahead_of_waiting_callers`, `follow::tests::backfill_gives_way_to_a_waiting_caller`; loopback: `busy-peer-ready` |
 | All peers disconnect, then return | Readiness clears; requests are refused; readiness and a checked answer return without a restart. | 55 s after the peers return (36.1 s and 40.2 s measured) | loopback: `all-peers-disconnect`, `all-peers-reconnect`, `all-peers-return` |
 | Peer lifecycle under any sequence of dial, admission, failure and rest events | Each state change matches the model's table; a silent peer never keeps an honest one from being dialled. | the honest peer is dialled once its turn comes (model) | table: `lifecycle::tests::peer_transitions_match_finite_cases`; model: the dial-slot view |
 
@@ -62,7 +63,7 @@ scripts' 10-second grace periods, and 55 s is their recovery limit: a
 
 | Fault | Behavior | Recovers within | Evidence |
 | --- | --- | --- | --- |
-| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. | 20 s after a fresh head (10.1 s measured) | loopback: `pause-past-head-age` |
+| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. The pause lasts 5.6 s, across the moment the head ages out, and stays under 6 s: the fixture peers' 30-second frame timeout less their 15-second ping interval and the 9 s a running service can take to answer a ping, so the peers keep their sessions whatever the ping's phase. | 20 s after a fresh head (10.1 s measured; 62 of 62 runs passed on two builds, where 5 of 10 failed with the earlier pause of about 20 s, which could outlast the peers' frame timeout) | loopback: `pause-past-head-age` |
 | Wall clock steps forward by an hour, then is corrected | `latest` is refused as stale and readiness clears while the clock is ahead. | the first read after the correction (under 1 ms measured); if a head was accepted while the clock ran ahead, until the next head is accepted (at most 90.4 s in 100,000 seeded schedules) | unit: `status::tests::a_forward_step_refuses_until_the_clock_is_corrected`, `status::tests::a_head_accepted_while_the_clock_ran_ahead_looks_old_until_the_next_head`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-forward` |
 | Wall clock steps back by an hour while Beacon stalls | The stepped clock calls the held head new, but its age is read from its acceptance plus monotonic time: `latest` is refused and readiness clears once its true age passes 90 seconds (last answer at 90.6 s measured). A head accepted while the clock was already behind is refused once held for 90 seconds. | 20 s after the clock is corrected and a fresh head arrives (7.9 s measured) | unit: `status::tests::a_wall_clock_stepped_back_after_acceptance_cannot_make_the_head_younger`, `status::tests::no_head_looks_fresh_once_held_past_the_age_limit_whatever_the_wall_clock`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-backward`; model: the age reading under one clock step and one stall |
 | Abrupt stop (idle, request in flight, seeded points during startup), then restart | The restart on the same data directory reaches readiness and a checked answer. | 55 s from restart (10.1 to 15.2 s measured) | loopback: `abrupt-stops` (cut points fixed by `--seed`) |
@@ -143,6 +144,37 @@ can be started on demand with a chosen seed count.
 - **Callers the service has not accepted.** P2 starts when a connection is
   accepted. Under descriptor exhaustion a caller waits in the listen queue
   until a descriptor is free, and can time out there if none frees in time.
+- **The state check after a head jump, while callers keep the only serving
+  peer busy.** The follower asks Beacon every 10 s, so it can find a head two
+  blocks on. Until the follower's fetch of older headers links the new head
+  to the last checked block, the state check cannot show that block is still
+  canonical. That fetch gives way to callers' reads, so the check stays
+  pending until a caller's read at the new head verifies. Measured on
+  loopback with the fixture peer serving 12 heads 10 s apart, each state
+  reply held 2 s, 120 s per row, release build, 2026-12-05:
+
+  | Readers | Head behind Beacon, max (median) | Not ready | `latest` refused as stale | Slowest served read |
+  | --- | --- | --- | --- | --- |
+  | 0 | 2 (0) blocks | 0 of 595 samples | 0 | none sent |
+  | 1 | 2 (0) blocks | 0 of 595 samples | 0 | 2.0 s, 60 of 60 served |
+  | 3 | 1 (1) blocks | 0 of 595 samples | 0 | 6.0 s, 62 of 62 served |
+  | 8 | 2 (0) blocks | 79 of 595 samples, for 15.7 s after the jump | 0 | 16.0 s, 67 of 67 served |
+
+  The fixture's consensus client sends no head events, so the follower asks
+  it every 10 s, and when each ask falls against the new heads sets the lag.
+  In the 0, 1 and 8-reader rows the head jumped once, from the first head to
+  the third, 10 s in; every not-ready sample was the state check, in the
+  seconds after that jump. In the 3-reader row each ask came just before a new
+  head, so the service followed every head one ask later, one block behind for
+  about 10 s each time, and never jumped. Every row ran with
+  `--http.max-connections 16`: with the default 4, eight readers turned the
+  status requests themselves away. Before the follower's head fetch went
+  ahead of callers, the head stayed at the first one under one or three
+  readers, readiness cleared after 25 to 35 s, and `latest` was refused once
+  the head was 90 s old.
+- **Block reads that need the peer, on loopback.** The fixture peer serves two
+  blocks, and the prefetch keeps both before any read, so the loopback checks
+  never send a block read to a busy peer; the unit tests cover it.
 - **Lifetime peaks.** Resource figures are sampled, so a short spike between
   samples can be missed.
 - **Faults outside the listed sets.** The model and the seeded schedules cover

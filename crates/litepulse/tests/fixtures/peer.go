@@ -85,9 +85,18 @@ func runEth(headers []*types.Header, transactions string, stream p2p.MsgReadWrit
 				return err
 			}
 			reply := eth.BlockHeadersPacket{RequestId: request.RequestId}
-			for _, header := range headers {
-				if request.Origin.Hash == header.Hash() {
-					reply.BlockHeadersRequest = append(reply.BlockHeadersRequest, header)
+			// The origin, then every (skip+1)th header in the requested direction, up to amount.
+			step := int(request.Skip) + 1
+			if request.Reverse {
+				step = -step
+			}
+			for index, header := range headers {
+				if request.Origin.Hash != header.Hash() {
+					continue
+				}
+				for index >= 0 && index < len(headers) && uint64(len(reply.BlockHeadersRequest)) < request.Amount {
+					reply.BlockHeadersRequest = append(reply.BlockHeadersRequest, headers[index])
+					index += step
 				}
 			}
 			if err := p2p.Send(stream, eth.BlockHeadersMsg, reply); err != nil {
@@ -186,6 +195,9 @@ func main() {
 	modeFile := flag.String("mode-file", "", "path containing good, bad, stall or hold DURATION")
 	port := flag.Int("port", 0, "loopback port, zero allocates an ephemeral port")
 	timestamp := flag.Uint64("timestamp", 0, "fixed fixture head time in Unix seconds")
+	blocks := flag.Int("blocks", 1, "heads to serve, each a child of the one before it, with the same state")
+	// PulseChain makes a block every 10 seconds (one consensus slot).
+	spacing := flag.Uint64("spacing", 10, "seconds between the times of consecutive heads")
 	identity := flag.Int("identity", 1, "deterministic fixture key scalar")
 	transactions := flag.String("transactions-file", "", "record received transactions here and print two signed by the fixture key")
 	flag.Parse()
@@ -200,6 +212,9 @@ func main() {
 	require(err)
 	leaf, err := rlp.EncodeToBytes([][]byte{append([]byte{0x20}, accountKey.Bytes()...), accountRLP})
 	require(err)
+	if *blocks < 1 {
+		panic("--blocks must be at least 1")
+	}
 	header := &types.Header{
 		Number: big.NewInt(17_233_001), Difficulty: big.NewInt(0), GasLimit: 30_000_000,
 		Time: *timestamp, Root: crypto.Keccak256Hash(leaf), TxHash: types.EmptyTxsHash,
@@ -210,13 +225,23 @@ func main() {
 	parent.Number = new(big.Int).Sub(header.Number, big.NewInt(1))
 	parent.Time = header.Time - 1
 	header.ParentHash = parent.Hash()
+	// The first head, then each later head: the child of the one before it, one spacing later.
+	heads := []*types.Header{header}
+	for len(heads) < *blocks {
+		previous := heads[len(heads)-1]
+		next := types.CopyHeader(previous)
+		next.Number = new(big.Int).Add(previous.Number, big.NewInt(1))
+		next.Time = previous.Time + *spacing
+		next.ParentHash = previous.Hash()
+		heads = append(heads, next)
+	}
 	server := &p2p.Server{Config: p2p.Config{
 		PrivateKey: key, MaxPeers: 1, NoDiscovery: true, NoDial: true,
 		ListenAddr: fmt.Sprintf("127.0.0.1:%d", *port),
 		Name:       "LitePulse loopback fixture",
 		Protocols: []p2p.Protocol{
 			{Name: "eth", Version: 68, Length: 17, Run: func(_ *p2p.Peer, stream p2p.MsgReadWriter) error {
-				return runEth([]*types.Header{parent, header}, *transactions, stream)
+				return runEth(append([]*types.Header{parent}, heads...), *transactions, stream)
 			}},
 			{Name: "snap", Version: 1, Length: 8, Run: func(_ *p2p.Peer, stream p2p.MsgReadWriter) error {
 				return runSnap(*modeFile, accountKey, account, leaf, stream)
@@ -226,10 +251,13 @@ func main() {
 	require(server.Start())
 	node := server.Self()
 	fmt.Printf("enode://%x@%s\n", crypto.FromECDSAPub(&key.PublicKey)[1:], server.ListenAddr)
-	require(json.NewEncoder(os.Stdout).Encode(map[string]string{
-		"block_number": header.Number.String(), "block_hash": header.Hash().Hex(),
-		"state_root": header.Root.Hex(), "timestamp": fmt.Sprint(header.Time),
-	}))
+	// One line per head, the first head first.
+	for _, head := range heads {
+		require(json.NewEncoder(os.Stdout).Encode(map[string]string{
+			"block_number": head.Number.String(), "block_hash": head.Hash().Hex(),
+			"state_root": head.Root.Hex(), "timestamp": fmt.Sprint(head.Time),
+		}))
+	}
 	if *transactions != "" {
 		// The fixture key's account is absent from the fixture state, so it
 		// has nonce 0 and balance 0: a zero-cost transaction passes the

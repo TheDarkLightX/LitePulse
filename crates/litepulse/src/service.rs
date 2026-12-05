@@ -76,8 +76,9 @@ const LIGHTHOUSE_STOP: &str = "3min";
 const ACCOUNT: &str = "litepulse";
 /// The address whose balance `status` reads, as the quickstart's check does.
 const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
-/// The largest answer `status` reads from a local service: the measured Beacon
-/// input profile, which also bounds what LitePulse reads from lighthouse.
+/// The largest answer `status` reads from a local service: the default
+/// `--beacon.max-response-bytes`, which also bounds what LitePulse reads from
+/// lighthouse.
 const ANSWER_BYTES: usize = settings::BEACON_BYTES.get();
 
 const USAGE: &str = "\
@@ -88,18 +89,23 @@ Commands:
           [--engine-port PORT] [--beacon-port PORT] [--p2p-port PORT] [--dry-run]
       Install LitePulse and lighthouse-pulse as two services that start at boot
       (root) or at login (other users), restart on failure, and start now.
-      Running it again upgrades in place and keeps the data.
+      Running it again upgrades in place and keeps the data; an upgrade
+      without --lighthouse keeps the installed lighthouse. --listen must be a
+      loopback address. --dry-run prints both unit files and changes nothing.
   start | stop
       Start or stop both services.
   status [--wait [SECONDS]]
       Show both services, lighthouse's sync, LitePulse's readiness and a
-      verified balance read. Exits 0 only when all of them are good. --wait
-      polls until then, until a service fails, or until SECONDS have passed.
+      verified balance read. Exits 0 only when both services run, LitePulse is
+      ready and the balance read names its verified block. --wait polls until
+      then, until a service fails, or until SECONDS have passed.
   logs [JOURNALCTL OPTIONS]
       Show both services' logs, for example `logs -f` to follow them.
   uninstall [--purge]
-      Stop and remove both services and their programs. --purge also deletes
-      the data directory and, for root, the litepulse account.
+      Stop and remove both services and their programs. The data directory
+      stays, with the choices the install recorded; a later install uses them.
+      --purge also deletes the data directory and, for root, the litepulse
+      account if the install created it.
 ";
 
 pub(super) fn main(mut args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> {
@@ -477,6 +483,41 @@ struct InstallOptions {
     dry_run: bool,
 }
 
+/// What an install does: the lighthouse program it installs and the choices
+/// it records.
+struct Plan {
+    lighthouse: PathBuf,
+    record: Record,
+    dry_run: bool,
+    /// Whether an earlier install left its record: an upgrade, or an install
+    /// after `uninstall`, which keeps the record.
+    upgrade: bool,
+}
+
+/// Reads the choices an earlier install recorded and applies `args` to them.
+/// An upgrade without `--lighthouse` keeps the installed program; after
+/// `uninstall` the program is gone, so `--lighthouse` is needed again.
+fn plan(layout: &Layout, args: &[String]) -> Result<Plan, Box<dyn Error>> {
+    let previous = Record::read(layout)?;
+    let upgrade = previous.is_some();
+    let options = install_options(args, previous)?;
+    let lighthouse = match options.lighthouse {
+        Some(path) => path,
+        None if upgrade && layout.lighthouse().is_file() => layout.lighthouse(),
+        None => {
+            return Err(
+                "--lighthouse FILE is required: the lighthouse-pulse program to run".into(),
+            );
+        }
+    };
+    Ok(Plan {
+        lighthouse,
+        record: options.record,
+        dry_run: options.dry_run,
+        upgrade,
+    })
+}
+
 fn install_options(
     args: &[String],
     previous: Option<Record>,
@@ -526,24 +567,17 @@ fn install_options(
 
 fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let layout = Layout::current()?;
-    let previous = Record::read(&layout)?;
-    let upgrade = previous.is_some();
-    let mut options = install_options(args, previous)?;
-    let lighthouse = match options.lighthouse.take() {
-        Some(path) => path,
-        None if upgrade => layout.lighthouse(),
-        None => {
-            return Err(
-                "--lighthouse FILE is required: the lighthouse-pulse program to run".into(),
-            );
-        }
-    };
-    let mut record = options.record;
+    let Plan {
+        lighthouse,
+        mut record,
+        dry_run,
+        upgrade,
+    } = plan(&layout, args)?;
     let units = [
         (LITEPULSE_UNIT, litepulse_unit(&layout, &record)?),
         (LIGHTHOUSE_UNIT, lighthouse_unit(&layout, &record)?),
     ];
-    if options.dry_run {
+    if dry_run {
         for (name, text) in &units {
             println!("# {}\n{text}", layout.unit(name).display());
         }
@@ -761,6 +795,13 @@ fn run(command: &mut Command) -> Result<(), Box<dyn Error>> {
 
 const NOT_INSTALLED: &str = "LitePulse is not installed as a service here; run `litepulse service install` (as root for system services)";
 
+/// Whether both unit files are in place. `uninstall` removes them and keeps
+/// the record, so a record alone is an earlier install's choices, not an
+/// install.
+fn has_units(layout: &Layout) -> bool {
+    UNITS.iter().all(|name| layout.unit(name).is_file())
+}
+
 /// The install that `start`, `stop` and `uninstall` change: the system's for
 /// root, the user's own otherwise.
 fn installed() -> Result<(Layout, Record), Box<dyn Error>> {
@@ -776,11 +817,14 @@ fn readable() -> Result<(Layout, Record), Box<dyn Error>> {
 }
 
 fn readable_from(layout: Layout, system: Layout) -> Result<(Layout, Record), Box<dyn Error>> {
-    if let Some(record) = Record::read(&layout)? {
+    if let Some(record) = Record::read(&layout)?
+        && has_units(&layout)
+    {
         return Ok((layout, record));
     }
     if layout.scope == Scope::User
         && let Some(record) = Record::read(&system)?
+        && has_units(&system)
     {
         return Ok((system, record));
     }
@@ -792,6 +836,9 @@ fn change(action: &str, args: &[String]) -> Result<i32, Box<dyn Error>> {
         return Err(USAGE.into());
     }
     let (layout, _) = installed()?;
+    if !has_units(&layout) {
+        return Err(NOT_INSTALLED.into());
+    }
     run(layout.systemctl().arg(action).args(UNITS))?;
     Ok(0)
 }
@@ -824,6 +871,37 @@ fn uninstall(args: &[String]) -> Result<i32, Box<dyn Error>> {
         .arg("--now")
         .args(UNITS)
         .status();
+    remove_units(&layout)?;
+    run(layout.systemctl().arg("daemon-reload"))?;
+    remove_programs(&layout)?;
+    if purge {
+        fs::remove_dir_all(&layout.data)?;
+        if record.created_account {
+            run(Command::new("userdel").arg(ACCOUNT))?;
+        }
+        println!(
+            "Removed both services, their programs and {}{}.",
+            layout.data.display(),
+            if record.created_account {
+                ", and the litepulse account"
+            } else {
+                ""
+            },
+        );
+    } else {
+        println!(
+            "Removed both services and their programs. Kept the data and the recorded choices \
+             in {}; `litepulse service install` uses them again. To delete them, run \
+             `litepulse service uninstall --purge` with the litepulse program from a release \
+             archive.",
+            layout.data.display()
+        );
+    }
+    Ok(0)
+}
+
+/// Removes the unit files this command wrote, and keeps any other.
+fn remove_units(layout: &Layout) -> io::Result<()> {
     for name in UNITS {
         let path = layout.unit(name);
         match fs::read_to_string(&path) {
@@ -833,41 +911,29 @@ fn uninstall(args: &[String]) -> Result<i32, Box<dyn Error>> {
                 path.display()
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
-    run(layout.systemctl().arg("daemon-reload"))?;
+    Ok(())
+}
+
+/// Removes both programs and the launcher. The data directory stays, with
+/// the install record, so that a later install uses the recorded choices.
+fn remove_programs(layout: &Layout) -> io::Result<()> {
     for path in [
         layout.executable.clone(),
         layout.lighthouse(),
         layout.launcher(),
-        layout.record(),
     ] {
         match fs::remove_file(&path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => (),
         }
     }
     if layout.lib != layout.data {
         let _ = fs::remove_dir(&layout.lib);
     }
-    if purge {
-        fs::remove_dir_all(&layout.data)?;
-        if record.created_account {
-            run(Command::new("userdel").arg(ACCOUNT))?;
-        }
-        println!(
-            "Removed both services, their programs and {}.",
-            layout.data.display()
-        );
-    } else {
-        println!(
-            "Removed both services and their programs. Kept the data in {}; \
-             `litepulse service install` uses it again, and `uninstall --purge` deletes it.",
-            layout.data.display()
-        );
-    }
-    Ok(0)
+    Ok(())
 }
 
 /// One unit's state from `systemctl show`.
@@ -1311,16 +1377,21 @@ mod tests {
         let system = Layout {
             scope: Scope::System,
             data: root.join("system"),
+            units: root.join("system-units"),
             ..Layout::system()
         };
         let save = |layout: &Layout, record: &Record| {
             fs::create_dir_all(&layout.data).unwrap();
+            fs::create_dir_all(&layout.units).unwrap();
             write(
                 &layout.record(),
                 record.json().to_string().as_bytes(),
                 0o644,
             )
             .unwrap();
+            for name in UNITS {
+                write(&layout.unit(name), MARKER.as_bytes(), 0o644).unwrap();
+            }
         };
         assert!(readable_from(user.clone(), system.clone()).is_err());
         // Root never falls back: its own install is the system's.
@@ -1331,10 +1402,94 @@ mod tests {
         };
         save(&system, &testnet);
         let (layout, record) = readable_from(user.clone(), system.clone()).unwrap();
-        assert_eq!((layout, record), (system.clone(), testnet));
+        assert_eq!((layout, record), (system.clone(), testnet.clone()));
         save(&user, &Record::default());
         let (layout, record) = readable_from(user.clone(), system.clone()).unwrap();
         assert_eq!((layout, record), (user.clone(), Record::default()));
+        // A record that `uninstall` kept, without units, is not an install.
+        remove_units(&user).unwrap();
+        let (layout, record) = readable_from(user.clone(), system.clone()).unwrap();
+        assert_eq!((layout, record), (system.clone(), testnet));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_keeps_the_record_and_a_later_install_reuses_its_choices() {
+        let root = env::temp_dir().join(format!("litepulse-reinstall-{}", std::process::id()));
+        let layout = Layout::user(&root.join("home"), None, None);
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let chosen = Record {
+            network: Network::PulseChainTestnetV4,
+            listen: "127.0.0.1:8546".parse().unwrap(),
+            engine_port: 8552,
+            beacon_port: 5053,
+            p2p_port: 9100,
+            created_account: true,
+        };
+        // The files an install writes, as install() writes them.
+        for directory in [
+            layout.executable.parent().unwrap(),
+            &layout.lib,
+            &layout.data,
+            &layout.units,
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for program in [&layout.executable, &layout.lighthouse(), &layout.launcher()] {
+            write(program, b"program", 0o755).unwrap();
+        }
+        for (name, text) in [
+            (LITEPULSE_UNIT, litepulse_unit(&layout, &chosen).unwrap()),
+            (LIGHTHOUSE_UNIT, lighthouse_unit(&layout, &chosen).unwrap()),
+        ] {
+            write(&layout.unit(name), text.as_bytes(), 0o644).unwrap();
+        }
+        write(
+            &layout.record(),
+            format!("{:#}\n", chosen.json()).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        // An upgrade without --lighthouse keeps the installed program.
+        let upgrade = plan(&layout, &[]).unwrap();
+        assert!(upgrade.upgrade);
+        assert_eq!(upgrade.lighthouse, layout.lighthouse());
+        assert_eq!(upgrade.record, chosen);
+
+        // uninstall's file steps, without --purge.
+        remove_units(&layout).unwrap();
+        remove_programs(&layout).unwrap();
+        for gone in [
+            layout.unit(LITEPULSE_UNIT),
+            layout.unit(LIGHTHOUSE_UNIT),
+            layout.executable.clone(),
+            layout.lighthouse(),
+            layout.launcher(),
+        ] {
+            assert!(!gone.exists(), "{gone:?}");
+        }
+        assert!(layout.record().is_file());
+        assert!(!has_units(&layout));
+
+        // The lighthouse program is gone, so an install needs --lighthouse
+        // again; with it and no other option, the recorded choices return.
+        assert!(plan(&layout, &[]).is_err());
+        let again = plan(&layout, &args(&["--lighthouse", "/tmp/lh"])).unwrap();
+        assert_eq!(again.lighthouse, PathBuf::from("/tmp/lh"));
+        assert_eq!(again.record, chosen);
+        // An option still changes its own choice only.
+        let mainnet = plan(
+            &layout,
+            &args(&["--lighthouse", "/tmp/lh", "--network", "pulsechain"]),
+        )
+        .unwrap();
+        assert_eq!(
+            mainnet.record,
+            Record {
+                network: Network::PulseChain,
+                ..chosen
+            }
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

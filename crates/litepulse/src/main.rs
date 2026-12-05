@@ -77,7 +77,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut origins = Allowed::parse("");
     let mut http_secret = None::<PathBuf>;
     let mut unauthenticated = false;
-    let mut engine_connections = settings::HTTP_CONNECTIONS;
+    let mut engine_connections = settings::AUTH_CONNECTIONS;
     let mut has_engine_connections = false;
     let mut header_bytes = settings::HEADER_BYTES;
     let mut cache = settings::cache();
@@ -514,7 +514,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         print!("{}", settings::help());
         return Ok(());
     };
-    let server = Server::with_connection_limit(
+    let server = Server::with_status_reserve(
         TcpListener::bind(settings.address)?,
         settings.http_connections,
     )?;

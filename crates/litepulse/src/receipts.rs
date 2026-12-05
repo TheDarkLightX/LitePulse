@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     head::Header,
     history::{HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{Transaction, TxError},
 };
@@ -286,11 +286,13 @@ fn receipt_json(
 
 pub fn fetch(
     peers: &PeerPool,
+    requester: Requester,
     body: &VerifiedBody,
     deadline: Instant,
 ) -> Result<VerifiedReceipts, PoolError<Error>> {
     fetch_observed(
         peers,
+        requester,
         body,
         deadline,
         usize::MAX,
@@ -300,6 +302,7 @@ pub fn fetch(
 
 pub fn fetch_observed(
     peers: &PeerPool,
+    requester: Requester,
     body: &VerifiedBody,
     deadline: Instant,
     max_attempts: usize,
@@ -311,6 +314,7 @@ pub fn fetch_observed(
     };
     peers.eth_observed(
         &request,
+        requester,
         deadline,
         max_attempts,
         counts,
@@ -499,6 +503,28 @@ fn add_bloom(bloom: &mut [u8; BLOOM_BYTES], value: &[u8]) {
 pub fn bloom_has(bloom: &[u8; BLOOM_BYTES], value: &[u8]) -> bool {
     bloom_bits(&Keccak.hash(value))
         .all(|(byte, bit)| bloom.get(byte).is_some_and(|byte| byte & bit != 0))
+}
+
+#[cfg(test)]
+pub(crate) fn log_fixture(address: [u8; 20], gas: u64) -> (Vec<u8>, Digest, [u8; BLOOM_BYTES]) {
+    let mut payload = Vec::new();
+    rlp::encode_bytes(&mut payload, &address);
+    payload.push(0xc0); // Empty topic list.
+    rlp::encode_bytes(&mut payload, &[]);
+    let mut log = Vec::new();
+    rlp::encode_list(&mut log, &payload);
+    let mut receipt = Vec::new();
+    rlp::encode_uint(&mut receipt, 0); // Legacy type in ETH/69.
+    rlp::encode_uint(&mut receipt, 1); // Successful execution.
+    rlp::encode_uint(&mut receipt, gas);
+    rlp::encode_list(&mut receipt, &log);
+    let mut item = Vec::new();
+    rlp::encode_list(&mut item, &receipt);
+    let (receipt, packed) = normalize(EthVersion::V69, Item::decode(&item).unwrap()).unwrap();
+    let mut wire = Vec::new();
+    rlp::encode_list(&mut wire, &item);
+    let root = litepulse_verify::ordered::root(&Keccak, &[&packed]).unwrap();
+    (wire, root, receipt.bloom)
 }
 
 #[cfg(test)]

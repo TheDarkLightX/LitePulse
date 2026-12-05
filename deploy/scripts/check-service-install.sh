@@ -7,6 +7,8 @@
 #   check-service-install.sh upgrade ARCHIVE [OPTIONS]        install again; the state must stay
 #   check-service-install.sh boot                             both services are enabled at boot
 #   check-service-install.sh uninstall                        uninstall --purge leaves nothing
+#   check-service-install.sh logs SINCE                       service logs from SINCE (seconds since
+#                                                             the epoch), as the commands phase checks them
 #   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on,
 #                                                             then stop, start, logs and uninstall
 #
@@ -64,17 +66,10 @@ install_from_empty() {
   rm "$output"
 }
 
-# Runs `litepulse service stop`, `start` and `logs` for SCOPE (root or user) and checks
-# each: both units inactive after stop; active after start, then a verified read; and logs
-# exits 0 with lines from both units and no other host's address in LitePulse's lines.
-# The logs are kept in files and never printed, since lighthouse logs addresses. Only
-# counts per unit are reported, and each entry holding another host's address, with every
-# address replaced by its class and every ID by a placeholder (count-foreign-addresses.py
-# --context). Another host's address in lighthouse's lines is reported as a NOTE.
-exercise_commands() {
-  local scope=$1 program record_file started start state wait port counts rc=0
-  local -a as=() ctl=(systemctl)
-  if [ "$scope" = root ]; then
+# Sets program, as, ctl and record_file for SCOPE (root or user).
+scope_of() {
+  as=() ctl=(systemctl)
+  if [ "$1" = root ]; then
     program=/usr/local/bin/litepulse
     as=(sudo)
     record_file=/var/lib/litepulse/service.json
@@ -83,6 +78,15 @@ exercise_commands() {
     ctl=(systemctl --user)
     record_file=${XDG_DATA_HOME:-$HOME/.local/share}/litepulse/service.json
   fi
+}
+
+# Runs `litepulse service stop`, `start` and `logs` for SCOPE (root or user) and checks
+# each: both units inactive after stop; active after start, then a verified read; and logs
+# as check_logs does.
+exercise_commands() {
+  local scope=$1 program record_file started start state wait
+  local -a as ctl
+  scope_of "$scope"
   # journalctl's --since takes seconds since the epoch after an @.
   started=$(date +%s)
 
@@ -103,7 +107,20 @@ exercise_commands() {
   wait=$(remaining)
   "$program" service status --wait "$wait"
   say "PASS service start: both units active, and a verified read $(since "$start") s after the start"
+  check_logs "$scope" "$started" "the stop"
+}
 
+# Checks that `litepulse service logs` for SCOPE exits 0 with lines from both units since
+# STARTED (seconds since the epoch, called WHEN in the result) and no other host's address
+# in LitePulse's lines. The logs are kept in files and never printed, since lighthouse logs
+# addresses. Only counts per unit are reported, and each entry holding another host's
+# address, with every address replaced by its class and every ID by a placeholder
+# (count-foreign-addresses.py --context). Another host's address in lighthouse's lines is
+# reported as a NOTE.
+check_logs() {
+  local scope=$1 started=$2 when=$3 program record_file port counts count rc=0
+  local -a as ctl
+  scope_of "$scope"
   local recent recent_json entries identity context
   recent=$(mktemp) recent_json=$(mktemp) entries=$(mktemp) identity=$(mktemp) context=$(mktemp)
   "${as[@]}" "$program" service logs > "$recent" || fail "service logs exited with $?"
@@ -111,7 +128,7 @@ exercise_commands() {
   local shown
   shown=$(grep -vc '^-- ' "$recent" || true)
   [ "$shown" -gt 0 ] || fail "service logs printed no log line"
-  # The same recent entries, and every entry since the stop, with their fields.
+  # The same recent entries, and every entry since STARTED, with their fields.
   "${as[@]}" "$program" service logs --output=json > "$recent_json" \
     || fail "service logs --output=json exited with $?"
   "${as[@]}" "$program" service logs --since="@$started" --lines=all --output=json > "$entries" \
@@ -120,7 +137,7 @@ exercise_commands() {
   for unit in "${units[@]}"; do
     # The services' own lines: a user service's carry _SYSTEMD_USER_UNIT, a system service's _SYSTEMD_UNIT.
     count=$(jq -r '._SYSTEMD_USER_UNIT // ._SYSTEMD_UNIT // empty' "$entries" | grep -cxF "$unit" || true)
-    [ "$count" -gt 0 ] || fail "service logs shows no line from $unit since the stop"
+    [ "$count" -gt 0 ] || fail "service logs shows no line from $unit since $when"
     per_unit+="${per_unit:+ and }$count from $unit"
   done
   # Read after the logs, so that every address lighthouse took for itself is listed.
@@ -138,7 +155,7 @@ exercise_commands() {
   rm -f "$recent" "$recent_json" "$entries" "$identity" "$context"
   [ "$rc" = 0 ] || fail "service logs: LitePulse's lines hold another host's address, or the scan failed" \
     "(exit $rc): $counts"
-  say "PASS service logs: exit 0, $shown recent lines; lines since the stop: $per_unit;" \
+  say "PASS service logs: exit 0, $shown recent lines; lines since $when: $per_unit;" \
     "addresses by unit: $counts"
 }
 
@@ -177,6 +194,9 @@ case $phase in
     ;;
   commands)
     exercise_commands root
+    ;;
+  logs)
+    check_logs root "${1:?seconds since the epoch}" "the start"
     ;;
   upgrade)
     # OPTIONS are the installer's own (such as --lighthouse-archive); no

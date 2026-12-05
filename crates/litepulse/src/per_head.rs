@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     fmt,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use crate::{
     follow::{Follower, POLL_INTERVAL},
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
     history::{self, HeaderFields, VerifiedBody},
-    peers::{PeerPool, PoolError, WaveCounts},
+    peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     receipts,
     retention::{Budget, Index, Lease, Usage as RetentionUsage, shared_bytes},
@@ -53,6 +53,7 @@ pub(crate) enum Error {
     Header(ResolveError),
     OutsideBodyWindow,
     Unavailable,
+    NotHeld,
     Capacity,
     Body(PoolError<history::Error>),
     Receipt(PoolError<receipts::Error>),
@@ -81,6 +82,7 @@ impl fmt::Display for Error {
                 formatter.write_str("not available in lite node: outside the recent block window")
             }
             Self::Unavailable => formatter.write_str("block data unavailable"),
+            Self::NotHeld => formatter.write_str("recent block data is not held"),
             Self::Capacity => formatter.write_str("recent block cache byte limit"),
             Self::Body(error) => error.fmt(formatter),
             Self::Receipt(error) => error.fmt(formatter),
@@ -97,7 +99,7 @@ struct Block {
     prices: Vec<TxPrice>,
     hashes: Vec<Digest>,
     senders: Vec<Address>,
-    receipts: Mutex<ReceiptSlot>,
+    receipt_fetch: Mutex<()>,
     lease: Option<Lease>,
 }
 
@@ -127,7 +129,7 @@ impl Block {
             prices,
             hashes,
             senders,
-            receipts: Mutex::new(ReceiptSlot::default()),
+            receipt_fetch: Mutex::new(()),
             lease: None,
         })
     }
@@ -152,26 +154,18 @@ impl Block {
         })
     }
 
-    fn reserve(&mut self, budget: Option<&Arc<Budget>>) -> Result<(), Error> {
-        if let Some(budget) = budget {
-            let arrays = [
-                self.prices.capacity() * size_of::<TxPrice>(),
-                self.hashes.capacity() * size_of::<Digest>(),
-                self.senders.capacity() * size_of::<Address>(),
-            ];
-            let bytes = arrays
-                .into_iter()
-                .try_fold(
-                    shared_bytes::<Self>()
-                        .checked_add(shared_bytes::<VerifiedBody>())
-                        .and_then(|bytes| bytes.checked_add(self.body.backing_bytes()))
-                        .ok_or(Error::Capacity)?,
-                    usize::checked_add,
-                )
-                .ok_or(Error::Capacity)?;
-            self.lease = Some(budget.reserve(bytes).ok_or(Error::Capacity)?);
-        }
-        Ok(())
+    fn retained_bytes(&self) -> Option<usize> {
+        let arrays = [
+            self.prices.capacity() * size_of::<TxPrice>(),
+            self.hashes.capacity() * size_of::<Digest>(),
+            self.senders.capacity() * size_of::<Address>(),
+        ];
+        arrays.into_iter().try_fold(
+            shared_bytes::<Self>()
+                .checked_add(shared_bytes::<VerifiedBody>())?
+                .checked_add(self.body.backing_bytes())?,
+            usize::checked_add,
+        )
     }
 
     fn transaction_json(
@@ -228,12 +222,6 @@ impl Block {
     }
 }
 
-#[derive(Default)]
-struct ReceiptSlot {
-    value: Option<Arc<PreparedReceipts>>,
-    pressure: bool,
-}
-
 struct PreparedReceipts {
     records: receipts::PackedReceipts,
     curve: RewardCurve,
@@ -241,25 +229,68 @@ struct PreparedReceipts {
 }
 
 impl PreparedReceipts {
-    fn reserve(&mut self, budget: Option<&Arc<Budget>>) -> Result<(), Error> {
-        if let Some(budget) = budget {
-            let bytes = shared_bytes::<Self>()
-                .checked_add(self.records.backing_bytes())
-                .and_then(|bytes| bytes.checked_add(self.curve.backing_bytes()))
-                .ok_or(Error::Capacity)?;
-            self.lease = Some(budget.reserve(bytes).ok_or(Error::Capacity)?);
-        }
-        Ok(())
+    fn retained_bytes(&self) -> Option<usize> {
+        shared_bytes::<Self>()
+            .checked_add(self.records.backing_bytes())?
+            .checked_add(self.curve.backing_bytes())
     }
+}
+
+type BlockKey = (u64, Digest);
+
+fn block_key(header: &Header) -> BlockKey {
+    (header.number(), header.hash())
+}
+
+struct HeldBlock {
+    body: Arc<Block>,
+    receipts: Option<Arc<PreparedReceipts>>,
 }
 
 #[derive(Default)]
 struct Cache {
-    blocks: Index<Digest, Arc<Block>>,
-    body_pressure_through: Option<u64>,
+    blocks: Index<BlockKey, HeldBlock>,
+    // The oldest-first cutoff also covers holes. An unindexed transaction at or below it
+    // can be in an evicted body, so a hash-only search must fail closed.
+    bodies_evicted_through: Option<u64>,
+    receipts_evicted_through: Option<u64>,
     tip: Option<(Digest, U256)>,
     prefetch_head: Option<Digest>,
     prefetch: Option<HistoryPrefetch>,
+}
+
+impl Cache {
+    fn evict_oldest_body(&mut self, before: u64) -> bool {
+        let Some((&key, _)) = self
+            .blocks
+            .first_key_value()
+            .filter(|(key, _)| key.0 < before)
+        else {
+            return false;
+        };
+        let removed = self.blocks.remove(&key).expect("selected a held block");
+        self.bodies_evicted_through = self.bodies_evicted_through.max(Some(key.0));
+        if removed.receipts.is_some() {
+            self.receipts_evicted_through = self.receipts_evicted_through.max(Some(key.0));
+        }
+        true
+    }
+
+    fn evict_oldest_receipts(&mut self, before: u64) -> bool {
+        let key = self
+            .blocks
+            .from(&(0, [0; 32]))
+            .take_while(|(key, _)| key.0 < before)
+            .find(|(_, held)| held.receipts.is_some())
+            .map(|(key, _)| *key);
+        let Some(key) = key else { return false };
+        self.blocks
+            .get_mut(&key)
+            .expect("selected a held block")
+            .receipts = None;
+        self.receipts_evicted_through = self.receipts_evicted_through.max(Some(key.0));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -275,6 +306,8 @@ pub(crate) struct Context<'a> {
     pub(crate) peers: Option<&'a PeerPool>,
     meter: Option<Meter<'a>>,
     latest: Option<&'a Cell<Option<u64>>>,
+    /// Who waits for the bodies and receipts this context fetches.
+    requester: Requester,
 }
 
 #[derive(Clone, Copy)]
@@ -284,21 +317,23 @@ struct Meter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub(crate) fn from_follower(follower: &'a Follower) -> Self {
+    pub(crate) fn from_follower(follower: &'a Follower, requester: Requester) -> Self {
         Self {
             window: follower.window(),
             peers: Some(follower.peers()),
             meter: None,
             latest: None,
+            requester,
         }
     }
 
-    pub(crate) fn from_window(window: &'a RwLock<HeaderWindow>) -> Self {
+    pub(crate) fn from_window(window: &'a RwLock<HeaderWindow>, requester: Requester) -> Self {
         Self {
             window,
             peers: None,
             meter: None,
             latest: None,
+            requester,
         }
     }
 
@@ -315,6 +350,7 @@ impl<'a> Context<'a> {
             peers: self.peers,
             meter: Some(Meter { counts, limit }),
             latest: self.latest,
+            requester: self.requester,
         }
     }
 
@@ -337,6 +373,11 @@ impl<'a> Context<'a> {
             meter.counts.set(counts);
         }
         result
+    }
+
+    /// The same context for fetches that REQUESTER waits for.
+    fn for_requester(self, requester: Requester) -> Self {
+        Self { requester, ..self }
     }
 
     pub(crate) fn track_latest<'b>(self, latest: &'b Cell<Option<u64>>) -> Context<'b>
@@ -471,13 +512,13 @@ impl History {
         if let Ok(cache) = self.cache.lock() {
             usage.history_prefetch = cache.prefetch;
             usage.transactions = Some(cache.blocks.values().fold(0_usize, |total, block| {
-                total.saturating_add(block.hashes.len())
+                total.saturating_add(block.body.hashes.len())
             }));
             if let Some(head) = head {
                 usage.head_transactions = cache
                     .blocks
-                    .get(&head.hash())
-                    .map(|block| block.hashes.len());
+                    .get(&block_key(head))
+                    .map(|block| block.body.hashes.len());
                 usage.gas_price_gwei = cache.tip.and_then(|(hash, tip)| {
                     if hash != head.hash() {
                         return None;
@@ -492,6 +533,10 @@ impl History {
 
     pub(crate) fn history_coverage(&self, follower: &Follower) -> Option<HistoryCoverage> {
         let window = follower.window().read().ok()?;
+        self.coverage(&window)
+    }
+
+    fn coverage(&self, window: &HeaderWindow) -> Option<HistoryCoverage> {
         let head = window.resolve(BlockSelector::Latest).ok()?;
         let floor = head.number().saturating_sub(window.config().logs);
         let cache = self.cache.lock().ok()?;
@@ -502,14 +547,17 @@ impl History {
             canonical_headers: 0,
             canonical_bodies: 0,
             canonical_receipts: 0,
+            bodies_from: None,
+            receipts_from: None,
         };
-        for hash in window.canonical_hashes_from(floor) {
+        for key in window.canonical_blocks_from(floor) {
             coverage.canonical_headers += 1;
-            if let Some(block) = cache.blocks.get(hash) {
+            if let Some(block) = cache.blocks.get(key) {
                 coverage.canonical_bodies += 1;
-                // A receipt fetch may hold its lock while waiting for a peer.
-                if block.receipts.try_lock().ok()?.value.is_some() {
+                coverage.bodies_from.get_or_insert(key.0);
+                if block.receipts.is_some() {
                     coverage.canonical_receipts += 1;
+                    coverage.receipts_from.get_or_insert(key.0);
                 }
             }
         }
@@ -518,8 +566,9 @@ impl History {
 
     pub(crate) fn prepare(&self, follower: &Follower) {
         let counts = Cell::new(WaveCounts::default());
-        let ctx =
-            Context::from_follower(follower).measured(&counts, Some(HISTORY_REQUESTS_PER_HEAD));
+        // The prefetch gives way to callers' reads.
+        let ctx = Context::from_follower(follower, Requester::Background)
+            .measured(&counts, Some(HISTORY_REQUESTS_PER_HEAD));
         let Ok(head) = ctx.lookup(BlockSelector::Latest) else {
             return;
         };
@@ -531,9 +580,7 @@ impl History {
             return;
         }
         cache.prefetch_head = Some(head.hash());
-        cache
-            .blocks
-            .retain(|_, block| block.body.header().number() >= floor);
+        cache.blocks.retain(|key, _| key.0 >= floor);
         drop(cache);
 
         // Give the follower back its next head poll even when historical
@@ -551,6 +598,7 @@ impl History {
                     Ok(body) => body,
                     Err(
                         Error::Capacity
+                        | Error::NotHeld
                         | Error::Body(PoolError::Busy | PoolError::InUse | PoolError::Closed),
                     ) => {
                         break;
@@ -563,6 +611,7 @@ impl History {
                 if matches!(
                     self.receipts(ctx, &body, deadline),
                     Err(Error::Capacity
+                        | Error::NotHeld
                         | Error::Receipt(PoolError::Busy | PoolError::InUse | PoolError::Closed))
                 ) {
                     break;
@@ -597,7 +646,7 @@ impl History {
             | "eth_syncing" | "eth_blockNumber" => self.identity(ctx, method, params),
             "web3_sha3" => sha3(params),
             "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
-                selector_params(method, params, false).map(|_| json!("0x0"))
+                uncle_count(ctx, method, params)
             }
             "eth_getBlockByNumber" | "eth_getBlockByHash" => self.block(ctx, method, params),
             "eth_getBlockTransactionCountByNumber"
@@ -675,7 +724,22 @@ impl History {
             }
             return history::header_json(&header).map_err(Error::Block);
         }
-        match self.body(ctx, &header, deadline()?) {
+        // Without full transactions the body is optional: when no peer can send it now, the
+        // header-only block comes at once, as the Go service gives it for a body it lacks.
+        let fetch = if full {
+            ctx
+        } else {
+            ctx.for_requester(Requester::Background)
+        };
+        let until = deadline()?;
+        let body = self.body(fetch, &header, until);
+        if !full && matches!(body, Err(Error::NotHeld)) {
+            return self
+                .body(ctx, &header, until)?
+                .block_json(full)
+                .map_err(Error::Block);
+        }
+        match body {
             Ok(block) => block.block_json(full).map_err(Error::Block),
             Err(error) if full || matches!(error, Error::Capacity) => Err(error),
             Err(_) => history::header_json(&header).map_err(Error::Block),
@@ -818,14 +882,14 @@ impl History {
             .map(|header| {
                 let prices = cache
                     .blocks
-                    .get(&header.hash())
-                    .map(|block| block.prices.as_slice());
+                    .get(&block_key(header))
+                    .map(|block| block.body.prices.as_slice());
                 if prices.is_none()
                     && cache
-                        .body_pressure_through
+                        .bodies_evicted_through
                         .is_some_and(|n| n >= header.number())
                 {
-                    return Err(Error::Capacity);
+                    return Err(Error::NotHeld);
                 }
                 Ok(FeeBlock {
                     header: fee_header(header)?,
@@ -870,29 +934,19 @@ impl History {
         let ctx = require_context(ctx)?;
         let last = ctx.lookup(selector)?;
         let headers = ctx.ancestors(&last, blocks.min(fees::HISTORY_BLOCK_LIMIT))?;
-        let live: Vec<_> = headers
-            .iter()
-            .map(|header| {
-                let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
-                let block = cache.blocks.get(&header.hash()).cloned();
-                let body_pressure = cache
-                    .body_pressure_through
-                    .is_some_and(|n| n >= header.number());
-                drop(cache);
-                let Some(block) = block else {
-                    return if !percentiles.is_empty() && body_pressure {
-                        Err(Error::Capacity)
-                    } else {
-                        Ok(None)
-                    };
-                };
-                let receipt = block.receipts.lock().map_err(|_| Error::Unavailable)?;
-                if !percentiles.is_empty() && receipt.pressure {
-                    return Err(Error::Capacity);
-                }
-                Ok(receipt.value.clone())
-            })
-            .collect::<Result<_, Error>>()?;
+        let live = if percentiles.is_empty() || headers.is_empty() {
+            vec![None; headers.len()]
+        } else {
+            fees::validate_percentiles(&percentiles).map_err(Error::Fee)?;
+            let until = deadline()?;
+            headers
+                .iter()
+                .map(|header| {
+                    let block = self.body(ctx, header, until)?;
+                    self.receipts(ctx, &block, until).map(Some)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let data = headers
             .iter()
             .zip(&live)
@@ -908,16 +962,6 @@ impl History {
         Ok(fee_history_json(result))
     }
 
-    fn cached(&self, hash: &Digest) -> Result<Option<Arc<Block>>, Error> {
-        Ok(self
-            .cache
-            .lock()
-            .map_err(|_| Error::Unavailable)?
-            .blocks
-            .get(hash)
-            .cloned())
-    }
-
     fn body(
         &self,
         ctx: Context<'_>,
@@ -925,16 +969,34 @@ impl History {
         deadline: Instant,
     ) -> Result<Arc<Block>, Error> {
         let floor = ctx.body_floor()?;
-        if header.number() < floor {
+        let key = block_key(header);
+        if key.0 < floor {
             return Err(Error::OutsideBodyWindow);
         }
-        if let Some(block) = self.cached(&header.hash())? {
-            return Ok(block);
+        let evicted = {
+            let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
+            if let Some(block) = cache.blocks.get(&key) {
+                return Ok(Arc::clone(&block.body));
+            }
+            cache.bodies_evicted_through.is_some_and(|n| n >= key.0)
+        };
+        let requester = ctx.requester;
+        if evicted && (requester == Requester::Background || Instant::now() >= deadline) {
+            return Err(Error::NotHeld);
         }
-        let body = ctx.fetch(|peers, attempts, counts| {
-            history::fetch_body_observed(peers, Arc::clone(header), deadline, attempts, counts)
+        let body = ctx
+            .fetch(|peers, attempts, counts| {
+                history::fetch_body_observed(
+                    peers,
+                    requester,
+                    Arc::clone(header),
+                    deadline,
+                    attempts,
+                    counts,
+                )
                 .map_err(Error::Body)
-        })?;
+            })
+            .map_err(|error| if evicted { Error::NotHeld } else { error })?;
         // Pin the new reachability and floor while publishing the checked body.
         // History lookups always take the window before the cache.
         let block = Block::prepare(body)?;
@@ -948,48 +1010,96 @@ impl History {
         let head = window
             .resolve(BlockSelector::Latest)
             .map_err(Error::Header)?;
-        let result = self.retain_body(block, head.number().saturating_sub(window.config().logs));
-        drop(window);
-        result
+        self.retain_body(block, head.number().saturating_sub(window.config().logs))
     }
 
     fn retain_body(&self, mut block: Block, floor: u64) -> Result<Arc<Block>, Error> {
-        let hash = block.body.header().hash();
-        let number = block.body.header().number();
-        if number < floor {
+        let key = block_key(block.body.header());
+        if key.0 < floor {
             return Err(Error::OutsideBodyWindow);
         }
         let mut cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
-        if let Some(existing) = cache.blocks.get(&hash) {
-            return Ok(Arc::clone(existing));
+        if let Some(existing) = cache.blocks.get(&key) {
+            return Ok(Arc::clone(&existing.body));
         }
-        cache
-            .blocks
-            .retain(|_, block| block.body.header().number() >= floor);
-        if block.reserve(self.bodies.as_ref()).is_err()
-            || cache.blocks.reserve(1, self.bodies.as_ref()).is_none()
-        {
-            cache.body_pressure_through = Some(
-                cache
-                    .body_pressure_through
-                    .map_or(number, |old| old.max(number)),
-            );
-            return Err(Error::Capacity);
+        cache.blocks.retain(|key, _| key.0 >= floor);
+        if let Some(budget) = &self.bodies {
+            let bytes = block.retained_bytes().ok_or(Error::Capacity)?;
+            if bytes
+                .checked_add(size_of::<(BlockKey, HeldBlock)>())
+                .is_none_or(|minimum| minimum > budget.usage().cap)
+            {
+                return Err(Error::Capacity);
+            }
+            loop {
+                if let Some(lease) = budget.reserve(bytes)
+                    && cache.blocks.reserve(1, Some(budget)).is_some()
+                {
+                    block.lease = Some(lease);
+                    break;
+                }
+                if !cache.evict_oldest_body(key.0) {
+                    return Err(
+                        if cache.bodies_evicted_through.is_some_and(|n| n >= key.0)
+                            || cache
+                                .blocks
+                                .last_key_value()
+                                .is_some_and(|(other, _)| other.0 > key.0)
+                        {
+                            Error::NotHeld
+                        } else {
+                            Error::Capacity
+                        },
+                    );
+                }
+            }
+        } else {
+            cache.blocks.reserve(1, None).ok_or(Error::Capacity)?;
         }
         let block = Arc::new(block);
-        cache.blocks.insert_reserved(hash, Arc::clone(&block));
+        cache.blocks.insert_reserved(
+            key,
+            HeldBlock {
+                body: Arc::clone(&block),
+                receipts: None,
+            },
+        );
         Ok(block)
     }
 
     fn receipts(
         &self,
         ctx: Context<'_>,
-        block: &Block,
+        block: &Arc<Block>,
         deadline: Instant,
     ) -> Result<Arc<PreparedReceipts>, Error> {
-        let mut cache = block.receipts.lock().map_err(|_| Error::Unavailable)?;
-        if let Some(receipts) = &cache.value {
-            return Ok(Arc::clone(receipts));
+        // A fetch holds this lock while it waits for a peer. Background work gives way to it.
+        let _fetch = match ctx.requester {
+            Requester::Caller | Requester::Follower => {
+                block.receipt_fetch.lock().map_err(|_| Error::Unavailable)?
+            }
+            Requester::Background => match block.receipt_fetch.try_lock() {
+                Ok(lock) => lock,
+                Err(TryLockError::WouldBlock) => return Err(Error::Receipt(PoolError::InUse)),
+                Err(TryLockError::Poisoned(_)) => return Err(Error::Unavailable),
+            },
+        };
+        let key = block_key(block.body.header());
+        let evicted = {
+            let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
+            let held = cache
+                .blocks
+                .get(&key)
+                .filter(|held| Arc::ptr_eq(&held.body, block))
+                .ok_or(Error::NotHeld)?;
+            if let Some(receipts) = &held.receipts {
+                return Ok(Arc::clone(receipts));
+            }
+            cache.receipts_evicted_through.is_some_and(|n| n >= key.0)
+        };
+        let requester = ctx.requester;
+        if requester == Requester::Background && evicted {
+            return Err(Error::NotHeld);
         }
         let receipts = if block.body.transactions().is_empty() {
             receipts::VerifiedReceipts::check(
@@ -999,26 +1109,65 @@ impl History {
             )
             .map_err(|_| Error::Unavailable)?
         } else {
+            if Instant::now() >= deadline {
+                return Err(Error::NotHeld);
+            }
             ctx.fetch(|peers, attempts, counts| {
-                receipts::fetch_observed(peers, &block.body, deadline, attempts, counts)
+                receipts::fetch_observed(peers, requester, &block.body, deadline, attempts, counts)
                     .map_err(Error::Receipt)
-            })?
+            })
+            .map_err(|error| if evicted { Error::NotHeld } else { error })?
         };
-        self.retain_receipts(&mut cache, block.prepare_receipts(receipts)?)
+        self.retain_receipts(block, block.prepare_receipts(receipts)?)
     }
 
     fn retain_receipts(
         &self,
-        slot: &mut ReceiptSlot,
+        block: &Arc<Block>,
         mut receipts: PreparedReceipts,
     ) -> Result<Arc<PreparedReceipts>, Error> {
-        if let Err(error) = receipts.reserve(self.receipts.as_ref()) {
-            slot.pressure = true;
-            return Err(error);
+        let key = block_key(block.body.header());
+        let mut cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
+        let held = cache
+            .blocks
+            .get(&key)
+            .filter(|held| Arc::ptr_eq(&held.body, block))
+            .ok_or(Error::NotHeld)?;
+        if let Some(receipts) = &held.receipts {
+            return Ok(Arc::clone(receipts));
+        }
+        if let Some(budget) = &self.receipts {
+            let bytes = receipts.retained_bytes().ok_or(Error::Capacity)?;
+            if bytes > budget.usage().cap {
+                return Err(Error::Capacity);
+            }
+            loop {
+                if let Some(lease) = budget.reserve(bytes) {
+                    receipts.lease = Some(lease);
+                    break;
+                }
+                if !cache.evict_oldest_receipts(key.0) {
+                    return Err(
+                        if cache.receipts_evicted_through.is_some_and(|n| n >= key.0)
+                            || cache
+                                .blocks
+                                .from(&key)
+                                .any(|(other, held)| other.0 > key.0 && held.receipts.is_some())
+                        {
+                            Error::NotHeld
+                        } else {
+                            Error::Capacity
+                        },
+                    );
+                }
+            }
         }
         let result = Arc::new(receipts);
-        slot.value = Some(Arc::clone(&result));
-        slot.pressure = false;
+        cache
+            .blocks
+            .get_mut(&key)
+            .expect("body stays held during receipt admission")
+            .receipts = Some(Arc::clone(&result));
         Ok(result)
     }
 
@@ -1034,10 +1183,8 @@ impl History {
             .number()
             .saturating_sub(window.config().logs);
         let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
-        for block in cache.blocks.values() {
-            if block.body.header().number() < floor {
-                continue;
-            }
+        for held in cache.blocks.from(&(floor, [0; 32])).map(|(_, held)| held) {
+            let block = &held.body;
             let Some(index) = block.hashes.iter().position(|candidate| candidate == hash) else {
                 continue;
             };
@@ -1051,12 +1198,16 @@ impl History {
                 return Ok(Some((Arc::clone(block), index)));
             }
         }
-        if cache.body_pressure_through.is_some_and(|number| {
+        // Not found in the bodies held, as the Go service answers a transaction it has not
+        // indexed (pulselite/internal/rpcapi/eth.go:627-630): a block not linked yet, or whose
+        // body is not fetched yet, may hold it, and it is found once both are done.
+        if cache.bodies_evicted_through.is_some_and(|number| {
             window
-                .canonical_hashes_through(floor, number)
-                .any(|hash| cache.blocks.get(hash).is_none())
+                .canonical_blocks_from(floor)
+                .take_while(|key| key.0 <= number)
+                .any(|key| cache.blocks.get(key).is_none())
         }) {
-            return Err(Error::Capacity);
+            return Err(Error::NotHeld);
         }
         Ok(None)
     }
@@ -1121,6 +1272,8 @@ fn index_param(value: &Value) -> Result<usize, Error> {
     usize::try_from(index).map_err(|_| Error::Parameters)
 }
 
+/// The header SELECTOR names, or None beyond the head or below the header window, where no block
+/// is kept. A number inside the window that is not linked yet is refused, not None.
 fn nullable_lookup(
     ctx: Context<'_>,
     selector: BlockSelector,
@@ -1130,6 +1283,21 @@ fn nullable_lookup(
         Err(Error::Header(ResolveError::OutsideWindow(_))) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Zero for a block the selector names, and null for a block not known to exist, by the same
+/// rules as every other block lookup. Every header the window holds comes from a proof-of-stake
+/// head or links to one, and EIP-3675 fixes such a block's ommers list as empty.
+fn uncle_count(
+    ctx: Option<Context<'_>>,
+    method: &str,
+    params: Option<&[Value]>,
+) -> Result<Value, Error> {
+    let (selector, _) = selector_params(method, params, false)?;
+    Ok(match nullable_lookup(require_context(ctx)?, selector)? {
+        Some(_) => json!("0x0"),
+        None => Value::Null,
+    })
 }
 
 fn sha3(params: Option<&[Value]>) -> Result<Value, Error> {
@@ -1158,10 +1326,25 @@ fn quantity(value: U256) -> String {
     format!("0x{value:x}")
 }
 
+/// A gas-used ratio spelled as the Go service's encoding/json spells it, so that both give the
+/// same bytes: a whole ratio (an empty or a full block) has no fraction, where serde_json would
+/// write `0.0` and `1.0`. Any other ratio is at least 21,000 (one transaction's intrinsic gas)
+/// over the gas limit, so it is at least 1e-5 for every gas limit below 2.1e9. From 1e-5 up,
+/// serde_json's shortest decimal and Go's are the same digits.
+fn ratio_json(ratio: f64) -> Value {
+    if ratio == 0.0 {
+        Value::from(0)
+    } else if ratio == 1.0 {
+        Value::from(1)
+    } else {
+        Value::from(ratio)
+    }
+}
+
 fn fee_history_json(result: fees::FeeHistory) -> Value {
     let mut json = json!({
         "oldestBlock": format!("0x{:x}", result.oldest_block),
-        "gasUsedRatio": result.gas_used_ratio,
+        "gasUsedRatio": result.gas_used_ratio.into_iter().map(ratio_json).collect::<Vec<_>>(),
     });
     if let Some(fields) = json.as_object_mut() {
         if !result.base_fee_per_gas.is_empty() {
@@ -1345,67 +1528,479 @@ mod tests {
     }
 
     #[test]
-    fn body_admission_refuses_and_counts_an_evicted_block_until_last_reader() {
-        let bytes = shared_bytes::<Block>()
-            + shared_bytes::<VerifiedBody>()
-            + size_of::<(Digest, Arc<Block>)>();
-        let history = History::with_byte_caps(limit(bytes), limit(1));
-        let fixture = || Block::prepare(history::empty_body_fixture()).unwrap();
-        let reader = history.retain_body(fixture(), 0).unwrap();
-        let duplicate = history.retain_body(fixture(), 0).unwrap();
-        assert!(Arc::ptr_eq(&reader, &duplicate));
-        drop(duplicate);
-        let body_usage = || history.retention_usage().unwrap().0.bytes;
-        assert_eq!(body_usage(), bytes);
-        history.cache.lock().unwrap().blocks.retain(|_, _| false);
-        assert_eq!(body_usage(), bytes);
-        assert!(matches!(
-            history.retain_body(fixture(), 0),
-            Err(Error::Capacity)
-        ));
-        assert_eq!(body_usage(), bytes);
-        drop(reader);
-        assert_eq!(body_usage(), size_of::<(Digest, Arc<Block>)>());
-        assert!(history.retain_body(fixture(), 0).is_ok());
-
-        let undersized = History::with_byte_caps(limit(bytes - 1), limit(1));
-        assert!(matches!(
-            undersized.retain_body(fixture(), 0),
-            Err(Error::Capacity)
-        ));
-        assert_eq!(undersized.retention_usage().unwrap().0.bytes, 0);
+    fn cache_limit_is_documented_as_a_rpc_refusal() {
+        let error = Error::Capacity;
+        let prefix = format!("| `{}` |", error.code());
+        let row = include_str!("../README.md")
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .expect("a README row for the RPC refusal code");
+        assert!(row.contains(&format!("`{error}`")));
     }
 
     #[test]
-    fn receipt_admission_refuses_and_keeps_a_shared_result_charged() {
-        let usage = shared_bytes::<PreparedReceipts>();
-        let history = History::with_byte_caps(limit(1), limit(usage));
-        let body = Block::prepare(history::empty_body_fixture()).unwrap();
-        let fixture = || {
-            let verified = receipts::VerifiedReceipts::check(
-                &body.body,
-                litepulse_wire::session::EthVersion::V69,
-                &[0xc0],
-            )
-            .unwrap();
-            body.prepare_receipts(verified).unwrap()
+    fn fee_history_spells_gas_used_ratios_as_the_go_service() {
+        let history = fees::FeeHistory {
+            oldest_block: 41,
+            base_fee_per_gas: Vec::new(),
+            gas_used_ratio: vec![
+                0.0,
+                1.0,
+                0.5,
+                21_000.0 / 30_000_000.0,
+                21_000.0 / 2_000_000_000.0,
+            ],
+            reward: None,
         };
-        let receipt_usage = || history.retention_usage().unwrap().1.bytes;
-        let mut slot = body.receipts.lock().unwrap();
-        let result = history.retain_receipts(&mut slot, fixture()).unwrap();
-        assert_eq!(receipt_usage(), usage);
-        slot.value = None;
+        // Go's encoding/json output for the same []float64.
+        assert_eq!(
+            serde_json::to_string(&fee_history_json(history)).unwrap(),
+            r#"{"gasUsedRatio":[0,1,0.5,0.0007,0.0000105],"oldestBlock":"0x29"}"#
+        );
+    }
+
+    // Each block has one verified legacy transaction and one log. The blocks have distinct
+    // transaction hashes and equal cache charges, so a budget can hold an exact block count.
+    fn logged_chain() -> (RwLock<HeaderWindow>, [(Block, PreparedReceipts); 3]) {
+        use crate::head::{
+            WindowConfig, fixture_claim_for_wire, fixture_claim_with_body, fixture_header,
+        };
+        use crate::submit::fixtures::{FixtureDomain, signed_fixture};
+        use litepulse_wire::{rlp, session::EthVersion};
+
+        const TRANSFER_GAS: u64 = 21_000;
+        let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
+        let mut parent = [0; 32];
+        let (receipt_wire, root, bloom) = receipts::log_fixture([4; 20], TRANSFER_GAS);
+        let blocks = std::array::from_fn(|index| {
+            let number = index as u64 + 1;
+            let transaction = signed_fixture(
+                FixtureDomain::Legacy(None),
+                true,
+                number,
+                TRANSFER_GAS,
+                U256::ONE,
+                U256::ZERO,
+            );
+            let (ommers, transactions, body) = history::legacy_body_fixture(&[&transaction]);
+            let (claim, wire) = fixture_claim_with_body(parent, number, ommers, transactions);
+            let mut payload = Vec::new();
+            // The receipt root, log bloom, gas limit and gas used are header fields 5, 6, 9 and 10.
+            let mut fields = rlp::Item::decode(&wire).unwrap().list().unwrap();
+            let mut field = 0;
+            while let Some(item) = fields.next().unwrap() {
+                match field {
+                    5 => rlp::encode_bytes(&mut payload, &root),
+                    6 => rlp::encode_bytes(&mut payload, &bloom),
+                    9 | 10 => rlp::encode_uint(&mut payload, TRANSFER_GAS),
+                    _ => payload.extend_from_slice(item.raw()),
+                }
+                field += 1;
+            }
+            let mut wire = Vec::new();
+            rlp::encode_list(&mut wire, &payload);
+            let claim = fixture_claim_for_wire(claim, &wire);
+            window.observe_head(&claim, &wire).unwrap();
+            parent = claim.hash();
+            let header = fixture_header(parent, &wire).unwrap();
+            let block =
+                Block::prepare(Arc::new(VerifiedBody::check(header, &body).unwrap())).unwrap();
+            let receipts =
+                receipts::VerifiedReceipts::check(&block.body, EthVersion::V69, &receipt_wire)
+                    .unwrap();
+            let receipts = block.prepare_receipts(receipts).unwrap();
+            (block, receipts)
+        });
+        (RwLock::new(window), blocks)
+    }
+
+    fn fixture_budget(
+        blocks: &[(Block, PreparedReceipts)],
+        body_count: usize,
+        receipt_count: usize,
+    ) -> History {
+        let body = blocks[0].0.retained_bytes().unwrap() + size_of::<(BlockKey, HeldBlock)>();
+        let receipt = blocks[0].1.retained_bytes().unwrap();
+        for (block, receipts) in blocks {
+            assert_eq!(
+                block.retained_bytes().unwrap() + size_of::<(BlockKey, HeldBlock)>(),
+                body
+            );
+            assert_eq!(receipts.retained_bytes(), Some(receipt));
+        }
+        History::with_byte_caps(limit(body * body_count), limit(receipt * receipt_count))
+    }
+
+    #[test]
+    fn newest_body_evicts_the_lowest_block() {
+        let (_, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 2, 1);
+        let keys = blocks
+            .each_ref()
+            .map(|(block, _)| block_key(block.body.header()));
+        let [(oldest, _), (middle, _), (newest, _)] = blocks;
+        // Insert the older entries out of height order.
+        history.retain_body(middle, 0).unwrap();
+        history.retain_body(oldest, 0).unwrap();
+        let (body_usage, _) = history.retention_usage().unwrap();
+        assert_eq!(body_usage.bytes, body_usage.cap);
+        history.retain_body(newest, 0).unwrap();
+        let cache = history.cache.lock().unwrap();
+        assert!(cache.blocks.get(&keys[0]).is_none());
+        assert!(cache.blocks.get(&keys[1]).is_some());
+        assert!(cache.blocks.get(&keys[2]).is_some());
+    }
+
+    #[test]
+    fn newest_receipts_evict_the_lowest_block_and_fee_history_answers_at_head() {
+        let (window, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 4, 2);
+        let keys = blocks
+            .each_ref()
+            .map(|(block, _)| block_key(block.body.header()));
+        let [oldest, middle, newest] = blocks;
+        for (block, receipts) in [middle, oldest] {
+            let block = history.retain_body(block, 0).unwrap();
+            history.retain_receipts(&block, receipts).unwrap();
+        }
+        let (_, receipt_usage) = history.retention_usage().unwrap();
+        assert_eq!(receipt_usage.bytes, receipt_usage.cap);
+        let (head, receipts) = newest;
+        let head = history.retain_body(head, 0).unwrap();
+        history.retain_receipts(&head, receipts).unwrap();
+        {
+            let cache = history.cache.lock().unwrap();
+            assert!(cache.blocks.get(&keys[0]).unwrap().receipts.is_none());
+            assert!(cache.blocks.get(&keys[1]).unwrap().receipts.is_some());
+            assert!(cache.blocks.get(&keys[2]).unwrap().receipts.is_some());
+        }
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let coverage = history.coverage(&window.read().unwrap()).unwrap();
+        assert_eq!(coverage.bodies_from, Some(1));
+        assert_eq!(coverage.receipts_from, Some(2));
+        let fees = history
+            .answer(
+                Some(ctx),
+                "eth_feeHistory",
+                Some(&json!(["0x1", "latest", [50]])),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fees["oldestBlock"], "0x3");
+        assert_eq!(fees["reward"], json!([["0x1"]]));
+    }
+
+    #[test]
+    fn a_body_reader_keeps_its_charge_after_eviction() {
+        let (_, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 1, 1);
+        let [(old, _), (new, _), (later, _)] = blocks;
+        let reader = history.retain_body(old, 0).unwrap();
+        let key = block_key(reader.body.header());
+        let usage = || history.retention_usage().unwrap().0;
+        assert_eq!(usage().bytes, usage().cap);
+        assert!(matches!(history.retain_body(new, 0), Err(Error::Capacity)));
+        assert!(history.cache.lock().unwrap().blocks.get(&key).is_none());
+        assert_eq!(usage().bytes, usage().cap);
+        drop(reader);
+        assert_eq!(usage().bytes, size_of::<(BlockKey, HeldBlock)>());
+        history.retain_body(later, 0).unwrap();
+        assert_eq!(usage().bytes, usage().cap);
+    }
+
+    #[test]
+    fn a_receipt_reader_keeps_its_charge_after_eviction() {
+        let (_, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 4, 1);
+        let [
+            (old, old_receipts),
+            (new, new_receipts),
+            (later, later_receipts),
+        ] = blocks;
+        let old = history.retain_body(old, 0).unwrap();
+        let new = history.retain_body(new, 0).unwrap();
+        let later = history.retain_body(later, 0).unwrap();
+        let reader = history.retain_receipts(&old, old_receipts).unwrap();
+        let usage = || history.retention_usage().unwrap().1;
+        assert_eq!(usage().bytes, usage().cap);
         assert!(matches!(
-            history.retain_receipts(&mut slot, fixture()),
+            history.retain_receipts(&new, new_receipts),
             Err(Error::Capacity)
         ));
-        assert!(slot.value.is_none());
-        assert!(slot.pressure);
-        assert_eq!(receipt_usage(), usage);
-        drop(result);
-        assert_eq!(receipt_usage(), 0);
-        assert!(history.retain_receipts(&mut slot, fixture()).is_ok());
-        assert_eq!(receipt_usage(), usage);
+        assert!(
+            history
+                .cache
+                .lock()
+                .unwrap()
+                .blocks
+                .get(&block_key(old.body.header()))
+                .unwrap()
+                .receipts
+                .is_none()
+        );
+        assert_eq!(usage().bytes, usage().cap);
+        drop(reader);
+        assert_eq!(usage().bytes, 0);
+        history.retain_receipts(&later, later_receipts).unwrap();
+        assert_eq!(usage().bytes, usage().cap);
+    }
+
+    #[test]
+    fn evicted_reads_refuse_when_no_peer_can_refill_them() {
+        let (window, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 1, 1);
+        let [(old, _), (new, receipts), _] = blocks;
+        let hash = format!("0x{}", hex::encode(old.hashes[0]));
+        history.retain_body(old, 0).unwrap();
+        let new = history.retain_body(new, 0).unwrap();
+        history.retain_receipts(&new, receipts).unwrap();
+        let ctx = Context::from_window(&window, Requester::Caller);
+        for (method, params) in [
+            ("eth_getBlockByNumber", json!(["0x1", false])),
+            ("eth_getBlockReceipts", json!(["0x1"])),
+            ("eth_getTransactionReceipt", json!([hash])),
+        ] {
+            assert!(
+                matches!(
+                    history.answer(Some(ctx), method, Some(&params)),
+                    Some(Err(Error::NotHeld))
+                ),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn logs_refuse_a_range_with_evicted_receipts() {
+        let (window, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 4, 1);
+        let [first, second, _] = blocks;
+        let ctx = Context::from_window(&window, Requester::Caller);
+        for (block, receipts) in [first, second] {
+            let block = history.retain_body(block, 0).unwrap();
+            history.retain_receipts(&block, receipts).unwrap();
+        }
+        let oldest = ctx.lookup(BlockSelector::Number(1)).unwrap();
+        let oldest = history.body(ctx, &oldest, Instant::now()).unwrap();
+        let prefetch = ctx.for_requester(Requester::Background);
+        assert!(matches!(
+            history.receipts(prefetch, &oldest, Instant::now() + POLL_INTERVAL),
+            Err(Error::NotHeld)
+        ));
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let logs = |from| {
+            history
+                .answer(
+                    Some(ctx),
+                    "eth_getLogs",
+                    Some(&json!([{"fromBlock": from, "toBlock": "0x2"}])),
+                )
+                .unwrap()
+        };
+        let held = logs("0x2").unwrap();
+        assert_eq!(held.as_array().unwrap().len(), 1);
+        assert_eq!(held[0]["blockNumber"], "0x2");
+        assert!(matches!(logs("0x1"), Err(Error::NotHeld)));
+    }
+
+    /// A receipt fetch holds its block's receipt lock while it waits for a peer. The prefetch
+    /// gives way to it at once rather than wait on the lock; a caller's read waits its turn.
+    #[test]
+    fn background_receipts_give_way_to_a_fetch_in_progress() {
+        let history = History::default();
+        let window = RwLock::new(HeaderWindow::new(crate::head::WindowConfig::default()).unwrap());
+        let block = Block::prepare(history::empty_body_fixture()).unwrap();
+        let block = history.retain_body(block, 0).unwrap();
+        let deadline = Instant::now();
+        let (history, window, block) = (&history, &window, &block);
+        // In its own thread, so that a fetch that waits on the lock fails the test rather than
+        // hang it: the lock is held inside the scope, and a failure there releases it.
+        std::thread::scope(|scope| {
+            let held = block.receipt_fetch.lock().unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let background = Context::from_window(window, Requester::Background);
+                let result = history.receipts(background, block, deadline);
+                sent.send(matches!(result, Err(Error::Receipt(PoolError::InUse))))
+                    .unwrap();
+            });
+            assert_eq!(received.recv_timeout(RPC_DEADLINE), Ok(true));
+            drop(held);
+        });
+        // With the lock free, either computes an empty block's receipts without a peer.
+        for requester in [Requester::Background, Requester::Caller] {
+            let ctx = Context::from_window(window, requester);
+            assert!(history.receipts(ctx, block, deadline).is_ok());
+        }
+    }
+
+    /// After a head jump, every method that reads a block by number refuses a number inside the
+    /// header window that is not linked yet, instead of answering null. Beyond the head and
+    /// below the window the answer stays null, and once backfill links a number its block
+    /// answers. A block named by a hash answers if its header is held, linked or not, and an
+    /// unknown hash answers null.
+    #[test]
+    fn a_number_in_a_header_gap_is_refused_until_backfill_links_it() {
+        let history = History::default();
+        let config = crate::head::WindowConfig::default();
+        // Far enough from block 0 that the window has a floor above it.
+        let first = config.headers * 2;
+        let mut parent = [0; 32];
+        let chain: Vec<_> = (first..first + 10)
+            .map(|number| {
+                let (claim, wire) = crate::head::fixture_claim(parent, number, [7; 32]);
+                parent = claim.hash();
+                (claim, wire)
+            })
+            .collect();
+        let window = RwLock::new(HeaderWindow::new(config).unwrap());
+        for (claim, wire) in chain[..3].iter().chain(&chain[9..]) {
+            window.write().unwrap().observe_head(claim, wire).unwrap();
+        }
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let answer = |method: &str, params: Value| {
+            history
+                .answer(Some(ctx), method, Some(&params))
+                .unwrap()
+                .map_err(|error| (error.code(), error.to_string()))
+        };
+        let by_number = |method: &str, number: u64| {
+            let number = json!(format!("0x{number:x}"));
+            let params = match method {
+                "eth_getBlockByNumber" => json!([number, false]),
+                "eth_getTransactionByBlockNumberAndIndex" => json!([number, "0x0"]),
+                _ => json!([number]),
+            };
+            answer(method, params)
+        };
+        let head = first + 9;
+        let not_linked = Err((-32000, ResolveError::NotLinked.to_string()));
+        for method in [
+            "eth_getBlockByNumber",
+            "eth_getBlockTransactionCountByNumber",
+            "eth_getTransactionByBlockNumberAndIndex",
+            "eth_getUncleCountByBlockNumber",
+        ] {
+            // Held below the gap, inside it, and at the window floor.
+            for number in [first + 1, first + 5, head - config.headers] {
+                assert_eq!(by_number(method, number), not_linked, "{method} {number}");
+            }
+            for number in [head + 1, head - config.headers - 1] {
+                assert_eq!(
+                    by_number(method, number),
+                    Ok(Value::Null),
+                    "{method} {number}"
+                );
+            }
+        }
+        let by_hash = |hash: Digest| json!([format!("0x{}", hex::encode(hash))]);
+        let uncles = "eth_getUncleCountByBlockHash";
+        assert_eq!(answer(uncles, by_hash(chain[1].0.hash())), Ok(json!("0x0")));
+        assert_eq!(answer(uncles, by_hash([0xab; 32])), Ok(Value::Null));
+        let tip = window.read().unwrap().backfill_tip().unwrap();
+        let wires: Vec<&[u8]> = chain[3..9]
+            .iter()
+            .rev()
+            .map(|(_, wire)| &wire[..])
+            .collect();
+        window.write().unwrap().backfill_from(&tip, &wires).unwrap();
+        let block = by_number("eth_getBlockByNumber", first + 5).unwrap();
+        assert_eq!(block["number"], json!(format!("0x{:x}", first + 5)));
+        assert_eq!(by_number("eth_getBlockByNumber", first + 1), not_linked);
+        let linked = "eth_getUncleCountByBlockNumber";
+        assert_eq!(by_number(linked, first + 5), Ok(json!("0x0")));
+        assert_eq!(answer(uncles, by_hash(chain[5].0.hash())), Ok(json!("0x0")));
+    }
+
+    /// By hash, a transaction is searched in the bodies held, as the Go service searches the
+    /// bodies it has indexed: a block that is not linked yet, or whose body is not fetched yet,
+    /// gives null rather than a refusal. Once its block is linked and its body fetched, the
+    /// transaction is found.
+    #[test]
+    fn a_transaction_by_hash_is_null_until_its_block_is_linked_and_fetched() {
+        use crate::submit::fixtures::{FixtureDomain, signed_fixture};
+
+        let history = History::default();
+        let config = crate::head::WindowConfig::default();
+        let first = config.headers * 2;
+        // One transaction below the gap, whose header is held but not linked, and one inside it.
+        let (below, inside) = (first + 1, first + 5);
+        let bodies: Vec<_> = (0..2)
+            .map(|nonce| {
+                let raw = signed_fixture(
+                    FixtureDomain::Legacy(None),
+                    true,
+                    nonce,
+                    21_000,
+                    U256::ONE,
+                    U256::ZERO,
+                );
+                history::legacy_body_fixture(&[&raw])
+            })
+            .collect();
+        let mut parent = [0; 32];
+        let chain: Vec<_> = (first..first + 10)
+            .map(|number| {
+                let body = [below, inside].iter().position(|held| *held == number);
+                let (claim, wire) = match body.map(|index| &bodies[index]) {
+                    Some((ommers, root, _)) => {
+                        crate::head::fixture_claim_with_body(parent, number, *ommers, *root)
+                    }
+                    None => crate::head::fixture_claim(parent, number, [7; 32]),
+                };
+                parent = claim.hash();
+                (claim, wire)
+            })
+            .collect();
+        let window = RwLock::new(HeaderWindow::new(config).unwrap());
+        for (claim, wire) in chain[..3].iter().chain(&chain[9..]) {
+            window.write().unwrap().observe_head(claim, wire).unwrap();
+        }
+        let head = first + 9;
+        let floor = head.saturating_sub(config.logs);
+        let blocks: Vec<_> = [below, inside]
+            .iter()
+            .zip(&bodies)
+            .map(|(number, (_, _, body))| {
+                let (claim, wire) = &chain[usize::try_from(number - first).unwrap()];
+                let header = crate::head::fixture_header(claim.hash(), wire).unwrap();
+                Block::prepare(Arc::new(VerifiedBody::check(header, body).unwrap())).unwrap()
+            })
+            .collect();
+        let params: Vec<_> = blocks
+            .iter()
+            .map(|block| json!([format!("0x{}", hex::encode(block.hashes[0]))]))
+            .collect();
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let answer = |method: &str, params: &Value| {
+            history
+                .answer(Some(ctx), method, Some(params))
+                .unwrap()
+                .map_err(|error| (error.code(), error.to_string()))
+        };
+        let null = |params: &Value| {
+            for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt"] {
+                assert_eq!(answer(method, params), Ok(Value::Null), "{method} {params}");
+            }
+        };
+        let [below_block, inside_block] = <[Block; 2]>::try_from(blocks).ok().unwrap();
+        // Neither block is linked; the one whose header is held has its body fetched.
+        history.retain_body(below_block, floor).unwrap();
+        null(&params[0]);
+        null(&params[1]);
+        let tip = window.read().unwrap().backfill_tip().unwrap();
+        let wires: Vec<&[u8]> = chain[..9].iter().rev().map(|(_, wire)| &wire[..]).collect();
+        window.write().unwrap().backfill_from(&tip, &wires).unwrap();
+        // Both are linked: the fetched body holds its transaction; the other is not fetched yet.
+        let found = |params: &Value, number: u64| {
+            let found = answer("eth_getTransactionByHash", params).unwrap();
+            assert_eq!(found["hash"], params[0]);
+            assert_eq!(found["blockNumber"], json!(format!("0x{number:x}")));
+        };
+        found(&params[0], below);
+        null(&params[1]);
+        history.retain_body(inside_block, floor).unwrap();
+        found(&params[1], inside);
     }
 
     #[test]

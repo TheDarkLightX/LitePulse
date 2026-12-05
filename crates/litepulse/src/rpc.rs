@@ -13,13 +13,14 @@ use crate::{
     call::{self, DEFAULT_GAS_CAP},
     discover::{self, Stats},
     follow::Follower,
-    head::{BlockSelector, HeaderWindow, ResolveError},
+    head::{BlockSelector, Header, HeaderWindow, ResolveError},
     history::data,
     live_call::{Calls, Source},
-    peers::WaveCounts,
+    peers::{PeerPool, Requester, VerifiedRead, WaveCounts},
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
     read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
+    status::unix_now,
     submit::{self, Relay},
 };
 use allocations::Counts;
@@ -132,7 +133,10 @@ impl Rpc {
         request: Request<'_>,
         follower: Option<&Follower>,
     ) -> serde_json::Result<Response> {
-        self.respond(request, follower.map(Context::from_follower))
+        self.respond(
+            request,
+            follower.map(|follower| Context::from_follower(follower, Requester::Caller)),
+        )
     }
 
     pub(crate) fn dispatch(
@@ -142,7 +146,7 @@ impl Rpc {
         params: Option<&Value>,
     ) -> Result<Value, RpcError> {
         self.dispatch_in(
-            follower.map(Context::from_follower),
+            follower.map(|follower| Context::from_follower(follower, Requester::Caller)),
             method,
             params,
             &mut StateTrace::default(),
@@ -158,7 +162,10 @@ pub fn reply_with_head(
     request: Request<'_>,
     head: Option<&RwLock<HeaderWindow>>,
 ) -> serde_json::Result<Response> {
-    Rpc::default().respond(request, head.map(Context::from_window))
+    Rpc::default().respond(
+        request,
+        head.map(|window| Context::from_window(window, Requester::Caller)),
+    )
 }
 
 impl Rpc {
@@ -259,18 +266,29 @@ impl Rpc {
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
         let deadline = Instant::now() + RPC_DEADLINE;
-        let counts = &mut trace.counts;
-        match slot {
+        verified_read(peers, &header, &mut trace.counts, |counts| match slot {
             Some(slot) => reader
-                .storage(peers, &root, address, slot, deadline, counts)
+                .storage(
+                    peers,
+                    Requester::Caller,
+                    &root,
+                    address,
+                    slot,
+                    deadline,
+                    counts,
+                )
                 .map(|word| StateValue::Storage(&word).quantity_or_data()),
-            None if method == "eth_getCode" => {
-                reader.with_code(peers, &root, address, deadline, counts, |code| {
-                    StateValue::Code(code).quantity_or_data()
-                })
-            }
+            None if method == "eth_getCode" => reader.with_code(
+                peers,
+                Requester::Caller,
+                &root,
+                address,
+                deadline,
+                counts,
+                |code| StateValue::Code(code).quantity_or_data(),
+            ),
             None => reader
-                .account(peers, &root, address, deadline, counts)
+                .account(peers, Requester::Caller, &root, address, deadline, counts)
                 .map(|account| {
                     if method == "eth_getBalance" {
                         StateValue::Balance(&account)
@@ -279,7 +297,7 @@ impl Rpc {
                     }
                     .quantity_or_data()
                 }),
-        }
+        })
         .map_err(StateError::Read)
     }
 
@@ -322,14 +340,16 @@ impl Rpc {
             root: &root,
         };
         let mut stats = Stats::default();
-        let answer = state.calls.answer(
-            source,
-            kind,
-            &call,
-            Keccak.hash(&identity),
-            &mut trace.counts,
-            &mut stats,
-        );
+        let answer = verified_read(peers, &header, &mut trace.counts, |counts| {
+            state.calls.answer(
+                source,
+                kind,
+                &call,
+                Keccak.hash(&identity),
+                counts,
+                &mut stats,
+            )
+        });
         trace.add_discovery(stats);
         answer
     }
@@ -394,6 +414,30 @@ enum TraceBlock {
     None,
     One(u64, Digest),
     Multiple,
+}
+
+/// Runs READ, a state read or call at HEADER that adds its peer exchanges to COUNTS. When it
+/// succeeds after a peer answered during it, it is a verified read the status counts as a state
+/// check. One that failed, or that the cache alone served, shows nothing about the peers now.
+fn verified_read<T, E>(
+    peers: &PeerPool,
+    header: &Header,
+    counts: &mut WaveCounts,
+    read: impl FnOnce(&mut WaveCounts) -> Result<T, E>,
+) -> Result<T, E> {
+    let exchanges = counts.messages_completed;
+    let start = Instant::now();
+    let answer = read(counts);
+    if answer.is_ok() && counts.messages_completed > exchanges {
+        peers.note_verified_read(VerifiedRead {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: start.elapsed(),
+        });
+    }
+    answer
 }
 
 impl StateTrace {
@@ -588,6 +632,37 @@ pub(crate) fn block_number(token: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A state read or a call counts as a state check only when it succeeded after a peer
+    /// answered during it: one that failed, or that the cache alone served, shows nothing about
+    /// the peers now. `read_state` and `call` both record through this.
+    #[test]
+    fn only_a_successful_read_a_peer_answered_counts_as_a_state_check() {
+        let (claim, _) = crate::head::fixture_state_root([7; 32]);
+        let pool = crate::peers::loopback_pool(&claim, [1]);
+        let body = crate::history::empty_body_fixture();
+        let mut counts = WaveCounts {
+            messages_completed: 2,
+            ..WaveCounts::default()
+        };
+        let answered = |counts: &mut WaveCounts| counts.messages_completed += 1;
+        let cached = verified_read(&pool, body.header(), &mut counts, |_| Ok::<_, ()>(()));
+        assert_eq!(cached, Ok(()));
+        assert!(pool.last_verified_read().is_none(), "served from the cache");
+        let failed = verified_read(&pool, body.header(), &mut counts, |counts| {
+            answered(counts);
+            Err::<(), _>("execution reverted")
+        });
+        assert_eq!(failed, Err("execution reverted"));
+        assert!(pool.last_verified_read().is_none(), "the read failed");
+        let read = verified_read(&pool, body.header(), &mut counts, |counts| {
+            answered(counts);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(read, Ok(()));
+        let read = pool.last_verified_read().map(|read| read.hash);
+        assert_eq!(read, Some(body.header().hash()));
+    }
 
     #[test]
     fn state_headers_report_a_block_only_when_the_batch_shares_it() {

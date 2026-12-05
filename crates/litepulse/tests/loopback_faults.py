@@ -42,8 +42,8 @@ HOLD = RANGE_TIMEOUT / 2
 # attempt, with room for the status loop's own work.
 PROBE_PERIOD = 10 + 5
 BUSY_SPAN = 2 * PROBE_PERIOD
-# The pool's refusal when its only serving peer is answering another request.
-IN_USE = "every serving peer is answering another request"
+# The state check's time (/api/status stateProbe.at) is in whole Unix seconds.
+AT_RESOLUTION = 1
 
 
 def request(url, payload=None):
@@ -282,16 +282,23 @@ def verify_busy_peer(args, root):
         assert balance(url).get("result") == "0x2a"
 
         # Keep the only peer answering: every reply is held, and each read
-        # names a new absent account, so it misses the verified cache.
+        # names a new absent account, so it misses the verified cache. The
+        # state probe competes with the reads for the peer. A read that finds
+        # the peer answering the probe waits for it while more than one
+        # reply timeout is left of its deadline (RPC_DEADLINE - RANGE_TIMEOUT,
+        # 21 s): one held reply (HOLD) is far shorter, so no read is refused.
         mode.write_text(f"hold {HOLD}s")
         replies = []
+        seconds = []
         done = threading.Event()
 
         def read_absent_accounts():
             index = 0
             while not done.is_set():
                 index += 1
+                start = time.monotonic()
                 replies.append(balance(url, f"0x{index:040x}"))
+                seconds.append(time.monotonic() - start)
 
         reader = threading.Thread(target=read_absent_accounts)
         reader.start()
@@ -299,21 +306,26 @@ def verify_busy_peer(args, root):
         try:
             until(lambda: "delayed a SNAP reply" in (root / "peer-8.log").read_text())
             start = time.monotonic()
+            busy_from = time.time()
             while time.monotonic() - start < BUSY_SPAN:
                 status, body = request(url + "/ready")
                 if status != 200:
                     dropped.append(body)
                 time.sleep(TICK)
+            check = request(url + "/api/status")[1]["stateProbe"]
         finally:
             done.set()
             reader.join(HTTP_TIMEOUT)
         assert not reader.is_alive()
         assert not dropped, dropped[0]
+        # The probe gives way to the reads, and each read that verifies refreshes the state
+        # check: its last result is from the second half of the span.
+        assert check["ok"] and check["at"] >= busy_from + BUSY_SPAN / 2, check
         served = [reply for reply in replies if reply.get("result") == "0x0"]
         refused = [reply for reply in replies if reply not in served]
-        assert served, replies
-        assert all(reply.get("error") == {"code": -32000, "message": IN_USE} for reply in refused), refused
-        record("busy-peer-ready", seconds=BUSY_SPAN, served=len(served), in_use=len(refused))
+        assert served and not refused, refused
+        record("busy-peer-ready", seconds=BUSY_SPAN, served=len(served), refused=len(refused),
+               slowest=max(seconds))
 
         # Readiness still clears when no peer can serve.
         started = time.monotonic()
@@ -331,10 +343,19 @@ def verify_bad_exchange(args, root):
         # The readiness probe uses a separate reader, so the wallet
         # request forces a fresh account proof.
         mode.write_text("bad")
+        switched = time.time()
+        # The read below finishes in a later second than any probe the peer
+        # answered before the switch.
+        time.sleep(2 * AT_RESOLUTION)
         response = balance(url)
         assert response.get("error", {}).get("code") == -32000, response
         assert "verification_failed" in log.read_text()
-        assert request(url + "/api/status")[1]["p2p"]["snap"] == 0
+        status = request(url + "/api/status")[1]
+        assert status["p2p"]["snap"] == 0
+        # The peer answered that read, but the answer failed to verify: it is
+        # no state check, so the last success is still from before the switch.
+        check = status["stateProbe"]
+        assert not (check["ok"] and check["at"] > switched + AT_RESOLUTION), check
         record("bad-serving-reply", result=response)
 
 

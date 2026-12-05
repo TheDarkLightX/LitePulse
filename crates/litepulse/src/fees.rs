@@ -264,7 +264,7 @@ impl RewardCurve {
     }
 }
 
-fn validate_percentiles(percentiles: &[f64]) -> Result<(), FeeError> {
+pub(crate) fn validate_percentiles(percentiles: &[f64]) -> Result<(), FeeError> {
     if percentiles.len() > MAX_REWARD_PERCENTILES {
         return Err(FeeError::TooManyPercentiles);
     }

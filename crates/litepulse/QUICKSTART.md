@@ -23,9 +23,22 @@ release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
 written in the installer itself. GitLab.com allows each address 60
 unauthenticated requests an hour. If a download server answers with a
 temporary error, the installer says so, waits as long as the server asks (or
-1 s, doubling), and tries again for up to an hour in all. With
-`--lighthouse-archive FILE` it uses a lighthouse-pulse archive you already
-have, after the same checksum check. Nothing needs editing.
+1 s, doubling), and tries again for up to an hour in all. Nothing needs
+editing. The installer's own options:
+
+- `--archive FILE` installs LitePulse from a release archive already on this
+  machine; `FILE.sha256` must sit beside it.
+- `--lighthouse-archive FILE` uses a lighthouse-pulse archive you already
+  have, after the same checksum check.
+- `--no-wait` returns once the services have started.
+- `--dry-run` downloads and checks both archives, prints the two unit files
+  the install would write, and exits without installing or starting anything.
+- `-h` or `--help` prints the installer's usage and exits before any check or
+  download. Under `curl ... | sh`, pass options after `sh -s --`.
+
+`LITEPULSE_VERSION` selects the release to download, for example
+`LITEPULSE_VERSION=v0.1.0`. Other options go to `litepulse service install`
+(below).
 
 To read the installer before running it, download it first:
 
@@ -37,12 +50,12 @@ sh install.sh
 
 Run as root (for example `curl ... | sudo sh`), the install creates system
 services that run as a `litepulse` account and start at boot. systemd
-sandboxes them: they can write only to `/var/lib/litepulse`, and they cannot
-see home directories or devices or change the kernel's settings. Run as another
-user, it creates that user's services. They start at login, and at boot once
-lingering is on. The install turns lingering on where the system allows it,
-and otherwise prints the one command that does (`sudo loginctl enable-linger
-USER`).
+sandboxes them: they can write only to `/var/lib/litepulse` and their own
+private temporary directories, and they cannot see home directories or devices
+or change the kernel's settings. Run as another user, it creates that user's
+services. They start at login, and at boot once lingering is on. The install
+turns lingering on where the system allows it, and otherwise prints the one
+command that does (`sudo loginctl enable-linger USER`).
 
 | What | Root install | User install |
 | --- | --- | --- |
@@ -51,18 +64,26 @@ USER`).
 | Data: JWT secret, `litepulse/`, `lighthouse/`, `service.json` | `/var/lib/litepulse/` | `~/.local/share/litepulse/` |
 | Units `litepulse.service` and `litepulse-lighthouse.service` | `/etc/systemd/system/` | `~/.config/systemd/user/` |
 
-The services listen on loopback only:
+A user install follows `XDG_DATA_HOME` and `XDG_CONFIG_HOME` when they name
+absolute directories: the data goes to `$XDG_DATA_HOME/litepulse/` and the
+units to `$XDG_CONFIG_HOME/systemd/user/`.
+
+LitePulse's ports and lighthouse's REST port listen on loopback only.
+lighthouse's peer-to-peer ports listen on every interface; inbound connections
+to them are optional, since outbound connections suffice:
 
 | Port | Service |
 | --- | --- |
 | `127.0.0.1:8545` | LitePulse JSON-RPC, dashboard, `/ready`, `/api/status`, `/metrics` |
 | `127.0.0.1:8551` | LitePulse's Engine API, for lighthouse only (JWT) |
 | `127.0.0.1:5052` | lighthouse REST, which LitePulse reads |
-| `9000` TCP and UDP, `9001` UDP | lighthouse peer-to-peer (outbound connections suffice) |
+| `9000` TCP and UDP, `9001` UDP, on every interface | lighthouse peer-to-peer |
 
 Pass `--listen`, `--engine-port`, `--beacon-port` or `--p2p-port` to the
 installer to choose others, and `--network pulsechain-testnet-v4` for the
-testnet. The install checks that every port is free before it writes any file.
+testnet. `--listen` must be a loopback address. The install checks that every
+port is free before it writes any file. `--dry-run` prints both unit files and
+changes nothing.
 
 ### Manage the services
 
@@ -71,8 +92,8 @@ litepulse service status            # both services, lighthouse's sync, readines
 litepulse service status --wait     # wait until all of that is good, or a service fails
 litepulse service logs -f           # follow both services' logs
 litepulse service stop              # stop both; start starts both again
-litepulse service uninstall         # remove both services and programs, keep the data
-litepulse service uninstall --purge # also delete the data and the litepulse account
+litepulse service uninstall         # remove both services and programs; keep the data and choices
+litepulse service uninstall --purge # also delete the data, and the litepulse account if the install created it
 ```
 
 After a root install, any user can run `status`; `start`, `stop` and
@@ -97,10 +118,15 @@ ready, and a balance read carries the block it was verified against. It exits
 
 Running the installer again upgrades in place: it stops both services,
 replaces the programs and units, keeps the data, the JWT secret and the
-choices recorded in `service.json`, and starts both again. lighthouse starts
-from a fresh checkpoint sync at every start and re-checkpoints when its
-database outgrows 2,000 MB, as in the Compose stack. LitePulse keeps its node
-key and remembered peers in `litepulse/`.
+choices recorded in `service.json`, and starts both again. A plain `uninstall`
+keeps `service.json` with the data, so installing again after it also uses the
+recorded network and ports, unless options change them. To delete the data
+after a plain `uninstall`, run `litepulse service uninstall --purge` with the
+`litepulse` program from a release archive, since the installed copy is gone.
+
+lighthouse starts from a fresh checkpoint sync each time its unit starts and
+re-checkpoints when its database outgrows 2,000 MB, as in the Compose stack.
+LitePulse keeps its node key and remembered peers in `litepulse/`.
 
 ### How long it takes
 
@@ -114,7 +140,7 @@ systemd 255) against PulseChain mainnet. Four runs on 2026-12-05 gave:
 | Root install (the one command), until a verified balance read | 318.6 s | 247.7 s | 1,534.7 s | 202.1 s |
 | User install (the same command), until a verified balance read | not measured (a bug, fixed since, stopped it) | 1,776.4 s | 382.2 s | 677.7 s |
 | LitePulse killed with `kill -9`, until it runs again | 35.2 s | 35.3 s | 35.2 s | 35.2 s |
-| lighthouse killed with `kill -9`, until it runs again | 1.0 s | 1.0 s | 1.0 s | 1.0 s |
+| lighthouse unit's main process (its launcher) killed with `kill -9`, until it runs again | 1.0 s | 1.0 s | 1.0 s | 1.0 s |
 | After both restarts, until a verified read | 25.1 s | 25.1 s | 15.1 s | 15.2 s |
 | Running the installer again (upgrade), until a verified read | 33.7 s | 28.6 s | 27.1 s | 27.1 s |
 | `litepulse service stop`, until both units are inactive: root / user | not measured | not measured | 0.6 s / 1.9 s | 0.6 s / 0.3 s |
@@ -143,10 +169,12 @@ can take minutes or longer, and `litepulse service status` shows what is
 still pending. A restart, an upgrade, or a stop and start keeps LitePulse's
 node key and remembered peers; in every run those reads came back within
 136 s. The units set the restart delays: 35 s for LitePulse and systemd's
-default 100 ms for lighthouse; the check polls once a second. No run rebooted
-the machine: the boot start is read from the units, which are enabled and
-wanted by `multi-user.target` (root) or `default.target` (user, with
-lingering on).
+default 100 ms for the lighthouse launcher; the check polls once a second.
+When lighthouse itself exits, the launcher notices within its 10 s poll and
+restarts it on its existing database after 5 s; no run measured that case. No
+run rebooted the machine: the boot start is read from the units, which are
+enabled and wanted by `multi-user.target` (root) or `default.target` (user,
+with lingering on).
 
 ### Point your wallet at it
 
@@ -212,7 +240,8 @@ reports snapshot, build, and launch-to-balance times. Set `WAIT_SECONDS` to the
 time you can give peer discovery and sync. The script uses a free loopback RPC
 port and a fresh data directory. With `--start-beacon` in place of `--beacon URL`,
 it provisions and removes its own Lighthouse Compose project. Use that option
-on a host with the Go and Lighthouse stack’s ports free.
+on a host with the Go and Lighthouse stack’s ports free. With `--worktree`, it
+checks the working files instead of the committed `HEAD`.
 
 ```sh
 python3 -B deploy/scripts/check-litepulse.py source \
