@@ -277,6 +277,18 @@ pub(crate) fn fixture_claim(
     tests::fixture_with_root(parent, number, state_root)
 }
 
+/// A fixture header after PARENT that commits to a body through OMMERS_HASH and
+/// TRANSACTIONS_ROOT.
+#[cfg(test)]
+pub(crate) fn fixture_claim_with_body(
+    parent: Digest,
+    number: u64,
+    ommers_hash: Digest,
+    transactions_root: Digest,
+) -> (HeadClaim, Vec<u8>) {
+    tests::fixture_with_roots(parent, number, [7; 32], ommers_hash, transactions_root)
+}
+
 #[cfg(test)]
 impl HeaderWindow {
     pub(crate) fn take_authority(&mut self) -> Option<HeadAuthority<Keccak>> {
@@ -839,13 +851,6 @@ impl HeaderWindow {
         }
     }
 
-    /// Whether every number from FLOOR to the head is linked to the head.
-    pub(crate) fn linked_from(&self, floor: u64) -> bool {
-        self.canonical
-            .first_key_value()
-            .is_none_or(|(low, _)| *low <= floor)
-    }
-
     /// Why NUMBER has no canonical header. Inside the header window and below the lowest linked
     /// header, it is not linked yet: a block may exist there, so the answer is a refusal, not
     /// null. Otherwise OUTSIDE: beyond the head, or below the window.
@@ -920,6 +925,17 @@ mod tests {
         number: u64,
         state_root: Digest,
     ) -> (HeadClaim, Vec<u8>) {
+        fixture_with_roots(parent_hash, number, state_root, [0; 32], [0; 32])
+    }
+
+    /// A header that commits to a body through OMMERS_HASH and TRANSACTIONS_ROOT.
+    pub(super) fn fixture_with_roots(
+        parent_hash: Digest,
+        number: u64,
+        state_root: Digest,
+        ommers_hash: Digest,
+        transactions_root: Digest,
+    ) -> (HeadClaim, Vec<u8>) {
         let number_bytes = number.to_be_bytes();
         let first = number_bytes
             .iter()
@@ -929,10 +945,10 @@ mod tests {
         let timestamp = 1_u8;
         let fields: &[&[u8]] = &[
             &parent_hash,
-            &[0; 32],
+            &ommers_hash,
             &[0; 20],
             &state_root,
-            &[0; 32],
+            &transactions_root,
             &[0; 32],
             &[0; 256],
             &[],
@@ -1262,7 +1278,6 @@ mod tests {
             window.resolve(hash_selector(held, true)),
             Err(ResolveError::NotLinked)
         );
-        assert!(!window.linked_from(head.number - 1));
         let wires: Vec<&[u8]> = chain[3..9]
             .iter()
             .rev()
@@ -1276,7 +1291,6 @@ mod tests {
                 .number,
             first + 5
         );
-        assert!(window.linked_from(first + 3));
         assert_eq!(
             window.resolve(BlockSelector::Number(first + 1)),
             Err(ResolveError::NotLinked)

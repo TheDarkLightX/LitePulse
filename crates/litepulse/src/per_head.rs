@@ -608,7 +608,7 @@ impl History {
             | "eth_syncing" | "eth_blockNumber" => self.identity(ctx, method, params),
             "web3_sha3" => sha3(params),
             "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
-                selector_params(method, params, false).map(|_| json!("0x0"))
+                uncle_count(ctx, method, params)
             }
             "eth_getBlockByNumber" | "eth_getBlockByHash" => self.block(ctx, method, params),
             "eth_getBlockTransactionCountByNumber"
@@ -1088,10 +1088,9 @@ impl History {
                 return Ok(Some((Arc::clone(block), index)));
             }
         }
-        // A block between the floor and the head that is not linked yet may hold it.
-        if !window.linked_from(floor) {
-            return Err(Error::Header(ResolveError::NotLinked));
-        }
+        // Not found in the bodies held, as the Go service answers a transaction it has not
+        // indexed (pulselite/internal/rpcapi/eth.go:627-630): a block not linked yet, or whose
+        // body is not fetched yet, may hold it, and it is found once both are done.
         if cache.body_pressure_through.is_some_and(|number| {
             window
                 .canonical_hashes_through(floor, number)
@@ -1173,6 +1172,21 @@ fn nullable_lookup(
         Err(Error::Header(ResolveError::OutsideWindow(_))) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Zero for a block the selector names, and null for a block not known to exist, by the same
+/// rules as every other block lookup. Every header the window holds comes from a proof-of-stake
+/// head or links to one, and EIP-3675 fixes such a block's ommers list as empty.
+fn uncle_count(
+    ctx: Option<Context<'_>>,
+    method: &str,
+    params: Option<&[Value]>,
+) -> Result<Value, Error> {
+    let (selector, _) = selector_params(method, params, false)?;
+    Ok(match nullable_lookup(require_context(ctx)?, selector)? {
+        Some(_) => json!("0x0"),
+        None => Value::Null,
+    })
 }
 
 fn sha3(params: Option<&[Value]>) -> Result<Value, Error> {
@@ -1518,9 +1532,10 @@ mod tests {
     }
 
     /// After a head jump, every method that reads a block by number refuses a number inside the
-    /// header window that is not linked yet, instead of answering null; a transaction searched
-    /// by hash is refused too, since the unlinked blocks may hold it. Beyond the head and below
-    /// the window the answer stays null, and once backfill links a number its block answers.
+    /// header window that is not linked yet, instead of answering null. Beyond the head and
+    /// below the window the answer stays null, and once backfill links a number its block
+    /// answers. A block named by a hash answers if its header is held, linked or not, and an
+    /// unknown hash answers null.
     #[test]
     fn a_number_in_a_header_gap_is_refused_until_backfill_links_it() {
         let history = History::default();
@@ -1561,6 +1576,7 @@ mod tests {
             "eth_getBlockByNumber",
             "eth_getBlockTransactionCountByNumber",
             "eth_getTransactionByBlockNumberAndIndex",
+            "eth_getUncleCountByBlockNumber",
         ] {
             // Held below the gap, inside it, and at the window floor.
             for number in [first + 1, first + 5, head - config.headers] {
@@ -1574,8 +1590,10 @@ mod tests {
                 );
             }
         }
-        let unknown = json!([format!("0x{}", "ab".repeat(32))]);
-        assert_eq!(answer("eth_getTransactionByHash", unknown), not_linked);
+        let by_hash = |hash: Digest| json!([format!("0x{}", hex::encode(hash))]);
+        let uncles = "eth_getUncleCountByBlockHash";
+        assert_eq!(answer(uncles, by_hash(chain[1].0.hash())), Ok(json!("0x0")));
+        assert_eq!(answer(uncles, by_hash([0xab; 32])), Ok(Value::Null));
         let tip = window.read().unwrap().backfill_tip().unwrap();
         let wires: Vec<&[u8]> = chain[3..9]
             .iter()
@@ -1586,6 +1604,100 @@ mod tests {
         let block = by_number("eth_getBlockByNumber", first + 5).unwrap();
         assert_eq!(block["number"], json!(format!("0x{:x}", first + 5)));
         assert_eq!(by_number("eth_getBlockByNumber", first + 1), not_linked);
+        let linked = "eth_getUncleCountByBlockNumber";
+        assert_eq!(by_number(linked, first + 5), Ok(json!("0x0")));
+        assert_eq!(answer(uncles, by_hash(chain[5].0.hash())), Ok(json!("0x0")));
+    }
+
+    /// By hash, a transaction is searched in the bodies held, as the Go service searches the
+    /// bodies it has indexed: a block that is not linked yet, or whose body is not fetched yet,
+    /// gives null rather than a refusal. Once its block is linked and its body fetched, the
+    /// transaction is found.
+    #[test]
+    fn a_transaction_by_hash_is_null_until_its_block_is_linked_and_fetched() {
+        use crate::submit::fixtures::{FixtureDomain, signed_fixture};
+
+        let history = History::default();
+        let config = crate::head::WindowConfig::default();
+        let first = config.headers * 2;
+        // One transaction below the gap, whose header is held but not linked, and one inside it.
+        let (below, inside) = (first + 1, first + 5);
+        let bodies: Vec<_> = (0..2)
+            .map(|nonce| {
+                let raw = signed_fixture(
+                    FixtureDomain::Legacy(None),
+                    true,
+                    nonce,
+                    21_000,
+                    U256::ONE,
+                    U256::ZERO,
+                );
+                history::legacy_body_fixture(&[&raw])
+            })
+            .collect();
+        let mut parent = [0; 32];
+        let chain: Vec<_> = (first..first + 10)
+            .map(|number| {
+                let body = [below, inside].iter().position(|held| *held == number);
+                let (claim, wire) = match body.map(|index| &bodies[index]) {
+                    Some((ommers, root, _)) => {
+                        crate::head::fixture_claim_with_body(parent, number, *ommers, *root)
+                    }
+                    None => crate::head::fixture_claim(parent, number, [7; 32]),
+                };
+                parent = claim.hash();
+                (claim, wire)
+            })
+            .collect();
+        let window = RwLock::new(HeaderWindow::new(config).unwrap());
+        for (claim, wire) in chain[..3].iter().chain(&chain[9..]) {
+            window.write().unwrap().observe_head(claim, wire).unwrap();
+        }
+        let head = first + 9;
+        let floor = head.saturating_sub(config.logs);
+        let blocks: Vec<_> = [below, inside]
+            .iter()
+            .zip(&bodies)
+            .map(|(number, (_, _, body))| {
+                let (claim, wire) = &chain[usize::try_from(number - first).unwrap()];
+                let header = crate::head::fixture_header(claim.hash(), wire).unwrap();
+                Block::prepare(Arc::new(VerifiedBody::check(header, body).unwrap())).unwrap()
+            })
+            .collect();
+        let params: Vec<_> = blocks
+            .iter()
+            .map(|block| json!([format!("0x{}", hex::encode(block.hashes[0]))]))
+            .collect();
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let answer = |method: &str, params: &Value| {
+            history
+                .answer(Some(ctx), method, Some(params))
+                .unwrap()
+                .map_err(|error| (error.code(), error.to_string()))
+        };
+        let null = |params: &Value| {
+            for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt"] {
+                assert_eq!(answer(method, params), Ok(Value::Null), "{method} {params}");
+            }
+        };
+        let [below_block, inside_block] = <[Block; 2]>::try_from(blocks).ok().unwrap();
+        // Neither block is linked; the one whose header is held has its body fetched.
+        history.retain_body(below_block, floor).unwrap();
+        null(&params[0]);
+        null(&params[1]);
+        let tip = window.read().unwrap().backfill_tip().unwrap();
+        let wires: Vec<&[u8]> = chain[..9].iter().rev().map(|(_, wire)| &wire[..]).collect();
+        window.write().unwrap().backfill_from(&tip, &wires).unwrap();
+        // Both are linked: the fetched body holds its transaction; the other is not fetched yet.
+        let found = |params: &Value, number: u64| {
+            let found = answer("eth_getTransactionByHash", params).unwrap();
+            assert_eq!(found["hash"], params[0]);
+            assert_eq!(found["blockNumber"], json!(format!("0x{number:x}")));
+        };
+        found(&params[0], below);
+        null(&params[1]);
+        history.retain_body(inside_block, floor).unwrap();
+        found(&params[1], inside);
     }
 
     #[test]
