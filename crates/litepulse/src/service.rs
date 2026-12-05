@@ -129,7 +129,7 @@ enum Scope {
 }
 
 /// Where the install puts each file.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Layout {
     scope: Scope,
     /// The installed `litepulse` program.
@@ -726,12 +726,32 @@ fn run(command: &mut Command) -> Result<(), Box<dyn Error>> {
     }
 }
 
+const NOT_INSTALLED: &str = "LitePulse is not installed as a service here; run `litepulse service install` (as root for system services)";
+
+/// The install that `start`, `stop` and `uninstall` change: the system's for
+/// root, the user's own otherwise.
 fn installed() -> Result<(Layout, Record), Box<dyn Error>> {
     let layout = Layout::current()?;
-    let record = Record::read(&layout)?.ok_or(
-        "LitePulse is not installed as a service here; run `litepulse service install` (as root for system services)",
-    )?;
+    let record = Record::read(&layout)?.ok_or(NOT_INSTALLED)?;
     Ok((layout, record))
+}
+
+/// The install that `status` and `logs` read: as `installed`, except that a
+/// user with no install of their own reads the system's.
+fn readable() -> Result<(Layout, Record), Box<dyn Error>> {
+    readable_from(Layout::current()?, Layout::system())
+}
+
+fn readable_from(layout: Layout, system: Layout) -> Result<(Layout, Record), Box<dyn Error>> {
+    if let Some(record) = Record::read(&layout)? {
+        return Ok((layout, record));
+    }
+    if layout.scope == Scope::User
+        && let Some(record) = Record::read(&system)?
+    {
+        return Ok((system, record));
+    }
+    Err(NOT_INSTALLED.into())
 }
 
 fn change(action: &str, args: &[String]) -> Result<i32, Box<dyn Error>> {
@@ -744,7 +764,7 @@ fn change(action: &str, args: &[String]) -> Result<i32, Box<dyn Error>> {
 }
 
 fn logs(args: &[String]) -> Result<i32, Box<dyn Error>> {
-    let (layout, _) = installed()?;
+    let (layout, _) = readable()?;
     let mut command = layout.journalctl();
     for unit in UNITS {
         command.args(["--unit", unit]);
@@ -997,7 +1017,7 @@ fn status_wait(args: &[String]) -> Result<Option<Option<Duration>>, Box<dyn Erro
 
 fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let wait = status_wait(args)?;
-    let (layout, record) = installed()?;
+    let (layout, record) = readable()?;
     let started = Instant::now();
     let mut last_waiting = String::new();
     loop {
@@ -1207,6 +1227,40 @@ mod tests {
             let name = line.split('=').next().unwrap();
             assert!(LAUNCHER.contains(&format!("${{{name}")), "{name}");
         }
+    }
+
+    #[test]
+    fn status_reads_the_users_install_then_the_systems() {
+        let root = env::temp_dir().join(format!("litepulse-readable-{}", std::process::id()));
+        let user = Layout::user(&root.join("home"), None, None);
+        let system = Layout {
+            scope: Scope::System,
+            data: root.join("system"),
+            ..Layout::system()
+        };
+        let save = |layout: &Layout, record: &Record| {
+            fs::create_dir_all(&layout.data).unwrap();
+            write(
+                &layout.record(),
+                record.json().to_string().as_bytes(),
+                0o644,
+            )
+            .unwrap();
+        };
+        assert!(readable_from(user.clone(), system.clone()).is_err());
+        // Root never falls back: its own install is the system's.
+        assert!(readable_from(system.clone(), user.clone()).is_err());
+        let testnet = Record {
+            network: Network::PulseChainTestnetV4,
+            ..Record::default()
+        };
+        save(&system, &testnet);
+        let (layout, record) = readable_from(user.clone(), system.clone()).unwrap();
+        assert_eq!((layout, record), (system.clone(), testnet));
+        save(&user, &Record::default());
+        let (layout, record) = readable_from(user.clone(), system.clone()).unwrap();
+        assert_eq!((layout, record), (user.clone(), Record::default()));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
