@@ -82,9 +82,15 @@ or `wheel` group. For a user install, run `~/.local/bin/litepulse` if
 `~/.local/bin` is not on your `PATH` yet; it is added at your next login on
 Debian and Ubuntu. A user install's `logs` needs persistent journal storage,
 which Ubuntu has by default: `journalctl --user` works only with it.
-The Install workflow fails if LitePulse's own log lines hold another host's
-network address. It only reports what lighthouse's lines hold, since they are
-lighthouse's own output, so look over the logs before you share them.
+
+`logs` shows lighthouse's lines as well as LitePulse's. lighthouse's lines
+hold network addresses and may include peer addresses. In run 47484421957,
+the lines from `service stop` to the check held 12 of this host's own
+addresses in the root install and 12 in the user install, and no other
+host's. The Install workflow fails if LitePulse's own lines hold another
+host's address; for lighthouse's lines it only reports what they hold, since
+they are lighthouse's own output. Look over the logs before you share them.
+
 `litepulse service status` exits 0 only when both services run, LitePulse is
 ready, and a balance read carries the block it was verified against. It exits
 1 otherwise, and 2 when it cannot run.
@@ -101,35 +107,46 @@ key and remembered peers in `litepulse/`.
 The install is one command; the wallet needs one settings change. The
 repository's Install workflow (`.github/workflows/install.yml`) measures the
 rest on fresh GitHub-hosted Ubuntu 24.04 machines (4 CPUs, 16 GB of memory,
-systemd 255) against PulseChain mainnet. Three runs on 2026-12-05 gave:
+systemd 255) against PulseChain mainnet. Four runs on 2026-12-05 gave:
 
-| From the command or event to the result | Run 47467068673 (commit bf3a0d2) | Run 47470902061 (commit 4fb8310) | Run 47476185118 (commit 9fc8a7b) |
-| --- | --- | --- | --- |
-| Root install (the one command), until a verified balance read | 318.6 s | 247.7 s | 1,534.7 s |
-| User install (the same command), until a verified balance read | not measured (a bug, fixed since, stopped it) | 1,776.4 s | 382.2 s |
-| LitePulse killed with `kill -9`, until it runs again | 35.2 s | 35.3 s | 35.2 s |
-| lighthouse killed with `kill -9`, until it runs again | 1.0 s | 1.0 s | 1.0 s |
-| After both restarts, until a verified read | 25.1 s | 25.1 s | 15.1 s |
-| Running the installer again (upgrade), until a verified read | 33.7 s | 28.6 s | 27.1 s |
-| `litepulse service stop`, until both units are inactive: root / user | not measured | not measured | 0.6 s / 1.9 s |
-| `litepulse service start`, until a verified read: root / user | not measured | not measured | 60.2 s / 135.4 s |
-| Peak memory after the root install: LitePulse / lighthouse | 19.0 MB / 941.1 MB | 11.7 MB / 1,021.6 MB | 11.3 MB / 1,120.6 MB |
+| From the command or event to the result | Run 47467068673 (commit bf3a0d2) | Run 47470902061 (commit 4fb8310) | Run 47476185118 (commit 9fc8a7b) | Run 47484421957 (commit 1b0c54d) |
+| --- | --- | --- | --- | --- |
+| Root install (the one command), until a verified balance read | 318.6 s | 247.7 s | 1,534.7 s | 202.1 s |
+| User install (the same command), until a verified balance read | not measured (a bug, fixed since, stopped it) | 1,776.4 s | 382.2 s | 677.7 s |
+| LitePulse killed with `kill -9`, until it runs again | 35.2 s | 35.3 s | 35.2 s | 35.2 s |
+| lighthouse killed with `kill -9`, until it runs again | 1.0 s | 1.0 s | 1.0 s | 1.0 s |
+| After both restarts, until a verified read | 25.1 s | 25.1 s | 15.1 s | 15.2 s |
+| Running the installer again (upgrade), until a verified read | 33.7 s | 28.6 s | 27.1 s | 27.1 s |
+| `litepulse service stop`, until both units are inactive: root / user | not measured | not measured | 0.6 s / 1.9 s | 0.6 s / 0.3 s |
+| `litepulse service start`, until a verified read: root / user | not measured | not measured | 60.2 s / 135.4 s | 60.2 s / 25.3 s |
+| Peak memory after the root install: LitePulse / lighthouse | 19.0 MB / 941.1 MB | 11.7 MB / 1,021.6 MB | 11.3 MB / 1,120.6 MB | 14.6 MB / 933.7 MB |
 
-All three installed LitePulse from an archive built in the run. The first
-downloaded lighthouse-pulse from GitLab inside each install; the second
-downloaded it once, in 1 s, and the third used the copy the second saved. In
-the fresh installs of the second and third runs, nearly all of the time went
-to finding the first execution peers that serve state: the status poll (every
-5 s) first saw them about 238 s and 1,746 s into the second run's root and
-user installs, and about 1,525 s and 367 s into the third run's. The time to
-the first verified read is therefore not bounded: a first start can take
-minutes or longer, and `litepulse service status` shows what is still
-pending. A restart, an upgrade, or a stop and start keeps LitePulse's node key
-and remembered peers; in every run those reads came back within 136 s. The
-units set the restart delays: 35 s for LitePulse and systemd's default 100 ms
-for lighthouse; the check polls once a second. No run rebooted the machine:
-the boot start is read from the units, which are enabled and wanted by
-`multi-user.target` (root) or `default.target` (user, with lingering on).
+The `service stop` and `service start` rows come from the third and fourth
+runs only: the first two had no step for those commands. All four runs
+installed LitePulse from an archive built in the run. The first downloaded
+lighthouse-pulse from GitLab inside each install; the second downloaded it
+once, in 1 s, and the third and fourth used the copy the second saved.
+
+Root installs took from 202.1 s to 1,534.7 s, and user installs from 382.2 s
+to 1,776.4 s. In the fresh installs of the second, third and fourth runs, most
+of that time went to finding the first execution peers that serve state. The
+status poll (every 5 s) first saw them at these points:
+
+| Run | Root install | User install |
+| --- | --- | --- |
+| 47470902061 | about 238 s | about 1,746 s |
+| 47476185118 | about 1,525 s | about 367 s |
+| 47484421957 | about 192 s | about 577 s |
+
+The time to the first verified read is therefore not bounded: a first start
+can take minutes or longer, and `litepulse service status` shows what is
+still pending. A restart, an upgrade, or a stop and start keeps LitePulse's
+node key and remembered peers; in every run those reads came back within
+136 s. The units set the restart delays: 35 s for LitePulse and systemd's
+default 100 ms for lighthouse; the check polls once a second. No run rebooted
+the machine: the boot start is read from the units, which are enabled and
+wanted by `multi-user.target` (root) or `default.target` (user, with
+lingering on).
 
 ### Point your wallet at it
 
