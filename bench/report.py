@@ -27,6 +27,10 @@ REPORT_NAMES = ("summary.json", "RESULTS.md")
 NS_PER_MS = 1_000_000  # SI conversion.
 HEAD_METHOD = "eth_getBlockByNumber"
 UNPINNED_METHODS = {"eth_gasPrice", "eth_maxPriorityFeePerGas"}
+# Methods whose answer depends on no block: the chain's identity, the Keccak-256 hash of the
+# parameter, and the fixed answers of a node that holds no keys and does not mine. Their pairs
+# need no block evidence; their basis is "constant".
+CONSTANT_METHODS = {"eth_chainId", "net_version", "web3_sha3", "eth_accounts", "eth_mining", "eth_hashrate"}
 # Block methods outside the paired workload, which conformance.py adds to it: those that
 # select a block by number, by hash, and those that answer with a transaction.
 HISTORY_NUMBER_METHODS = {"eth_getBlockTransactionCountByNumber", "eth_getUncleCountByBlockNumber"}
@@ -142,6 +146,8 @@ class BlockEvidence:
     def same_block(self, case, left, right):
         """Qualify a successful pair and return the basis when block-bound."""
         method, params = case["method"], left["params"]
+        if method in CONSTANT_METHODS:
+            return "constant"
         if method in STATE_BLOCK_PARAM:
             index = STATE_BLOCK_PARAM[method]
             if index >= len(params):

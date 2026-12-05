@@ -8,7 +8,7 @@
 #       mode on its own loopback ports, with a head feed from the same lighthouse, and wait
 #       until it is ready
 #   check-conformance.sh compare DRIVER
-#       send both services the same block-pinned requests and judge the pairs
+#       send both services the same block-pinned and constant requests and judge the pairs
 #       (bench/conformance.py run, with the paired driver DRIVER)
 #   check-conformance.sh finish
 #       stop the Go service and the head feed; report LitePulse's memory and restarts; check

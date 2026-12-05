@@ -27,6 +27,8 @@ RUST_SOURCES = [HERE.parent / "crates/litepulse/src" / name for name in ("rpc.rs
 ANCHOR = {"number": "0x2a", "hash": f"0x{42:064x}"}
 PARENT = f"0x{41:064x}"
 TX = f"0x{1041:064x}"
+# Keccak-256 of the empty input.
+HASH = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 
 
 def snapshot_blocks():
@@ -146,6 +148,10 @@ def every_method_identical():
         (case("receipt/eth_getBlockReceipts", "eth_getBlockReceipts", [PARENT], scenario="receipt"),
          [receipt_result()], [receipt_result()]),
         (case("gas_price", "eth_gasPrice", [], compare=False), "0x1", "0x2"),
+        *[(case(f"constant/{method}", method, params, scenario="constant"), answer, answer)
+          for method, params, answer in (("eth_chainId", [], "0x171"), ("net_version", [], "369"),
+                                         ("web3_sha3", ["0x"], HASH), ("eth_accounts", [], []),
+                                         ("eth_mining", [], False), ("eth_hashrate", [], "0x0"))],
     ]
 
 
@@ -156,12 +162,14 @@ class DefinitionTest(unittest.TestCase):
             served |= set(re.findall(r'"((?:eth|net|web3)_[A-Za-z0-9]+)"', path.read_text()))
         self.assertFalse(conformance.CHECKED_METHODS & set(conformance.NOT_CHECKED))
         self.assertEqual(served, conformance.CHECKED_METHODS | set(conformance.NOT_CHECKED))
+        self.assertEqual(set(conformance.CONSTANT_INPUTS), report.CONSTANT_METHODS)
 
     def test_reserve_counts_every_read_and_wait(self):
         call = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
         sampling = 1 + 2 * workload.RECENT_BLOCKS + workload.QUOTE_ATTEMPTS_PER_REPLICATE + 1
-        # Thirteen scenarios cold and warm, nine added methods cold and warm, and one head change.
-        requests = 2 * 13 + 2 * 9 + 1
+        # Thirteen scenarios cold and warm, nine added methods cold and warm, one head change, and
+        # ten constant cases (five methods, and web3_sha3 with five inputs), cold and warm.
+        requests = 2 * 13 + 2 * 9 + 1 + 2 * (5 + 5)
         expected = (call * (sampling + 2 * (1 + requests) + 2 * conformance.CONTROL_READS)
                     + conformance.READINESS_CHECKS * 2 * compare.LOCAL_TIMEOUT_SECONDS
                     + compare.HEAD_WAIT_MS / 1000)
@@ -195,6 +203,16 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(added["cold", "eth_getBlockReceipts"]["params"], [tx_block["hash"]])
         self.assertEqual(added["cold", "eth_getTransactionByHash"]["scenario"], "receipt")
         self.assertEqual(extended["snapshot_sha256"], "digest")
+        constants = [row for row in requests if row["scenario"] == "constant"]
+        self.assertEqual({row["method"] for row in constants}, report.CONSTANT_METHODS)
+        self.assertEqual([row["phase"] for row in constants], ["cold"] * 10 + ["warm"] * 10)
+        sha3 = {row["case_id"]: row["params"] for row in constants if row["method"] == "web3_sha3"}
+        self.assertEqual(sha3["cold/constant/web3_sha3/0-bytes"], ["0x"])
+        self.assertEqual(sha3["warm/constant/web3_sha3/11-bytes"], ["0x68656c6c6f20776f726c64"])
+        self.assertEqual(len(sha3["cold/constant/web3_sha3/136-bytes"][0]), 2 + 2 * 136)
+        # Each phase's constants follow that phase's other cases.
+        last_cold = max(index for index, row in enumerate(requests) if row["phase"] == "cold")
+        self.assertEqual(requests[last_cold]["case_id"], "cold/constant/web3_sha3/136-bytes")
 
     def test_unsampled_source_cases_carry_to_their_added_methods(self):
         frozen = {"requests": [case("cold/0/balance", "eth_getBalance", ["0x1", "0x2a"], scenario="balance")],
@@ -233,6 +251,10 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict["reasons"], [])
         self.assertEqual(verdict["status"], "pass")
         self.assertEqual(verdict["pairs"], {"identical": 19, "different": 0, "unpinned": 0, "unanswered": 0})
+        self.assertEqual(verdict["constant_pairs"], {"identical": 6, "different": 0, "unanswered": 0})
+        groups = {item["method"]: item["group"] for item in verdict["methods"]}
+        self.assertEqual({method for method, group in groups.items() if group == "constant"},
+                         report.CONSTANT_METHODS)
         self.assertEqual(verdict["anchors"], [{"number": 42, "hash": ANCHOR["hash"], "confirmed": True}])
         gas = next(item for item in verdict["diagnostic"] if item["method"] == "eth_gasPrice")
         self.assertEqual((gas["equal"], gas["different"]), (0, 1))
@@ -280,6 +302,8 @@ class VerdictTest(unittest.TestCase):
             (case("cold/0/fee_history", "eth_feeHistory", ["0x1", "0x29", [50]], scenario="fee_history"),
              {"oldestBlock": "0x29", "gasUsedRatio": ["SPELLING-UPSTREAM"]},
              {"oldestBlock": "0x29", "gasUsedRatio": ["SPELLING-CANDIDATE"]}),
+            (case("cold/constant/eth_chainId", "eth_chainId", [], scenario="constant"), "0x171", "0x3af"),
+            (case("cold/constant/eth_accounts", "eth_accounts", [], scenario="constant"), [], refused),
         ]
         # The driver records numbers as each service wrote them; plant 0 against 0.0.
         verdict = self.judge(pairs, raw={'"SPELLING-UPSTREAM"': "0", '"SPELLING-CANDIDATE"': "0.0"})
@@ -289,7 +313,12 @@ class VerdictTest(unittest.TestCase):
             ("eth_getTransactionCount", "cold/0/nonce", "outcome"),
             ("eth_call", "cold/0/router_quote", "revert data"),
             ("eth_feeHistory", "cold/0/fee_history", "number spelling"),
+            ("eth_chainId", "cold/constant/eth_chainId", "value"),
+            ("eth_accounts", "cold/constant/eth_accounts", "outcome"),
         ])
+        self.assertEqual([item["group"] for item in verdict["differences"]], ["block-pinned"] * 4 + ["constant"] * 2)
+        self.assertIn("block-pinned pairs that differ: 4", verdict["reasons"])
+        self.assertIn("constant pairs that differ: 2", verdict["reasons"])
         self.assertEqual(verdict["differences"][1]["candidate"], "rpc_error unavailable_state_or_history")
         notes = {item["case_id"]: item["note"] for item in verdict["unanswered"]}
         self.assertEqual(notes, {"warm/0/router_quote": "both reverted with the same revert data",
@@ -298,7 +327,11 @@ class VerdictTest(unittest.TestCase):
         self.assertIn("DIFFERENT eth_getCode cold/0/code (value)", lines)
         self.assertIn("DIFFERENT eth_getTransactionCount cold/0/nonce (outcome): Go ok, "
                       "Rust rpc_error unavailable_state_or_history", lines)
-        self.assertTrue(lines[0].startswith("FAIL 19 block-pinned pairs identical and 4 different, at block 42"))
+        self.assertIn("DIFFERENT eth_chainId cold/constant/eth_chainId (constant, value)", lines)
+        self.assertEqual(lines[0], "FAIL 19 block-pinned pairs identical and 4 different, at block 42; "
+                                   "6 constant pairs identical and 2 different; 0 answered without block "
+                                   "evidence, 3 unanswered")
+        self.assertIn("NOTE eth_chainId (constant): 1 identical, 1 different, 0 unanswered", lines)
 
     def test_a_stopped_run_or_a_missing_method_fails(self):
         stopped = self.judge(every_method_identical(), status="stopped")
@@ -350,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Chain(Fixture):
     """The sampler fixture's twenty blocks, served for every checked method, with a head that
-    moves to a child block after a hot key is primed. PLANT changes two answers."""
+    moves to a child block after a hot key is primed. PLANT changes three answers."""
 
     def __init__(self, plant=False):
         super().__init__()
@@ -442,6 +475,19 @@ class Chain(Fixture):
                         "reward": [["0x0"]]}
             case "web3_clientVersion":
                 return "fixture"
+            case "eth_chainId":
+                return "0x3af" if self.plant else "0x171"
+            case "net_version":
+                return "369"
+            case "web3_sha3":
+                # A stand-in: the standard library has no Keccak-256, and both arms are this fixture.
+                return "0x" + sha256(bytes.fromhex(params[0][2:])).hexdigest()
+            case "eth_accounts":
+                return []
+            case "eth_mining":
+                return False
+            case "eth_hashrate":
+                return "0x0"
         raise workload.RPCError(f"the fixture does not serve {method}")
 
 
@@ -459,16 +505,19 @@ class RunTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             verdict = json.loads((out / "verdict.json").read_text())
             self.assertEqual(sorted((item["method"], item["phase"], item["kind"]) for item in verdict["differences"]), [
+                ("eth_chainId", "cold", "value"), ("eth_chainId", "warm", "value"),
                 ("eth_feeHistory", "cold", "number spelling"), ("eth_feeHistory", "warm", "number spelling"),
                 ("eth_getUncleCountByBlockNumber", "cold", "value"),
                 ("eth_getUncleCountByBlockNumber", "warm", "value"),
             ])
-            self.assertEqual(verdict["uncovered"], ["eth_feeHistory", "eth_getUncleCountByBlockNumber"])
+            self.assertEqual(verdict["uncovered"], ["eth_chainId", "eth_feeHistory", "eth_getUncleCountByBlockNumber"])
             identical = {item["method"]: item["identical"] for item in verdict["methods"]}
             self.assertEqual(identical.pop("eth_getBalance"), 3)  # Cold, warm and the head change.
             self.assertEqual(identical.pop("eth_call"), 4)  # A token balance and a quote, cold and warm.
+            self.assertEqual(identical.pop("web3_sha3"), 10)  # Five inputs, cold and warm.
             self.assertEqual(identical, {method: 0 if method in verdict["uncovered"] else 2 for method in identical})
             self.assertEqual(verdict["pairs"]["unanswered"] + verdict["pairs"]["unpinned"], 0)
+            self.assertEqual(verdict["constant_pairs"], {"identical": 18, "different": 2, "unanswered": 0})
             self.assertIn("DIFFERENT eth_getUncleCountByBlockNumber", result.stdout)
             self.assertEqual(list(findings(out)), [])
 
