@@ -107,8 +107,6 @@ pub struct Usage {
     pub execution_bytes: Option<u64>,
     pub watched_bytes: Option<u64>,
     pub disk_limit: Option<u64>,
-    pub cache_bytes: Option<u64>,
-    pub cache_cap: Option<u64>,
     pub transactions: Option<usize>,
     pub head_transactions: Option<usize>,
     pub gas_price_gwei: Option<f64>,
@@ -822,7 +820,6 @@ impl Snapshot {
                 || json!({"block": null, "ok": false, "latencyMs": null, "at": null, "error": NO_STATE_PROBE}),
                 StateProbe::json,
             )),
-            ("cache".into(), json!({"bytes": self.usage.cache_bytes, "cap": self.usage.cache_cap})),
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
             ("historyCoverage".into(), head.and_then(|head| self.usage.history_coverage?.json(head)).unwrap_or(Value::Null)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
@@ -843,7 +840,6 @@ impl Snapshot {
         for (name, kind, help) in METRICS {
             let _ = writeln!(output, "# HELP {name} {help}\n# TYPE {name} {kind}");
             match *name {
-                "pulselite_cache_bytes" => sample(&mut output, name, self.usage.cache_bytes),
                 "pulselite_head_block" => sample(
                     &mut output,
                     name,
@@ -1219,7 +1215,6 @@ mod tests {
             execution_bytes: Some(46),
             watched_bytes: Some(4),
             disk_limit: Some(120),
-            cache_bytes: Some(0),
             ..Usage::default()
         };
         let snapshot = status.snapshot(None, usage);
@@ -1230,9 +1225,17 @@ mod tests {
             Some(20.0)
         );
         assert_eq!(report.pointer("/disk/total"), Some(&json!(50)));
+        // Per-store memory charges and caps are reported once, in
+        // retainedMemory; there is no separate verified-cache total.
+        assert!(report.get("cache").is_none());
         let metrics = snapshot.metrics();
+        assert!(metrics.contains("# TYPE pulselite_cache_bytes gauge\n"));
+        assert!(
+            !metrics
+                .lines()
+                .any(|line| line.starts_with("pulselite_cache_bytes"))
+        );
         for line in [
-            "pulselite_cache_bytes 0",
             "pulselite_disk_bytes{component=\"total\"} 50",
             "pulselite_rpc_http_requests_total 2",
             "pulselite_rpc_http_seconds_sum 0.04",

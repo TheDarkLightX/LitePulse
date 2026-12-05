@@ -70,7 +70,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::status::{Status, Usage};
 
     fn header<'a>(response: &'a Response, name: &str) -> &'a str {
         response
@@ -139,6 +142,40 @@ mod tests {
         let page = std::str::from_utf8(PAGE).unwrap();
         for handler in [" onclick=", " onload=", " onerror=", "javascript:"] {
             assert!(!page.contains(handler), "the page uses {handler}");
+        }
+    }
+
+    /// The top-level status fields the script reads: each `s.NAME` where
+    /// `s` is the status object, not the end of a longer name.
+    fn status_fields(script: &str) -> BTreeSet<&str> {
+        let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        script
+            .match_indices("s.")
+            .filter(|(at, _)| !script[..*at].ends_with(identifier))
+            .map(|(at, _)| {
+                let rest = &script[at + 2..];
+                &rest[..rest.find(|c: char| !identifier(c)).unwrap_or(rest.len())]
+            })
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_page_reads_only_fields_the_status_reports() {
+        // Omitted until they can be reported (README, Status).
+        const LATER: [&str; 3] = ["head", "finalized", "p2p"];
+        let status = Status::new().snapshot(None, Usage::default()).status_json();
+        let script = std::str::from_utf8(script(PAGE).unwrap()).unwrap();
+        let fields = status_fields(script);
+        assert!(
+            fields.contains("disk") && fields.contains("head"),
+            "{fields:?}"
+        );
+        for field in fields {
+            assert!(
+                status.get(field).is_some() || LATER.contains(&field),
+                "the page reads `{field}`, which /api/status does not report"
+            );
         }
     }
 

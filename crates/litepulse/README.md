@@ -324,7 +324,6 @@ omitted until they can be reported.
 | `gas` | `baseFeeGwei` and local `gasPriceGwei` observations. |
 | `consensus` | Beacon `reachable`, `headSlot`, `syncDistance`, `isSyncing`, `isOptimistic`, `peers`, and optional `error`, `downSec` and `stalledSec`. |
 | `stateProbe` | Probe `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
-| `cache` | Verified cache `bytes` and `cap`. |
 | `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
 | `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
@@ -401,14 +400,17 @@ text beside the condition that produces it.
 ## Metrics and response telemetry
 
 `GET /metrics` serves Prometheus text on the public listener. It samples
-`pulselite_head_block`, `pulselite_cache_bytes`, `pulselite_disk_bytes`
-with an `execution`, `watched` or `total` component, and
-`pulselite_p2p_peers` and `pulselite_p2p_snap_peers`.
+`pulselite_head_block`, `pulselite_disk_bytes` with an `execution`,
+`watched` or `total` component, and `pulselite_p2p_peers` and
+`pulselite_p2p_snap_peers`.
 
 It also samples `pulselite_rpc_http_requests_total` and the
 `pulselite_rpc_http_seconds` sum and count. Fields without a current
 observation have no sample. Other Go-compatible metric families expose
-HELP and TYPE metadata. The full list comes from
+HELP and TYPE metadata only. Among them, `pulselite_cache_bytes` measures the
+Go service's two-generation cache, which this service does not have. This
+service's memory charges and caps are in `/api/status` under
+`retainedMemory`, one entry per store. The full list comes from
 [`status.rs`](src/status.rs).
 
 Public responses pinned to one block include its hash and number in the
