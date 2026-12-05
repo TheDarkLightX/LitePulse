@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -222,6 +223,16 @@ func (c *Config) Validate() error {
 	if c.ExecMaxRounds < 2 {
 		return errors.New("exec.max-rounds must be at least 2")
 	}
+	// Every beacon request and upstream dial parses its URL with url.Parse, so
+	// a URL it refuses would fail each request after startup; refuse it here.
+	if err := urlProblem(c.BeaconURL); err != nil {
+		return fmt.Errorf("--beacon (PULSELITE_BEACON) is not a valid URL: %w", err)
+	}
+	for i, u := range c.Upstreams {
+		if err := urlProblem(u); err != nil {
+			return fmt.Errorf("--upstream (PULSELITE_UPSTREAM) URL %d of %d is not a valid URL: %w", i+1, len(c.Upstreams), err)
+		}
+	}
 	if c.P2PFixedPeers != "" {
 		return c.configureFixedPeers()
 	}
@@ -247,6 +258,33 @@ func (c *Config) configureFixedPeers() error {
 	c.RPCPort, c.AuthPort = 0, 0
 	c.MetricsAdr = "127.0.0.1:0"
 	return nil
+}
+
+// quotedInput matches the quoted excerpts of the URL that net/url puts in its
+// error messages.
+var quotedInput = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+// urlProblem reports why url.Parse refuses raw, without the URL itself: an
+// endpoint URL can carry credentials or an API key in its userinfo, path or
+// query. The cause is url.Parse's inner error. Its quoted excerpt is dropped
+// when it may come from those parts: an invalid escape (from the path or
+// fragment), or any error on a URL with userinfo, where a misplaced character
+// can make part of a password look like the host or port.
+func urlProblem(raw string) error {
+	_, err := url.Parse(raw)
+	if err == nil {
+		return nil
+	}
+	var parseErr *url.Error
+	if errors.As(err, &parseErr) {
+		err = parseErr.Err
+	}
+	msg := err.Error()
+	var escapeErr url.EscapeError
+	if errors.As(err, &escapeErr) || strings.Contains(raw, "@") {
+		msg = strings.Join(strings.Fields(quotedInput.ReplaceAllString(msg, "")), " ")
+	}
+	return errors.New(msg)
 }
 
 // ParseSize parses sizes like "4GiB", "500MB", "1073741824".
