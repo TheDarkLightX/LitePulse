@@ -3,11 +3,10 @@
 # Windows launchers need CRLF for cmd.exe.
 *.cmd text eol=crlf
 
-# Vendored C/C++ (and Go) must stay LF. On Windows, core.autocrlf=true would
+# C/C++, Go and module files must stay LF. On Windows, core.autocrlf=true would
 # otherwise rewrite them to CRLF on checkout, and the Docker build's C
 # compiler then fails with "invalid digit in octal constant" in system headers
 # (seen with github.com/DataDog/zstd).
-pulselite/vendor/** text eol=lf
 *.c text eol=lf
 *.h text eol=lf
 *.cc text eol=lf
@@ -16,3 +15,15 @@ pulselite/vendor/** text eol=lf
 *.go text eol=lf
 *.mod text eol=lf
 *.sum text eol=lf
+
+# The vendor folder keeps every file exactly as its module ships it. -text
+# turns line-ending conversion off in both directions: git stores the bytes
+# `go mod vendor` writes, and a checkout gets the same bytes back with any
+# core.autocrlf. So the few vendored files that ship with CRLF keep it; with
+# `text eol=lf`, git stored them with LF and a checkout no longer matched the
+# module. eol=lf matters only where a vendored module's own .gitattributes
+# turns text back on, which takes precedence inside its folder (go-ethereum's
+# has `* text=auto`). Without it, core.autocrlf=true would check that module's
+# assembly and other files out with CRLF. This line comes after the ones above
+# so that it overrides them in the vendor folder.
+pulselite/vendor/** -text eol=lf

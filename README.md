@@ -73,8 +73,10 @@ In the other 13 types, the rule fixed before the runs showed no difference:
 - **Six first reads** (balance, code, nonce, gas estimate and two contract calls) were close. In one, a first
   `eth_getCode`, the Rust median was slower: 81 ms against 72 ms.
 
-Later commits were not re-measured. The full table, the method, the data and the command that reproduces the report
-are in [bench/results/2026-12-04](bench/results/2026-12-04/README.md).
+Later commits were not re-measured. Since then the Go service has also moved to Go 1.27 and newer modules, including
+x/crypto's pure-Go Keccak and the GODEBUG defaults of Go 1.26, and neither service's speed at the current commit was
+measured. The full table, the method, the data and the command that reproduces the report are in
+[bench/results/2026-12-04](bench/results/2026-12-04/README.md).
 
 ## Building and testing the Rust crates
 
@@ -261,25 +263,43 @@ with fewer peers.
 ### Go dependencies
 
 Every Go dependency, including the go-pulse packages pulselite uses, is
-checked into `pulselite/vendor/` (~61 MB, 79 modules). The Docker build sets
+checked into `pulselite/vendor/` (~61 MB, 80 modules). The Docker build sets
 `GOFLAGS=-mod=vendor GOPROXY=off`, so it compiles only from that folder and
 fails rather than fetching anything. Builds work offline and can't receive
 a substituted dependency. The vendored code is the code under review, so
 changes to it show up in diffs like any other source.
 
-To change dependencies (or after pulling a newer `go-pulse/` next to this
-repository), refresh the folder on a machine with network access and commit
-the result:
+The go-pulse packages come from go-pulse commit
+`60db0c8ad721b778c4ddfd0d72c0e675f1bb472a` (the head of
+[go-pulse](https://gitlab.com/pulsechaincom/go-pulse)'s master: release
+v3.3.0 plus two CI-only commits) with one patch applied,
+`pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch`. The patch moves
+go-pulse's STUN client (`p2p/nat/stun.go`) from `github.com/pion/stun/v2` to
+`v3`, as go-ethereum did in commit 45698e9 (PR #34980): stun v2 pulls in
+`github.com/pion/dtls/v2`, which has security advisories that no v2 release
+fixes. Apart from the files the patch changes, each vendored go-pulse file
+equals that commit's file byte for byte.
+
+To change dependencies (or to move to a newer go-pulse), refresh the folder
+on a machine with network access and commit the result. From the repository
+root:
 
 ```bash
+git clone https://gitlab.com/pulsechaincom/go-pulse.git   # beside pulselite/; not committed
+git -C go-pulse checkout 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
+git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch
 cd pulselite
 go mod tidy && go mod vendor && go mod verify   # verify checks every module against go.sum
 ```
 
-or without a local Go install:
+When moving to a newer go-pulse, check the patch with
+`git -C go-pulse apply --check ...` first, and drop it once go-pulse itself
+imports `github.com/pion/stun/v3`.
+
+or without a local Go install (after the clone, checkout and patch above):
 
 ```bash
-docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.24-bookworm sh -c "go mod vendor && go mod verify"
+docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.27-trixie sh -c "go mod vendor && go mod verify"
 ```
 
 ## How to know it is ready
@@ -326,7 +346,7 @@ checkpoint.
 | Verified state cache | grows with use | ~1.1–1.6 GB on disk | `CACHE_MAX_BYTES` (rpc default 1 GiB, two generations evicted wholesale) |
 | Recent blocks, receipts, peers | ~0.1 GB | ~0.1 GB | fixed windows (8192 headers, 1024 blocks) |
 | **Chain data total** | **~0.25 GB** | **~3.5–4 GB** | hard stop at `TOTAL_DISK_LIMIT` (rpc default 8 GB); the execution folder alone is capped at 3 GiB |
-| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB and its cache (`docker builder prune -af` and `docker image rm golang:1.24-bookworm` free ~1.5–2 GB after the first build) |
+| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB (measured with `golang:1.24-bookworm`; the trixie build image was not re-measured) and its cache (`docker builder prune -af` and `docker image rm golang:1.27-trixie` free ~1.5–2 GB after the first build) |
 
 **Restarts:** in RPC mode lighthouse starts from a **fresh checkpoint sync
 every time** (`LH_FRESH_START=true`): it downloads the current finalized
@@ -575,7 +595,7 @@ Run from `deploy/` while the stack is up (`.sh` and `.ps1` versions):
 | `bloat-test` | query load → restart cycles; fails if the cache exceeds its cap or the datadir grows unboundedly |
 | `soak` | multi-hour disk + health + comparison loop; **resumable** (progress in `data/soak-state.json`, downtime not counted); `soak-autoresume.ps1` installs a logon task that resumes it after a reboot |
 
-Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.24-bookworm go test ./...`):
+Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.27-trixie go test ./...`):
 
 * `internal/proof` — mainnet `eth_getProof` fixtures against a real state
   root; every tamper case (balance, nonce, code hash, storage root, values,
@@ -653,5 +673,5 @@ pulselite/              Go module (imports ../go-pulse via replace; all deps ven
   internal/follow       beacon API follower, header/body/receipt backfill
   internal/upstream     opt-in RPC upstream pool
 deploy/                 docker compose, .env, proxy, scripts
-go-pulse/ prysm-pulse/  upstream clients (unmodified)
+go-pulse/ prysm-pulse/  upstream clients (not committed; go-pulse carries pulselite/patches/)
 ```

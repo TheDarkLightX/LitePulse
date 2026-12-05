@@ -1,0 +1,151 @@
+Move go-pulse's STUN client from github.com/pion/stun/v2 to v3.
+
+Applies to go-pulse commit 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
+(https://gitlab.com/pulsechaincom/go-pulse). Apply it to the go-pulse
+checkout beside pulselite/ before running go mod vendor; from the
+repository root:
+
+    git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch
+
+Upstream source: go-ethereum commit 45698e9cb9d9, "p2p/nat: bump pion/stun
+to v3 to pull in fixed pion/dtls (#34980)". pion/stun/v2 pulls in
+pion/dtls/v2, which has advisories with no fixed v2 release (GO-2026-4479
+and others); pion/stun/v3 uses pion/dtls/v3. With this patch,
+p2p/nat/stun.go equals go-ethereum's file at 45698e9, and go.mod and go.sum
+change the pion requirements as 45698e9 did. testify moves to v1.11.1
+because stun/v3 v3.0.1 requires it. pulselite/go.mod then selects the fixed
+releases of stun/v3 and dtls/v3.
+
+diff --git a/go.mod b/go.mod
+index d701c08ad..3925325a2 100644
+--- a/go.mod
++++ b/go.mod
+@@ -52,14 +52,14 @@ require (
+ 	github.com/naoina/toml v0.1.2-0.20170918210437-9fafd6967416
+ 	github.com/olekukonko/tablewriter v0.0.5
+ 	github.com/peterh/liner v1.1.1-0.20190123174540-a2c9a5303de7
+-	github.com/pion/stun/v2 v2.0.0
++	github.com/pion/stun/v3 v3.0.1
+ 	github.com/protolambda/bls12-381-util v0.1.0
+ 	github.com/protolambda/zrnt v0.34.1
+ 	github.com/protolambda/ztyp v0.2.2
+ 	github.com/rs/cors v1.7.0
+ 	github.com/shirou/gopsutil v3.21.4-0.20210419000835-c7a38de76ee5+incompatible
+ 	github.com/status-im/keycard-go v0.2.0
+-	github.com/stretchr/testify v1.10.0
++	github.com/stretchr/testify v1.11.1
+ 	github.com/supranational/blst v0.3.14
+ 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
+ 	github.com/urfave/cli/v2 v2.27.5
+@@ -126,10 +126,9 @@ require (
+ 	github.com/mitchellh/pointerstructure v1.2.0 // indirect
+ 	github.com/naoina/go-stringutil v0.1.0 // indirect
+ 	github.com/opentracing/opentracing-go v1.1.0 // indirect
+-	github.com/pion/dtls/v2 v2.2.7 // indirect
+-	github.com/pion/logging v0.2.2 // indirect
+-	github.com/pion/transport/v2 v2.2.1 // indirect
+-	github.com/pion/transport/v3 v3.0.1 // indirect
++	github.com/pion/dtls/v3 v3.0.7 // indirect
++	github.com/pion/logging v0.2.4 // indirect
++	github.com/pion/transport/v3 v3.0.8 // indirect
+ 	github.com/pkg/errors v0.9.1 // indirect
+ 	github.com/pmezard/go-difflib v1.0.0 // indirect
+ 	github.com/prometheus/client_golang v1.15.0 // indirect
+@@ -141,6 +140,7 @@ require (
+ 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
+ 	github.com/tklauser/go-sysconf v0.3.12 // indirect
+ 	github.com/tklauser/numcpus v0.6.1 // indirect
++	github.com/wlynxg/anet v0.0.5 // indirect
+ 	github.com/xrash/smetrics v0.0.0-20240521201337-686a1a2994c1 // indirect
+ 	golang.org/x/mod v0.22.0 // indirect
+ 	golang.org/x/net v0.38.0 // indirect
+diff --git a/go.sum b/go.sum
+index 53913262a..ac8b7fab3 100644
+--- a/go.sum
++++ b/go.sum
+@@ -286,16 +286,14 @@ github.com/peterh/liner v1.1.1-0.20190123174540-a2c9a5303de7 h1:oYW+YCJ1pachXTQm
+ github.com/peterh/liner v1.1.1-0.20190123174540-a2c9a5303de7/go.mod h1:CRroGNssyjTd/qIG2FyxByd2S8JEAZXBl4qUrZf8GS0=
+ github.com/pingcap/errors v0.11.4 h1:lFuQV/oaUMGcD2tqt+01ROSmJs75VG1ToEOkZIZ4nE4=
+ github.com/pingcap/errors v0.11.4/go.mod h1:Oi8TUi2kEtXXLMJk9l1cGmz20kV3TaQ0usTwv5KuLY8=
+-github.com/pion/dtls/v2 v2.2.7 h1:cSUBsETxepsCSFSxC3mc/aDo14qQLMSL+O6IjG28yV8=
+-github.com/pion/dtls/v2 v2.2.7/go.mod h1:8WiMkebSHFD0T+dIU+UeBaoV7kDhOW5oDCzZ7WZ/F9s=
+-github.com/pion/logging v0.2.2 h1:M9+AIj/+pxNsDfAT64+MAVgJO0rsyLnoJKCqf//DoeY=
+-github.com/pion/logging v0.2.2/go.mod h1:k0/tDVsRCX2Mb2ZEmTqNa7CWsQPc+YYCB7Q+5pahoms=
+-github.com/pion/stun/v2 v2.0.0 h1:A5+wXKLAypxQri59+tmQKVs7+l6mMM+3d+eER9ifRU0=
+-github.com/pion/stun/v2 v2.0.0/go.mod h1:22qRSh08fSEttYUmJZGlriq9+03jtVmXNODgLccj8GQ=
+-github.com/pion/transport/v2 v2.2.1 h1:7qYnCBlpgSJNYMbLCKuSY9KbQdBFoETvPNETv0y4N7c=
+-github.com/pion/transport/v2 v2.2.1/go.mod h1:cXXWavvCnFF6McHTft3DWS9iic2Mftcz1Aq29pGcU5g=
+-github.com/pion/transport/v3 v3.0.1 h1:gDTlPJwROfSfz6QfSi0ZmeCSkFcnWWiiR9ES0ouANiM=
+-github.com/pion/transport/v3 v3.0.1/go.mod h1:UY7kiITrlMv7/IKgd5eTUcaahZx5oUN3l9SzK5f5xE0=
++github.com/pion/dtls/v3 v3.0.7 h1:bItXtTYYhZwkPFk4t1n3Kkf5TDrfj6+4wG+CZR8uI9Q=
++github.com/pion/dtls/v3 v3.0.7/go.mod h1:uDlH5VPrgOQIw59irKYkMudSFprY9IEFCqz/eTz16f8=
++github.com/pion/logging v0.2.4 h1:tTew+7cmQ+Mc1pTBLKH2puKsOvhm32dROumOZ655zB8=
++github.com/pion/logging v0.2.4/go.mod h1:DffhXTKYdNZU+KtJ5pyQDjvOAh/GsNSyv1lbkFbe3so=
++github.com/pion/stun/v3 v3.0.1 h1:jx1uUq6BdPihF0yF33Jj2mh+C9p0atY94IkdnW174kA=
++github.com/pion/stun/v3 v3.0.1/go.mod h1:RHnvlKFg+qHgoKIqtQWMOJF52wsImCAf/Jh5GjX+4Tw=
++github.com/pion/transport/v3 v3.0.8 h1:oI3myyYnTKUSTthu/NZZ8eu2I5sHbxbUNNFW62olaYc=
++github.com/pion/transport/v3 v3.0.8/go.mod h1:+c2eewC5WJQHiAA46fkMMzoYZSuGzA/7E2FPrOYHctQ=
+ github.com/pkg/browser v0.0.0-20210911075715-681adbf594b8 h1:KoWmjvw+nsYOo29YJK9vDA65RGE3NrOnUtO7a+RF9HU=
+ github.com/pkg/browser v0.0.0-20210911075715-681adbf594b8/go.mod h1:HKlIX3XHQyzLZPlr7++PzdhaXEj94dEiJgZDTsxEqUI=
+ github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsKMEsNbx1VGcRFpLqf3715MtcvvzbA=
+@@ -349,6 +347,8 @@ github.com/stretchr/testify v1.8.3/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXl
+ github.com/stretchr/testify v1.8.4/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXlSw2iwfAo=
+ github.com/stretchr/testify v1.10.0 h1:Xv5erBjTwe/5IxqUQTdXv5kgmIvbHo3QQyRwhJsOfJA=
+ github.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
++github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
++github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+ github.com/supranational/blst v0.3.14 h1:xNMoHRJOTwMn63ip6qoWJ2Ymgvj7E2b9jY2FAwY+qRo=
+ github.com/supranational/blst v0.3.14/go.mod h1:jZJtfjgudtNl4en1tzwPIV3KjUnQUvG3/j+w+fVonLw=
+ github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7 h1:epCh84lMvA70Z7CTTCmYQn2CKbY8j86K7/FAIr141uY=
+@@ -362,6 +362,8 @@ github.com/urfave/cli/v2 v2.27.5/go.mod h1:3Sevf16NykTbInEnD0yKkjDAeZDS0A6bzhBH5
+ github.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=
+ github.com/valyala/fasttemplate v1.0.1/go.mod h1:UQGH1tvbgY+Nz5t2n7tXsz52dQxojPUpymEIMZ47gx8=
+ github.com/valyala/fasttemplate v1.2.1/go.mod h1:KHLXt3tVN2HBp8eijSv/kGJopbvo7S+qRAEEKiv+SiQ=
++github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
++github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
+ github.com/xrash/smetrics v0.0.0-20240521201337-686a1a2994c1 h1:gEOO8jv9F4OT7lGCjxCBTO/36wtF6j2nSip77qHd4x4=
+ github.com/xrash/smetrics v0.0.0-20240521201337-686a1a2994c1/go.mod h1:Ohn+xnUBiLI6FVj/9LpzZWtj1/D6lUovWYBkxHVV3aM=
+ github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
+diff --git a/p2p/nat/stun.go b/p2p/nat/stun.go
+index 36d54398b..30d2bc80d 100644
+--- a/p2p/nat/stun.go
++++ b/p2p/nat/stun.go
+@@ -26,7 +26,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/ethereum/go-ethereum/log"
+-	stunV2 "github.com/pion/stun/v2"
++	stunV3 "github.com/pion/stun/v3"
+ )
+ 
+ //go:embed stun-list.txt
+@@ -107,24 +107,24 @@ func (s *stun) randomServers(n int) []string {
+ func (s *stun) externalIP(server string) (net.IP, error) {
+ 	_, _, err := net.SplitHostPort(server)
+ 	if err != nil {
+-		server += fmt.Sprintf(":%d", stunV2.DefaultPort)
++		server += fmt.Sprintf(":%d", stunV3.DefaultPort)
+ 	}
+ 
+ 	log.Trace("Attempting STUN binding request", "server", server)
+-	conn, err := stunV2.Dial("udp4", server)
++	conn, err := stunV3.Dial("udp4", server)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer conn.Close()
+ 
+-	message, err := stunV2.Build(stunV2.TransactionID, stunV2.BindingRequest)
++	message, err := stunV3.Build(stunV3.TransactionID, stunV3.BindingRequest)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+ 	var responseError error
+-	var mappedAddr stunV2.XORMappedAddress
+-	err = conn.Do(message, func(event stunV2.Event) {
++	var mappedAddr stunV3.XORMappedAddress
++	err = conn.Do(message, func(event stunV3.Event) {
+ 		if event.Error != nil {
+ 			responseError = event.Error
+ 			return

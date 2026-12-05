@@ -3,13 +3,15 @@
 # sent, see /.dockerignore). All Go dependencies (including the go-pulse
 # packages used) are vendored in ./vendor, so the build downloads no Go
 # modules; GOPROXY=off makes any attempt fail instead of fetching.
-FROM golang:1.24-bookworm AS build
+FROM golang:1.27-trixie AS build
 ENV GOFLAGS=-mod=vendor GOPROXY=off
 WORKDIR /src/pulselite
 COPY pulselite/ .
 COPY version.json /src/version.json
-# Windows checkouts with core.autocrlf=true rewrite vendored .c/.h to CRLF;
-# that breaks the C compiler ("invalid digit in octal constant"). Normalize.
+# /.gitattributes keeps vendored files as their modules ship them in every git
+# checkout, whatever core.autocrlf says. This step stays for build contexts
+# copied some other way: CRLF in vendored .c/.h breaks the C compiler
+# ("invalid digit in octal constant"). Normalize.
 RUN find vendor -type f \( -name '*.c' -o -name '*.h' -o -name '*.go' \) \
       -exec sed -i 's/\r$//' {} +
 RUN --mount=type=cache,target=/root/.cache/go-build \
@@ -18,7 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags "-s -w -X github.com/pulsechainlite/pulselite/internal/engineapi.Version=$VERSION" \
       -o /out/ ./cmd/pulselite ./cmd/litecheck
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/pulselite /out/litecheck /usr/local/bin/
 EXPOSE 8545 8551 6060 30303 30303/udp

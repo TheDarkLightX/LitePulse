@@ -83,7 +83,9 @@ no answer to compare.
 ## Limits
 
 - **Later commits were not re-measured.** Commits after `b18b238` (transaction relay, the testnet profile and
-  reliability fixes) were not part of these runs.
+  reliability fixes) were not part of these runs. Since then the Go service has also moved to Go 1.27 and newer
+  modules, including x/crypto's pure-Go Keccak and the GODEBUG defaults of Go 1.26. Neither service's speed at the
+  current commit was measured.
 - **Narrow conditions.** One machine, one network location and eight pairs per request type. Other machines, peers or
   workloads can give other numbers.
 - **What the table leaves out.** Startup time and memory use are not part of this table.
