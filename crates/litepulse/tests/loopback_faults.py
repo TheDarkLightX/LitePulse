@@ -42,8 +42,6 @@ HOLD = RANGE_TIMEOUT / 2
 # attempt, with room for the status loop's own work.
 PROBE_PERIOD = 10 + 5
 BUSY_SPAN = 2 * PROBE_PERIOD
-# The pool's refusal when its only serving peer is answering another request.
-IN_USE = "every serving peer is answering another request"
 
 
 def request(url, payload=None):
@@ -282,16 +280,23 @@ def verify_busy_peer(args, root):
         assert balance(url).get("result") == "0x2a"
 
         # Keep the only peer answering: every reply is held, and each read
-        # names a new absent account, so it misses the verified cache.
+        # names a new absent account, so it misses the verified cache. The
+        # state probe competes with the reads for the peer. A read that finds
+        # the peer answering the probe waits for it while more than one
+        # reply timeout is left of its deadline (RPC_DEADLINE - RANGE_TIMEOUT,
+        # 21 s): one held reply (HOLD) is far shorter, so no read is refused.
         mode.write_text(f"hold {HOLD}s")
         replies = []
+        seconds = []
         done = threading.Event()
 
         def read_absent_accounts():
             index = 0
             while not done.is_set():
                 index += 1
+                start = time.monotonic()
                 replies.append(balance(url, f"0x{index:040x}"))
+                seconds.append(time.monotonic() - start)
 
         reader = threading.Thread(target=read_absent_accounts)
         reader.start()
@@ -311,9 +316,9 @@ def verify_busy_peer(args, root):
         assert not dropped, dropped[0]
         served = [reply for reply in replies if reply.get("result") == "0x0"]
         refused = [reply for reply in replies if reply not in served]
-        assert served, replies
-        assert all(reply.get("error") == {"code": -32000, "message": IN_USE} for reply in refused), refused
-        record("busy-peer-ready", seconds=BUSY_SPAN, served=len(served), in_use=len(refused))
+        assert served and not refused, refused
+        record("busy-peer-ready", seconds=BUSY_SPAN, served=len(served), refused=len(refused),
+               slowest=max(seconds))
 
         # Readiness still clears when no peer can serve.
         started = time.monotonic()
