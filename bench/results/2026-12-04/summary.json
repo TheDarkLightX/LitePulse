@@ -1,0 +1,7278 @@
+{
+  "conformance": {
+    "different": 0,
+    "equal": 182,
+    "skipped": 32,
+    "unavailable": 2
+  },
+  "differences": [
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/44"
+      },
+      "case_id": "warm/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "warm",
+      "run": 1,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/43"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 2,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 3,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 4,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/44"
+      },
+      "case_id": "warm/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "warm",
+      "run": 4,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/43"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/44"
+      },
+      "case_id": "warm/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "warm",
+      "run": 5,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/43"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 6,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 7,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    },
+    {
+      "candidate": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/17"
+      },
+      "case_id": "cold/0/gas_price",
+      "cohort": "cohort-0001",
+      "diagnostic": true,
+      "endpoint": "E2",
+      "method": "eth_gasPrice",
+      "phase": "cold",
+      "run": 8,
+      "scenario": "gas_price",
+      "upstream": {
+        "outcome": "ok",
+        "rpc_id": "cohort-0001/18"
+      }
+    }
+  ],
+  "resources": [
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 1.37,
+        "rss_high_water_bytes": 11444224,
+        "rss_rollup_bytes": 11444224,
+        "rss_status_bytes": 11444224,
+        "threads": 6
+      },
+      "run": 1,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61362176,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.46,
+        "rss_high_water_bytes": 97787904,
+        "rss_rollup_bytes": 97787904,
+        "rss_status_bytes": 97787904,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:12:01.172+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.81,
+        "rss_high_water_bytes": 31731712,
+        "rss_rollup_bytes": 31731712,
+        "rss_status_bytes": 31731712,
+        "threads": 6
+      },
+      "run": 1,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 75440128,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 5.37,
+        "rss_high_water_bytes": 137101312,
+        "rss_rollup_bytes": 131293184,
+        "rss_status_bytes": 131293184,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:13:04.640+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.81,
+        "rss_high_water_bytes": 31731712,
+        "rss_rollup_bytes": 31731712,
+        "rss_status_bytes": 31731712,
+        "threads": 6
+      },
+      "run": 1,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 75440128,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 5.37,
+        "rss_high_water_bytes": 137101312,
+        "rss_rollup_bytes": 131293184,
+        "rss_status_bytes": 131293184,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:13:04.653+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.85,
+        "rss_high_water_bytes": 10457088,
+        "rss_rollup_bytes": 10424320,
+        "rss_status_bytes": 10424320,
+        "threads": 6
+      },
+      "run": 2,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61112320,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.87,
+        "rss_high_water_bytes": 104472576,
+        "rss_rollup_bytes": 97255424,
+        "rss_status_bytes": 97255424,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:42:18.135+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.99,
+        "rss_high_water_bytes": 31363072,
+        "rss_rollup_bytes": 30937088,
+        "rss_status_bytes": 30937088,
+        "threads": 6
+      },
+      "run": 2,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 74780672,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.12,
+        "rss_high_water_bytes": 145424384,
+        "rss_rollup_bytes": 139268096,
+        "rss_status_bytes": 139268096,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:43:25.699+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.99,
+        "rss_high_water_bytes": 31363072,
+        "rss_rollup_bytes": 30937088,
+        "rss_status_bytes": 30937088,
+        "threads": 6
+      },
+      "run": 2,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 74780672,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.12,
+        "rss_high_water_bytes": 145424384,
+        "rss_rollup_bytes": 139268096,
+        "rss_status_bytes": 139268096,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:43:25.722+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.72,
+        "rss_high_water_bytes": 9482240,
+        "rss_rollup_bytes": 9482240,
+        "rss_status_bytes": 9482240,
+        "threads": 6
+      },
+      "run": 3,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 64180224,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.93,
+        "rss_high_water_bytes": 98971648,
+        "rss_rollup_bytes": 94146560,
+        "rss_status_bytes": 94146560,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:27:57.595+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 6.96,
+        "rss_high_water_bytes": 30724096,
+        "rss_rollup_bytes": 30724096,
+        "rss_status_bytes": 30724096,
+        "threads": 6
+      },
+      "run": 3,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 75964416,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.25,
+        "rss_high_water_bytes": 148082688,
+        "rss_rollup_bytes": 145293312,
+        "rss_status_bytes": 145293312,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:29:05.088+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 6.96,
+        "rss_high_water_bytes": 30724096,
+        "rss_rollup_bytes": 30724096,
+        "rss_status_bytes": 30724096,
+        "threads": 6
+      },
+      "run": 3,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 75964416,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.25,
+        "rss_high_water_bytes": 148082688,
+        "rss_rollup_bytes": 145293312,
+        "rss_status_bytes": 145293312,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:29:05.102+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 1.02,
+        "rss_high_water_bytes": 10846208,
+        "rss_rollup_bytes": 10846208,
+        "rss_status_bytes": 10846208,
+        "threads": 6
+      },
+      "run": 4,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61145088,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.6,
+        "rss_high_water_bytes": 102002688,
+        "rss_rollup_bytes": 98770944,
+        "rss_status_bytes": 98770944,
+        "threads": 7
+      },
+      "utc": "2026-12-04T19:36:00.162+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 11.49,
+        "rss_high_water_bytes": 60944384,
+        "rss_rollup_bytes": 60747776,
+        "rss_status_bytes": 60747776,
+        "threads": 6
+      },
+      "run": 4,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 80498688,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 9.93,
+        "rss_high_water_bytes": 189652992,
+        "rss_rollup_bytes": 186458112,
+        "rss_status_bytes": 186458112,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:38:22.428+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 11.49,
+        "rss_high_water_bytes": 60944384,
+        "rss_rollup_bytes": 60747776,
+        "rss_status_bytes": 60747776,
+        "threads": 6
+      },
+      "run": 4,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 80498688,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 9.93,
+        "rss_high_water_bytes": 189652992,
+        "rss_rollup_bytes": 186458112,
+        "rss_status_bytes": 186458112,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:38:22.448+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.88,
+        "rss_high_water_bytes": 10182656,
+        "rss_rollup_bytes": 10182656,
+        "rss_status_bytes": 10182656,
+        "threads": 6
+      },
+      "run": 5,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61358080,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 3.09,
+        "rss_high_water_bytes": 99061760,
+        "rss_rollup_bytes": 99061760,
+        "rss_status_bytes": 99061760,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:39:00.759+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 6.74,
+        "rss_high_water_bytes": 31109120,
+        "rss_rollup_bytes": 31109120,
+        "rss_status_bytes": 31109120,
+        "threads": 6
+      },
+      "run": 5,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 76345344,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.85,
+        "rss_high_water_bytes": 147460096,
+        "rss_rollup_bytes": 143118336,
+        "rss_status_bytes": 143118336,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:40:03.830+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 6.74,
+        "rss_high_water_bytes": 31109120,
+        "rss_rollup_bytes": 31109120,
+        "rss_status_bytes": 31109120,
+        "threads": 6
+      },
+      "run": 5,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 76345344,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 6.85,
+        "rss_high_water_bytes": 147460096,
+        "rss_rollup_bytes": 143118336,
+        "rss_status_bytes": 143118336,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:40:03.848+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.93,
+        "rss_high_water_bytes": 10735616,
+        "rss_rollup_bytes": 10735616,
+        "rss_status_bytes": 10735616,
+        "threads": 6
+      },
+      "run": 6,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61353984,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.6,
+        "rss_high_water_bytes": 111325184,
+        "rss_rollup_bytes": 111325184,
+        "rss_status_bytes": 111325184,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:06:48.018+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.66,
+        "rss_high_water_bytes": 28905472,
+        "rss_rollup_bytes": 28504064,
+        "rss_status_bytes": 28504064,
+        "threads": 6
+      },
+      "run": 6,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 75366400,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 5.9,
+        "rss_high_water_bytes": 148877312,
+        "rss_rollup_bytes": 146632704,
+        "rss_status_bytes": 146632704,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:07:55.721+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 5.66,
+        "rss_high_water_bytes": 28905472,
+        "rss_rollup_bytes": 28504064,
+        "rss_status_bytes": 28504064,
+        "threads": 6
+      },
+      "run": 6,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 75366400,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 5.9,
+        "rss_high_water_bytes": 148877312,
+        "rss_rollup_bytes": 146632704,
+        "rss_status_bytes": 146632704,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:07:55.741+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.41,
+        "rss_high_water_bytes": 8761344,
+        "rss_rollup_bytes": 8761344,
+        "rss_status_bytes": 8761344,
+        "threads": 6
+      },
+      "run": 7,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61161472,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 2.9,
+        "rss_high_water_bytes": 105119744,
+        "rss_rollup_bytes": 105119744,
+        "rss_status_bytes": 105119744,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:48:37.805+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 12.45,
+        "rss_high_water_bytes": 57802752,
+        "rss_rollup_bytes": 57470976,
+        "rss_status_bytes": 57470976,
+        "threads": 6
+      },
+      "run": 7,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 80474112,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 9.67,
+        "rss_high_water_bytes": 183926784,
+        "rss_rollup_bytes": 181395456,
+        "rss_status_bytes": 181395456,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:51:00.109+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 12.45,
+        "rss_high_water_bytes": 57802752,
+        "rss_rollup_bytes": 57470976,
+        "rss_status_bytes": 57470976,
+        "threads": 6
+      },
+      "run": 7,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 80474112,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 9.67,
+        "rss_high_water_bytes": 183926784,
+        "rss_rollup_bytes": 181395456,
+        "rss_status_bytes": 181395456,
+        "threads": 8
+      },
+      "utc": "2026-12-04T19:51:00.126+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 0.68,
+        "rss_high_water_bytes": 9723904,
+        "rss_rollup_bytes": 9723904,
+        "rss_status_bytes": 9723904,
+        "threads": 6
+      },
+      "run": 8,
+      "sample": "ready",
+      "upstream": {
+        "allocated_bytes": 61304832,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 3.0,
+        "rss_high_water_bytes": 96927744,
+        "rss_rollup_bytes": 96927744,
+        "rss_status_bytes": 96927744,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:18:17.893+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 10.17,
+        "rss_high_water_bytes": 41877504,
+        "rss_rollup_bytes": 41873408,
+        "rss_status_bytes": 41873408,
+        "threads": 6
+      },
+      "run": 8,
+      "sample": "cohort-0001",
+      "upstream": {
+        "allocated_bytes": 77967360,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 8.44,
+        "rss_high_water_bytes": 158937088,
+        "rss_rollup_bytes": 155250688,
+        "rss_status_bytes": 155250688,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:20:06.083+00:00"
+    },
+    {
+      "candidate": {
+        "allocated_bytes": 4096,
+        "binary_bytes": 5253584,
+        "cpu_seconds": 10.18,
+        "rss_high_water_bytes": 41877504,
+        "rss_rollup_bytes": 41873408,
+        "rss_status_bytes": 41873408,
+        "threads": 6
+      },
+      "run": 8,
+      "sample": "final",
+      "upstream": {
+        "allocated_bytes": 77967360,
+        "binary_bytes": 59653608,
+        "cpu_seconds": 8.44,
+        "rss_high_water_bytes": 158937088,
+        "rss_rollup_bytes": 155250688,
+        "rss_status_bytes": 155250688,
+        "threads": 7
+      },
+      "utc": "2026-12-04T20:20:06.110+00:00"
+    }
+  ],
+  "runs": [
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "4168d8c4bd01091414591c5a2036abd38c3a2b4b3962a6c804cf8a492bc514a2",
+          "snapshot_sha256": "78c3befab9275e49e68b5917454b0c3b2e25e536221c5a0958ef259d707169e1",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "4ed1e04c74fa187091957bf36a560664cd85c9f76450c9a582d4342ed9af2f5d"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "0214b2c1cb8c3bb6f88713793722b14d47298c67bc894bf1f68b0f4cf968b88a",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 15.592995965998853,
+        "upstream": 36.09353028499754
+      },
+      "run": 1,
+      "sealed_utc": "2026-12-04T20:13:05.617+00:00",
+      "start_gap_seconds": 35.50875797899789,
+      "started_utc": "2026-12-04T20:11:09.472+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "f835755cf4544e6a04381b806856e98d4053bf08dde5816bf50cac477dd1224e",
+          "snapshot_sha256": "90a9eed786e9e9477a2788520ba890c4dfff2a5f00472675880a5ca774a6ccab",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "2f8257436301b630dd48fd41798139b583cffb25833810544efc3b16fe3a1787"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "2434eab09be53862cddd5d1360001cb8c0e0210fd625de1b3c3383037d6f4871",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.596354314009659,
+        "upstream": 36.10003546599182
+      },
+      "run": 2,
+      "sealed_utc": "2026-12-04T19:43:25.815+00:00",
+      "start_gap_seconds": 35.51022416897467,
+      "started_utc": "2026-12-04T19:41:31.422+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "8e8fdc51550ed5bc7fcdec18820fe6555524c9298570fd77023744f691ca481c",
+          "snapshot_sha256": "555fdd7e8e5328590637a03d6a085ab0f60a4667b836b1e6421770c2ad9e3de3",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "0282f08f9586ff015660bf6c54d12af860444a4839b2654226d3c1b6c4b6712c"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "3d50519d767f415cfca992bf140824d5221c7f953c079e4faaebd07417f281d3",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.59780158000649,
+        "upstream": 36.10049626798718
+      },
+      "run": 3,
+      "sealed_utc": "2026-12-04T20:29:05.380+00:00",
+      "start_gap_seconds": 35.50697944799322,
+      "started_utc": "2026-12-04T20:27:10.896+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 86,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "stopped",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 87,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 3,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 3,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "eaa8b20e284fc887db1832d59d0e556da585620bcf0e7645b96ae28f1b674e3e",
+          "snapshot_sha256": "6942548bea58481badf303dea4dd3a0b6eb93f74873e63d6b4a34260eb1abc92",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "5a56150abe4836c1fd4629b2f522ae15e7a74a0224dea73f61a5b52a37e4d2f4"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "4f79bc5fa33c2d9cb4b02ae481e5a0e82999a904ed5061b51b8836a529444f22",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.58664802002022,
+        "upstream": 36.089307579997694
+      },
+      "run": 4,
+      "sealed_utc": "2026-12-04T19:38:25.416+00:00",
+      "start_gap_seconds": 35.50785780098522,
+      "started_utc": "2026-12-04T19:35:13.461+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "4380a3d85ddbd23df1f260da05027b40bfa63f5208b80defcf1425edfafd0619",
+          "snapshot_sha256": "fb38c469f50feaf3ba7faf264a51795c262c929d10b4287f665299d6e9d4f18f",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "f601516011a0f08847c08011b988a4b9f303d9c52dd2e3b803da5c5b62c6e58d"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "8b578311c72138f5627c60feb0bf22ce359b7c0cd5fcfb268fccd8d2962f3b53",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 15.599372130003758,
+        "upstream": 36.09959150699433
+      },
+      "run": 5,
+      "sealed_utc": "2026-12-04T20:40:05.637+00:00",
+      "start_gap_seconds": 35.51050985400798,
+      "started_utc": "2026-12-04T20:38:09.051+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 13,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "311417b994f6da88404f26a77b4328ec6f550b74fdca20fc4a45aa835800d02a",
+          "snapshot_sha256": "04aec22d2788778196a87a0b8970c1e08ccb668ac6ba7dbaf64c3af85ba3afc1",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "4b3c4b91fcabf738b02176e8d627d38abbed4e67cb7540f3c1ca964893b14f0d"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "d699780a59945090097226261f4972fe828fa55ad91fe329843cc8559a787cdd",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.60022354600369,
+        "upstream": 36.103677066013915
+      },
+      "run": 6,
+      "sealed_utc": "2026-12-04T20:07:55.862+00:00",
+      "start_gap_seconds": 35.508102235995466,
+      "started_utc": "2026-12-04T20:06:01.259+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 80,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 1,
+              "outcome": "stopped",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 81,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 9,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "d515750603b361c7338f273610a5ac6c1884b091cadb19245455503253e13865",
+          "snapshot_sha256": "4812d8a7051002ea67a51c2d935440e194f19cd2aba23627d4366745b38927a5",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "9e56ec942599f49a0b0e0bc9f6c76b5b1be7e268fbe9b94a1e88ec8121b8c8f8"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "e2bf5f80bbc95047ae1f3cd0c30f607e6c0170bba3ae4e9287df683da51a59d8",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.585380884003825,
+        "upstream": 36.087910058995476
+      },
+      "run": 7,
+      "sealed_utc": "2026-12-04T19:51:05.326+00:00",
+      "start_gap_seconds": 35.508026375988265,
+      "started_utc": "2026-12-04T19:47:51.094+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    },
+    {
+      "binaries": {
+        "candidate": {
+          "bytes": 5253584,
+          "sha256": "586a3d4a334bed45aa6e1205c58d28199a85bc2b6873bdcdb34fbacfd164ab3d",
+          "version": "LitePulse/0.1.0/Rust"
+        },
+        "driver": {
+          "bytes": 3620464,
+          "sha256": "77e17701ddbdd1060ab37814e16dc152d9d8a97070b76903ad98b8a744291d8e",
+          "version": "litepulse-bench 0.1.0"
+        },
+        "upstream": {
+          "bytes": 59653608,
+          "sha256": "ba292f6fa6fff9d49cd913f1568559f00eb301d77dc9111d2d37146da920de8e",
+          "version": "pulselite/vdev"
+        }
+      },
+      "cohorts": [
+        {
+          "anchor_after": true,
+          "anchor_before": true,
+          "controls": [
+            {
+              "n": 51,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 51,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_poll"
+            },
+            {
+              "n": 4,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 4,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "head_prime"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "candidate",
+              "row_type": "preflight"
+            },
+            {
+              "n": 1,
+              "outcome": "ok",
+              "role": "upstream",
+              "row_type": "preflight"
+            }
+          ],
+          "directory": "cohort-0001",
+          "rpc_sha256": "75cd15d99f96c0d9524bfe530397ad1124730538d139f65c6ab61bed39c9226a",
+          "snapshot_sha256": "c23a69f2817c14b2497f56012e4e98171092520af99028f1ec2a360bc2d0df01",
+          "status": "complete",
+          "torn_final_driver_record": false,
+          "workload_sha256": "6db5d6828ec735ad44708d1a78ca93983975b84110022d81ba23002fff70a8e0"
+        }
+      ],
+      "commit": "bd4d9e1220aa18e6ee0187dae718e7b204c9ec19",
+      "machine": {
+        "architecture": "x86_64",
+        "available_cpus": 1,
+        "cpu_model": "AMD Ryzen Threadripper 1950X 16-Core Processor",
+        "kernel": "7.0.0-44-generic",
+        "logical_cpus": 32,
+        "memory_bytes": 67282870272,
+        "os": "Ubuntu 24.04.5 LTS"
+      },
+      "manifest_sha256": "edf15d293a4e70645c7977d7638b13a621e6bd3a7e9f4f4174d8f83b09876370",
+      "mode": "spawn",
+      "profile": {
+        "dial_gap_seconds": 35,
+        "driver_cpus": [
+          9
+        ],
+        "go_args": [],
+        "go_cpus": [
+          9
+        ],
+        "head_feed_interval_seconds": 10,
+        "head_feed_timeout_seconds": 5,
+        "head_wait_ms": 90000,
+        "min_free_bytes": 0,
+        "offline_refusal_fixture": false,
+        "pace_ms": 500,
+        "peer_count": 13,
+        "readiness_poll_seconds": 5,
+        "replicates": 1,
+        "rust_args": [],
+        "rust_cpus": [
+          9
+        ],
+        "startup_seconds": 420,
+        "timeout_ms": 26000
+      },
+      "ready_seconds": {
+        "candidate": 10.593275658000493,
+        "upstream": 36.095000230008736
+      },
+      "run": 8,
+      "sealed_utc": "2026-12-04T20:20:06.238+00:00",
+      "start_gap_seconds": 35.50801628798945,
+      "started_utc": "2026-12-04T20:17:31.179+00:00",
+      "status": "complete",
+      "stop_reason": null,
+      "traced": false,
+      "upstream_trace": null
+    }
+  ],
+  "schema": "litepulse-compare-summary-v1",
+  "speed_ratio_suppression": null,
+  "strata": [
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1269289,
+              "median": 478639.5,
+              "n": 8,
+              "p50": 448110,
+              "p90": 1269289,
+              "p99": 1269289
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 4708197,
+              "median": 1107486.5,
+              "n": 8,
+              "p50": 1022264,
+              "p90": 4708197,
+              "p99": 4708197
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.5601002812789133,
+        4.284889353998087
+      ],
+      "candidate_latency_ns": {
+        "max": 1269289,
+        "median": 478639.5,
+        "n": 8,
+        "p50": 448110,
+        "p90": 1269289,
+        "p99": 1269289
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 299,
+      "median_of_ratios": 2.2838947372596157,
+      "method": "eth_getBalance",
+      "order_statistics_95": [
+        0.9396670104286731,
+        8.119260881561702
+      ],
+      "paired_log_pearson": 0.04339438159470074,
+      "phase": "warm",
+      "ratio_of_medians": 2.313821780275134,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.39761165758913647,
+          "n": 8,
+          "precision_n": 67,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.6992505920709946,
+          "n": 8,
+          "precision_n": 207,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.5927139843081681,
+          "n": 8,
+          "precision_n": 149,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "balance",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 4708197,
+        "median": 1107486.5,
+        "n": 8,
+        "p50": 1022264,
+        "p90": 4708197,
+        "p99": 4708197
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 2190580,
+              "median": 456368.0,
+              "n": 8,
+              "p50": 442378,
+              "p90": 2190580,
+              "p99": 2190580
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1904133,
+              "median": 1274930.5,
+              "n": 8,
+              "p50": 1144869,
+              "p90": 1904133,
+              "p99": 1904133
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.228243389524299,
+        4.202380923081467
+      ],
+      "candidate_latency_ns": {
+        "max": 2190580,
+        "median": 456368.0,
+        "n": 8,
+        "p50": 442378,
+        "p90": 2190580,
+        "p99": 2190580
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 299,
+      "median_of_ratios": 2.4573895164708657,
+      "method": "eth_getCode",
+      "order_statistics_95": [
+        0.4364958138940372,
+        4.308299275380488
+      ],
+      "paired_log_pearson": -0.40869646177527225,
+      "phase": "warm",
+      "ratio_of_medians": 2.793645698208463,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.5932424526040381,
+          "n": 8,
+          "precision_n": 149,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.7544110392545254,
+          "n": 8,
+          "precision_n": 241,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.2828860493619434,
+          "n": 8,
+          "precision_n": 34,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "code",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 1904133,
+        "median": 1274930.5,
+        "n": 8,
+        "p50": 1144869,
+        "p90": 1904133,
+        "p99": 1904133
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 7023365,
+              "median": 648548.5,
+              "n": 8,
+              "p50": 575657,
+              "p90": 7023365,
+              "p99": 7023365
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 2109654,
+              "median": 1311686.5,
+              "n": 8,
+              "p50": 1216029,
+              "p90": 2109654,
+              "p99": 2109654
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.282152826652538,
+        3.3896886514017894
+      ],
+      "candidate_latency_ns": {
+        "max": 7023365,
+        "median": 648548.5,
+        "n": 8,
+        "p50": 575657,
+        "p90": 7023365,
+        "p99": 7023365
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 346,
+      "median_of_ratios": 2.223400182920354,
+      "method": "eth_estimateGas",
+      "order_statistics_95": [
+        0.20038030203470844,
+        3.3896886514017894
+      ],
+      "paired_log_pearson": 0.1703459333953321,
+      "phase": "warm",
+      "ratio_of_medians": 2.022495619063185,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.9020072665450505,
+          "n": 8,
+          "precision_n": 345,
+          "tail_floor": 299,
+          "target": 345
+        },
+        "paired": {
+          "log_sample_sd": 0.9040001349063644,
+          "n": 8,
+          "precision_n": 346,
+          "tail_floor": 299,
+          "target": 346
+        },
+        "upstream": {
+          "log_sample_sd": 0.3186031479399316,
+          "n": 8,
+          "precision_n": 43,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "estimate_transfer",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 2109654,
+        "median": 1311686.5,
+        "n": 8,
+        "p50": 1216029,
+        "p90": 2109654,
+        "p99": 2109654
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 3732126,
+              "median": 427608.5,
+              "n": 8,
+              "p50": 418950,
+              "p90": 3732126,
+              "p99": 3732126
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 28611834,
+              "median": 1164167.0,
+              "n": 8,
+              "p50": 952635,
+              "p90": 28611834,
+              "p99": 28611834
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.4588413844717187,
+        5.106543755865378
+      ],
+      "candidate_latency_ns": {
+        "max": 3732126,
+        "median": 427608.5,
+        "n": 8,
+        "p50": 418950,
+        "p90": 3732126,
+        "p99": 3732126
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 1008,
+      "median_of_ratios": 3.1913129174716937,
+      "method": "eth_getTransactionCount",
+      "order_statistics_95": [
+        0.22047406759578855,
+        64.62446130912048
+      ],
+      "paired_log_pearson": -0.16728472162208988,
+      "phase": "warm",
+      "ratio_of_medians": 2.722506685437731,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.7950216536354423,
+          "n": 8,
+          "precision_n": 268,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 1.5438444095482666,
+          "n": 8,
+          "precision_n": 1008,
+          "tail_floor": 299,
+          "target": 1008
+        },
+        "upstream": {
+          "log_sample_sd": 1.1970741179785274,
+          "n": 8,
+          "precision_n": 607,
+          "tail_floor": 299,
+          "target": 607
+        }
+      },
+      "scenario": "nonce",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 28611834,
+        "median": 1164167.0,
+        "n": 8,
+        "p50": 952635,
+        "p90": 28611834,
+        "p99": 28611834
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 4269980,
+              "median": 921928.5,
+              "n": 8,
+              "p50": 749258,
+              "p90": 4269980,
+              "p99": 4269980
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 19695069,
+              "median": 1787347.0,
+              "n": 8,
+              "p50": 1713069,
+              "p90": 19695069,
+              "p99": 19695069
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.7237235217097014,
+        5.913175133960292
+      ],
+      "candidate_latency_ns": {
+        "max": 4269980,
+        "median": 921928.5,
+        "n": 8,
+        "p50": 749258,
+        "p90": 4269980,
+        "p99": 4269980
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 683,
+      "median_of_ratios": 2.4189370394648186,
+      "method": "eth_call",
+      "order_statistics_95": [
+        0.3592583739035481,
+        28.927007846028665
+      ],
+      "paired_log_pearson": -0.08368045241519086,
+      "phase": "warm",
+      "ratio_of_medians": 1.9387045741616622,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.7542072222748291,
+          "n": 8,
+          "precision_n": 241,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 1.2699300941813234,
+          "n": 8,
+          "precision_n": 683,
+          "tail_floor": 299,
+          "target": 683
+        },
+        "upstream": {
+          "log_sample_sd": 0.9605462745514187,
+          "n": 8,
+          "precision_n": 391,
+          "tail_floor": 299,
+          "target": 391
+        }
+      },
+      "scenario": "router_quote",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 19695069,
+        "median": 1787347.0,
+        "n": 8,
+        "p50": 1713069,
+        "p90": 19695069,
+        "p99": 19695069
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1513090,
+              "median": 589995.0,
+              "n": 8,
+              "p50": 522851,
+              "p90": 1513090,
+              "p99": 1513090
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1886809,
+              "median": 1321764.0,
+              "n": 8,
+              "p50": 1277789,
+              "p90": 1886809,
+              "p99": 1886809
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.8803115003069764,
+        2.5823309486277837
+      ],
+      "candidate_latency_ns": {
+        "max": 1513090,
+        "median": 589995.0,
+        "n": 8,
+        "p50": 522851,
+        "p90": 1513090,
+        "p99": 1513090
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 299,
+      "median_of_ratios": 2.2208568226317835,
+      "method": "eth_getStorageAt",
+      "order_statistics_95": [
+        1.2469905954041067,
+        2.5823309486277837
+      ],
+      "paired_log_pearson": 0.9289921965442147,
+      "phase": "warm",
+      "ratio_of_medians": 2.240296951669082,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.42622610676009476,
+          "n": 8,
+          "precision_n": 77,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.23661301986543165,
+          "n": 8,
+          "precision_n": 24,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.21960334984954494,
+          "n": 8,
+          "precision_n": 21,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "storage",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 1886809,
+        "median": 1321764.0,
+        "n": 8,
+        "p50": 1277789,
+        "p90": 1886809,
+        "p99": 1886809
+      },
+      "upstream_work": {},
+      "verdict": "faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 5310487,
+              "median": 792048.5,
+              "n": 8,
+              "p50": 644738,
+              "p90": 5310487,
+              "p99": 5310487
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 3824347,
+              "median": 1575130.0,
+              "n": 8,
+              "p50": 1308107,
+              "p90": 3824347,
+              "p99": 3824347
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.7990308017256735,
+        3.866614922974728
+      ],
+      "candidate_latency_ns": {
+        "max": 5310487,
+        "median": 792048.5,
+        "n": 8,
+        "p50": 644738,
+        "p90": 5310487,
+        "p99": 5310487
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E1",
+      "full_run_target": 330,
+      "median_of_ratios": 2.096288535021881,
+      "method": "eth_call",
+      "order_statistics_95": [
+        0.6326815743189708,
+        4.4873797663957316
+      ],
+      "paired_log_pearson": 0.6861650662871323,
+      "phase": "warm",
+      "ratio_of_medians": 1.988678723588265,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.882469414890219,
+          "n": 8,
+          "precision_n": 330,
+          "tail_floor": 299,
+          "target": 330
+        },
+        "paired": {
+          "log_sample_sd": 0.6600245848159874,
+          "n": 8,
+          "precision_n": 185,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.4521108427725899,
+          "n": 8,
+          "precision_n": 87,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "token_balance",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 3824347,
+        "median": 1575130.0,
+        "n": 8,
+        "p50": 1308107,
+        "p90": 3824347,
+        "p99": 3824347
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 6780307,
+              "median": 5347667.0,
+              "n": 8,
+              "p50": 5145605,
+              "p90": 6780307,
+              "p99": 6780307
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 49941112,
+              "median": 31901867.5,
+              "n": 8,
+              "p50": 31321531,
+              "p90": 49941112,
+              "p99": 49941112
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "history_hash": 8
+      },
+      "bootstrap_95": [
+        2.653409833164827,
+        8.862121862124235
+      ],
+      "candidate_latency_ns": {
+        "max": 6780307,
+        "median": 5347667.0,
+        "n": 8,
+        "p50": 5145605,
+        "p90": 6780307,
+        "p99": 6780307
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 6.192293364873624,
+      "method": "eth_getBlockByHash",
+      "order_statistics_95": [
+        2.4495430317408293,
+        9.434303060573052
+      ],
+      "paired_log_pearson": 0.7430103575063687,
+      "phase": "cold",
+      "ratio_of_medians": 5.9655673212262466,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.4682715962293398,
+          "n": 8,
+          "precision_n": 93,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.44148311713380106,
+          "n": 8,
+          "precision_n": 83,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.6588724242623633,
+          "n": 8,
+          "precision_n": 184,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "block",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 49941112,
+        "median": 31901867.5,
+        "n": 8,
+        "p50": 31321531,
+        "p90": 49941112,
+        "p99": 49941112
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 907908,
+              "median": 487012.5,
+              "n": 8,
+              "p50": 446499,
+              "p90": 907908,
+              "p99": 907908
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 10279917,
+              "median": 5844149.0,
+              "n": 8,
+              "p50": 4607838,
+              "p90": 10279917,
+              "p99": 10279917
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_fee_history": 8
+      },
+      "bootstrap_95": [
+        5.850922039861542,
+        17.902343342028892
+      ],
+      "candidate_latency_ns": {
+        "max": 907908,
+        "median": 487012.5,
+        "n": 8,
+        "p50": 446499,
+        "p90": 907908,
+        "p99": 907908
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 9.796875806921605,
+      "method": "eth_feeHistory",
+      "order_statistics_95": [
+        3.3966837653499544,
+        25.341214317408667
+      ],
+      "paired_log_pearson": 0.33875099550387067,
+      "phase": "cold",
+      "ratio_of_medians": 11.999997946664614,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.2975841081267163,
+          "n": 8,
+          "precision_n": 38,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.5791653959139338,
+          "n": 8,
+          "precision_n": 142,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.6077963487578512,
+          "n": 8,
+          "precision_n": 157,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "fee_history",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 10279917,
+        "median": 5844149.0,
+        "n": 8,
+        "p50": 4607838,
+        "p90": 10279917,
+        "p99": 10279917
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1162590,
+              "median": 477802.5,
+              "n": 8,
+              "p50": 433099,
+              "p90": 1162590,
+              "p99": 1162590
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 19117576,
+              "median": 9275581.0,
+              "n": 8,
+              "p50": 9122895,
+              "p90": 19117576,
+              "p99": 19117576
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {},
+      "bootstrap_95": null,
+      "candidate_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "candidate_work": {},
+      "compared": 0,
+      "conformance": {
+        "different": 0,
+        "equal": 0,
+        "skipped": 8,
+        "unavailable": 0
+      },
+      "eligible": 0,
+      "endpoint": "E2",
+      "full_run_target": null,
+      "median_of_ratios": null,
+      "method": "eth_gasPrice",
+      "order_statistics_95": null,
+      "paired_log_pearson": null,
+      "phase": "cold",
+      "ratio_of_medians": null,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "paired": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "upstream": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        }
+      },
+      "scenario": "gas_price",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1349889,
+              "median": 529947.5,
+              "n": 8,
+              "p50": 523078,
+              "p90": 1349889,
+              "p99": 1349889
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 8392675,
+              "median": 4614861.0,
+              "n": 8,
+              "p50": 3796790,
+              "p90": 8392675,
+              "p99": 8392675
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "log_block": 8
+      },
+      "bootstrap_95": [
+        4.517026477315936,
+        16.25464887958988
+      ],
+      "candidate_latency_ns": {
+        "max": 1349889,
+        "median": 529947.5,
+        "n": 8,
+        "p50": 523078,
+        "p90": 1349889,
+        "p99": 1349889
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 5.921466127592442,
+      "method": "eth_getLogs",
+      "order_statistics_95": [
+        2.7316512691043484,
+        18.395154334761568
+      ],
+      "paired_log_pearson": -0.32861586104285934,
+      "phase": "cold",
+      "ratio_of_medians": 8.708147505177399,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.3947820002394011,
+          "n": 8,
+          "precision_n": 66,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.6947438087614062,
+          "n": 8,
+          "precision_n": 205,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.45648200914693937,
+          "n": 8,
+          "precision_n": 89,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "logs",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 8392675,
+        "median": 4614861.0,
+        "n": 8,
+        "p50": 3796790,
+        "p90": 8392675,
+        "p99": 8392675
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 705395,
+              "median": 471834.0,
+              "n": 8,
+              "p50": 423710,
+              "p90": 705395,
+              "p99": 705395
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 21728929,
+              "median": 8750434.5,
+              "n": 8,
+              "p50": 8109073,
+              "p90": 21728929,
+              "p99": 21728929
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {},
+      "bootstrap_95": null,
+      "candidate_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "candidate_work": {},
+      "compared": 0,
+      "conformance": {
+        "different": 0,
+        "equal": 0,
+        "skipped": 8,
+        "unavailable": 0
+      },
+      "eligible": 0,
+      "endpoint": "E2",
+      "full_run_target": null,
+      "median_of_ratios": null,
+      "method": "eth_maxPriorityFeePerGas",
+      "order_statistics_95": null,
+      "paired_log_pearson": null,
+      "phase": "cold",
+      "ratio_of_medians": null,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "paired": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "upstream": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        }
+      },
+      "scenario": "priority_fee",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 3369508,
+              "median": 747105.5,
+              "n": 8,
+              "p50": 689365,
+              "p90": 3369508,
+              "p99": 3369508
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 8789138,
+              "median": 3876831.0,
+              "n": 8,
+              "p50": 3694266,
+              "p90": 8789138,
+              "p99": 8789138
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "receipt_block": 8
+      },
+      "bootstrap_95": [
+        1.4495752107536979,
+        8.660760113442336
+      ],
+      "candidate_latency_ns": {
+        "max": 3369508,
+        "median": 747105.5,
+        "n": 8,
+        "p50": 689365,
+        "p90": 3369508,
+        "p99": 3369508
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 460,
+      "median_of_ratios": 6.890400783754073,
+      "method": "eth_getTransactionReceipt",
+      "order_statistics_95": [
+        0.6245695217224592,
+        12.685784415200354
+      ],
+      "paired_log_pearson": -0.4758107217834758,
+      "phase": "cold",
+      "ratio_of_medians": 5.189134600133448,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.7808382337600295,
+          "n": 8,
+          "precision_n": 258,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 1.0421640847986076,
+          "n": 8,
+          "precision_n": 460,
+          "tail_floor": 299,
+          "target": 460
+        },
+        "upstream": {
+          "log_sample_sd": 0.41232660722404835,
+          "n": 8,
+          "precision_n": 72,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "receipt",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 8789138,
+        "median": 3876831.0,
+        "n": 8,
+        "p50": 3694266,
+        "p90": 8789138,
+        "p99": 8789138
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 7781194,
+              "median": 3440647.0,
+              "n": 8,
+              "p50": 3227051,
+              "p90": 7781194,
+              "p99": 7781194
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 85056831,
+              "median": 29465772.0,
+              "n": 8,
+              "p50": 28241052,
+              "p90": 85056831,
+              "p99": 85056831
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "history_hash": 8
+      },
+      "bootstrap_95": [
+        5.007651932645053,
+        16.324134488386587
+      ],
+      "candidate_latency_ns": {
+        "max": 7781194,
+        "median": 3440647.0,
+        "n": 8,
+        "p50": 3227051,
+        "p90": 7781194,
+        "p99": 7781194
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 7.587697040379142,
+      "method": "eth_getBlockByHash",
+      "order_statistics_95": [
+        3.97570771272378,
+        45.77429354222602
+      ],
+      "paired_log_pearson": 0.37407455610147883,
+      "phase": "warm",
+      "ratio_of_medians": 8.564020662392858,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.6789053247414015,
+          "n": 8,
+          "precision_n": 195,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.7728775414524205,
+          "n": 8,
+          "precision_n": 253,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.7022061736947334,
+          "n": 8,
+          "precision_n": 209,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "block",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 85056831,
+        "median": 29465772.0,
+        "n": 8,
+        "p50": 28241052,
+        "p90": 85056831,
+        "p99": 85056831
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1043244,
+              "median": 751826.0,
+              "n": 8,
+              "p50": 747505,
+              "p90": 1043244,
+              "p99": 1043244
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 7096408,
+              "median": 3741228.0,
+              "n": 8,
+              "p50": 3403828,
+              "p90": 7096408,
+              "p99": 7096408
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_fee_history": 8
+      },
+      "bootstrap_95": [
+        3.30435827038432,
+        8.174396157885232
+      ],
+      "candidate_latency_ns": {
+        "max": 1043244,
+        "median": 751826.0,
+        "n": 8,
+        "p50": 747505,
+        "p90": 1043244,
+        "p99": 1043244
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 4.6660229007750775,
+      "method": "eth_feeHistory",
+      "order_statistics_95": [
+        1.9111042095617132,
+        9.585465940864209
+      ],
+      "paired_log_pearson": -0.01003724426753926,
+      "phase": "warm",
+      "ratio_of_medians": 4.976188639392626,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.27329325464060406,
+          "n": 8,
+          "precision_n": 32,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.5051512448557147,
+          "n": 8,
+          "precision_n": 108,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.42210521684841873,
+          "n": 8,
+          "precision_n": 76,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "fee_history",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 7096408,
+        "median": 3741228.0,
+        "n": 8,
+        "p50": 3403828,
+        "p90": 7096408,
+        "p99": 7096408
+      },
+      "upstream_work": {},
+      "verdict": "faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1048510,
+              "median": 461889.0,
+              "n": 8,
+              "p50": 458518,
+              "p90": 1048510,
+              "p99": 1048510
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 34258223,
+              "median": 9550370.5,
+              "n": 8,
+              "p50": 8562088,
+              "p90": 34258223,
+              "p99": 34258223
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {},
+      "bootstrap_95": null,
+      "candidate_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "candidate_work": {},
+      "compared": 0,
+      "conformance": {
+        "different": 0,
+        "equal": 0,
+        "skipped": 8,
+        "unavailable": 0
+      },
+      "eligible": 0,
+      "endpoint": "E2",
+      "full_run_target": null,
+      "median_of_ratios": null,
+      "method": "eth_gasPrice",
+      "order_statistics_95": null,
+      "paired_log_pearson": null,
+      "phase": "warm",
+      "ratio_of_medians": null,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "paired": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "upstream": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        }
+      },
+      "scenario": "gas_price",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 1111997,
+              "median": 546104.0,
+              "n": 8,
+              "p50": 544510,
+              "p90": 1111997,
+              "p99": 1111997
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 8222030,
+              "median": 3950122.5,
+              "n": 8,
+              "p50": 3840837,
+              "p90": 8222030,
+              "p99": 8222030
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "log_block": 8
+      },
+      "bootstrap_95": [
+        4.762614131983651,
+        11.05953242364695
+      ],
+      "candidate_latency_ns": {
+        "max": 1111997,
+        "median": 546104.0,
+        "n": 8,
+        "p50": 544510,
+        "p90": 1111997,
+        "p99": 1111997
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 7.4160154378666,
+      "method": "eth_getLogs",
+      "order_statistics_95": [
+        2.731881438310894,
+        13.205862151291987
+      ],
+      "paired_log_pearson": 0.31309382628501803,
+      "phase": "warm",
+      "ratio_of_medians": 7.233278826011163,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.39529276462939184,
+          "n": 8,
+          "precision_n": 67,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.5643693276786893,
+          "n": 8,
+          "precision_n": 135,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.5451588210661701,
+          "n": 8,
+          "precision_n": 126,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "logs",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 8222030,
+        "median": 3950122.5,
+        "n": 8,
+        "p50": 3840837,
+        "p90": 8222030,
+        "p99": 8222030
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 581034,
+              "median": 507153.5,
+              "n": 8,
+              "p50": 477917,
+              "p90": 581034,
+              "p99": 581034
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 16868418,
+              "median": 8697046.0,
+              "n": 8,
+              "p50": 7618234,
+              "p90": 16868418,
+              "p99": 16868418
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {},
+      "bootstrap_95": null,
+      "candidate_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "candidate_work": {},
+      "compared": 0,
+      "conformance": {
+        "different": 0,
+        "equal": 0,
+        "skipped": 8,
+        "unavailable": 0
+      },
+      "eligible": 0,
+      "endpoint": "E2",
+      "full_run_target": null,
+      "median_of_ratios": null,
+      "method": "eth_maxPriorityFeePerGas",
+      "order_statistics_95": null,
+      "paired_log_pearson": null,
+      "phase": "warm",
+      "ratio_of_medians": null,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "paired": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        },
+        "upstream": {
+          "n": 0,
+          "tail_floor": 299,
+          "target": null
+        }
+      },
+      "scenario": "priority_fee",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "median": null,
+        "n": 0
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 3046351,
+              "median": 1026642.0,
+              "n": 8,
+              "p50": 1003367,
+              "p90": 3046351,
+              "p99": 3046351
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 11407141,
+              "median": 4958752.0,
+              "n": 8,
+              "p50": 4322895,
+              "p90": 11407141,
+              "p99": 11407141
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "receipt_block": 8
+      },
+      "bootstrap_95": [
+        3.788455722825977,
+        10.986548768185578
+      ],
+      "candidate_latency_ns": {
+        "max": 3046351,
+        "median": 1026642.0,
+        "n": 8,
+        "p50": 1003367,
+        "p90": 3046351,
+        "p99": 3046351
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "frame_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "messages_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_received": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "payload_sent": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "round_trips": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        },
+        "waves": {
+          "histogram": {
+            "0": 8
+          },
+          "max": 0,
+          "median": 0.0,
+          "n": 8,
+          "p50": 0,
+          "p90": 0,
+          "p99": 0,
+          "total": 0
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E2",
+      "full_run_target": 299,
+      "median_of_ratios": 4.725542256474665,
+      "method": "eth_getTransactionReceipt",
+      "order_statistics_95": [
+        3.5124793564497327,
+        20.359524231416675
+      ],
+      "paired_log_pearson": 0.40421095762784315,
+      "phase": "warm",
+      "ratio_of_medians": 4.830069293872645,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.5645778940877539,
+          "n": 8,
+          "precision_n": 135,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.590251120894009,
+          "n": 8,
+          "precision_n": 148,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.514088509668293,
+          "n": 8,
+          "precision_n": 112,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "receipt",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 11407141,
+        "median": 4958752.0,
+        "n": 8,
+        "p50": 4322895,
+        "p90": 11407141,
+        "p99": 11407141
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 48993736,
+              "median": 41143769.0,
+              "n": 8,
+              "p50": 39996858,
+              "p90": 48993736,
+              "p99": 48993736
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 133108125,
+              "median": 75844026.5,
+              "n": 8,
+              "p50": 49836474,
+              "p90": 133108125,
+              "p99": 133108125
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.9223405911337141,
+        2.9890489647961846
+      ],
+      "candidate_latency_ns": {
+        "max": 48993736,
+        "median": 41143769.0,
+        "n": 8,
+        "p50": 39996858,
+        "p90": 48993736,
+        "p99": 48993736
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "frame_received": {
+          "histogram": {
+            "3824": 1,
+            "3840": 1,
+            "3856": 3,
+            "3904": 1,
+            "3952": 1,
+            "3968": 1
+          },
+          "max": 3968,
+          "median": 3856.0,
+          "n": 8,
+          "p50": 3856,
+          "p90": 3968,
+          "p99": 3968,
+          "total": 31056
+        },
+        "frame_sent": {
+          "histogram": {
+            "144": 8
+          },
+          "max": 144,
+          "median": 144.0,
+          "n": 8,
+          "p50": 144,
+          "p90": 144,
+          "p99": 144,
+          "total": 1152
+        },
+        "messages_sent": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "payload_received": {
+          "histogram": {
+            "3785": 1,
+            "3787": 1,
+            "3796": 3,
+            "3847": 1,
+            "3883": 1,
+            "3911": 1
+          },
+          "max": 3911,
+          "median": 3796.0,
+          "n": 8,
+          "p50": 3796,
+          "p90": 3911,
+          "p99": 3911,
+          "total": 30601
+        },
+        "payload_sent": {
+          "histogram": {
+            "103": 8
+          },
+          "max": 103,
+          "median": 103.0,
+          "n": 8,
+          "p50": 103,
+          "p90": 103,
+          "p99": 103,
+          "total": 824
+        },
+        "round_trips": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "waves": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 1.744904302773509,
+      "method": "eth_getBalance",
+      "order_statistics_95": [
+        0.807134328358209,
+        3.373254884306701
+      ],
+      "paired_log_pearson": 0.2483090238773293,
+      "phase": "cold",
+      "ratio_of_medians": 1.8433903442341415,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.11216653917786767,
+          "n": 8,
+          "precision_n": 6,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.5804499762783204,
+          "n": 8,
+          "precision_n": 143,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.5980419096983903,
+          "n": 8,
+          "precision_n": 152,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "balance",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 133108125,
+        "median": 75844026.5,
+        "n": 8,
+        "p50": 49836474,
+        "p90": 133108125,
+        "p99": 133108125
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 94552845,
+              "median": 81427880.0,
+              "n": 8,
+              "p50": 81122244,
+              "p90": 94552845,
+              "p99": 94552845
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 88576579,
+              "median": 71790556.5,
+              "n": 8,
+              "p50": 65761878,
+              "p90": 88576579,
+              "p99": 88576579
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.6966443536848597,
+        1.1957404064428547
+      ],
+      "candidate_latency_ns": {
+        "max": 94552845,
+        "median": 81427880.0,
+        "n": 8,
+        "p50": 81122244,
+        "p90": 94552845,
+        "p99": 94552845
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "frame_received": {
+          "histogram": {
+            "4496": 7,
+            "8096": 1
+          },
+          "max": 8096,
+          "median": 4496.0,
+          "n": 8,
+          "p50": 4496,
+          "p90": 8096,
+          "p99": 8096,
+          "total": 39568
+        },
+        "frame_sent": {
+          "histogram": {
+            "240": 8
+          },
+          "max": 240,
+          "median": 240.0,
+          "n": 8,
+          "p50": 240,
+          "p90": 240,
+          "p99": 240,
+          "total": 1920
+        },
+        "messages_sent": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "payload_received": {
+          "histogram": {
+            "4376": 7,
+            "11123": 1
+          },
+          "max": 11123,
+          "median": 4376.0,
+          "n": 8,
+          "p50": 4376,
+          "p90": 11123,
+          "p99": 11123,
+          "total": 41755
+        },
+        "payload_sent": {
+          "histogram": {
+            "143": 8
+          },
+          "max": 143,
+          "median": 143.0,
+          "n": 8,
+          "p50": 143,
+          "p90": 143,
+          "p99": 143,
+          "total": 1144
+        },
+        "round_trips": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "waves": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 0.9316972684758287,
+      "method": "eth_getCode",
+      "order_statistics_95": [
+        0.5816767121073935,
+        1.3544814095244344
+      ],
+      "paired_log_pearson": 0.13406787610788473,
+      "phase": "cold",
+      "ratio_of_medians": 0.8816458994143038,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.22016969131161973,
+          "n": 8,
+          "precision_n": 21,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.2716685506633504,
+          "n": 8,
+          "precision_n": 32,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.19138306539450023,
+          "n": 8,
+          "precision_n": 16,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "code",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 88576579,
+        "median": 71790556.5,
+        "n": 8,
+        "p50": 65761878,
+        "p90": 88576579,
+        "p99": 88576579
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 45335503,
+              "median": 41136413.0,
+              "n": 8,
+              "p50": 40386907,
+              "p90": 45335503,
+              "p99": 45335503
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 127373279,
+              "median": 44759589.5,
+              "n": 8,
+              "p50": 43099716,
+              "p90": 127373279,
+              "p99": 127373279
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.7918814531448066,
+        1.5611245754534324
+      ],
+      "candidate_latency_ns": {
+        "max": 45335503,
+        "median": 41136413.0,
+        "n": 8,
+        "p50": 40386907,
+        "p90": 45335503,
+        "p99": 45335503
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "frame_received": {
+          "histogram": {
+            "7600": 1,
+            "7616": 1,
+            "7680": 1,
+            "7744": 1,
+            "7776": 1,
+            "7824": 1,
+            "7872": 1,
+            "7888": 1
+          },
+          "max": 7888,
+          "median": 7760.0,
+          "n": 8,
+          "p50": 7744,
+          "p90": 7888,
+          "p99": 7888,
+          "total": 62000
+        },
+        "frame_sent": {
+          "histogram": {
+            "288": 8
+          },
+          "max": 288,
+          "median": 288.0,
+          "n": 8,
+          "p50": 288,
+          "p90": 288,
+          "p99": 288,
+          "total": 2304
+        },
+        "messages_sent": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "payload_received": {
+          "histogram": {
+            "7485": 1,
+            "7513": 1,
+            "7568": 1,
+            "7615": 1,
+            "7664": 1,
+            "7694": 1,
+            "7761": 1,
+            "7764": 1
+          },
+          "max": 7764,
+          "median": 7639.5,
+          "n": 8,
+          "p50": 7615,
+          "p90": 7764,
+          "p99": 7764,
+          "total": 61064
+        },
+        "payload_sent": {
+          "histogram": {
+            "206": 8
+          },
+          "max": 206,
+          "median": 206.0,
+          "n": 8,
+          "p50": 206,
+          "p90": 206,
+          "p99": 206,
+          "total": 1648
+        },
+        "round_trips": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "waves": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 1.1373693514513459,
+      "method": "eth_estimateGas",
+      "order_statistics_95": [
+        0.7354060438049529,
+        3.1538260407017553
+      ],
+      "paired_log_pearson": -0.2596102904557288,
+      "phase": "cold",
+      "ratio_of_medians": 1.0880771130919946,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.14852454275043886,
+          "n": 8,
+          "precision_n": 10,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.48668371742476363,
+          "n": 8,
+          "precision_n": 101,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.42650951567040457,
+          "n": 8,
+          "precision_n": 77,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "estimate_transfer",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 127373279,
+        "median": 44759589.5,
+        "n": 8,
+        "p50": 43099716,
+        "p90": 127373279,
+        "p99": 127373279
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 61405718,
+              "median": 41701703.5,
+              "n": 8,
+              "p50": 40562598,
+              "p90": 61405718,
+              "p99": 61405718
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 116738899,
+              "median": 40148089.0,
+              "n": 8,
+              "p50": 37273763,
+              "p90": 116738899,
+              "p99": 116738899
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.6719837168345988,
+        1.3120917296046626
+      ],
+      "candidate_latency_ns": {
+        "max": 61405718,
+        "median": 41701703.5,
+        "n": 8,
+        "p50": 40562598,
+        "p90": 61405718,
+        "p99": 61405718
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "frame_received": {
+          "histogram": {
+            "3936": 8
+          },
+          "max": 3936,
+          "median": 3936.0,
+          "n": 8,
+          "p50": 3936,
+          "p90": 3936,
+          "p99": 3936,
+          "total": 31488
+        },
+        "frame_sent": {
+          "histogram": {
+            "144": 8
+          },
+          "max": 144,
+          "median": 144.0,
+          "n": 8,
+          "p50": 144,
+          "p90": 144,
+          "p99": 144,
+          "total": 1152
+        },
+        "messages_sent": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "payload_received": {
+          "histogram": {
+            "3881": 8
+          },
+          "max": 3881,
+          "median": 3881.0,
+          "n": 8,
+          "p50": 3881,
+          "p90": 3881,
+          "p99": 3881,
+          "total": 31048
+        },
+        "payload_sent": {
+          "histogram": {
+            "103": 8
+          },
+          "max": 103,
+          "median": 103.0,
+          "n": 8,
+          "p50": 103,
+          "p90": 103,
+          "p99": 103,
+          "total": 824
+        },
+        "round_trips": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        },
+        "waves": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 0.9570998821772365,
+      "method": "eth_getTransactionCount",
+      "order_statistics_95": [
+        0.5473014993717789,
+        2.5617138013797267
+      ],
+      "paired_log_pearson": 0.021066053479245755,
+      "phase": "cold",
+      "ratio_of_medians": 0.9627445794870226,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.1650187694553714,
+          "n": 8,
+          "precision_n": 12,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.518593522968369,
+          "n": 8,
+          "precision_n": 114,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.49512671109777084,
+          "n": 8,
+          "precision_n": 104,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "nonce",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 116738899,
+        "median": 40148089.0,
+        "n": 8,
+        "p50": 37273763,
+        "p90": 116738899,
+        "p99": 116738899
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 433281118,
+              "median": 286750964.5,
+              "n": 8,
+              "p50": 285535462,
+              "p90": 433281118,
+              "p99": 433281118
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 630625195,
+              "median": 376142471.5,
+              "n": 8,
+              "p50": 374446238,
+              "p90": 630625195,
+              "p99": 630625195
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        1.1684907955600863,
+        2.1144434539693377
+      ],
+      "candidate_latency_ns": {
+        "max": 433281118,
+        "median": 286750964.5,
+        "n": 8,
+        "p50": 285535462,
+        "p90": 433281118,
+        "p99": 433281118
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "7": 8
+          },
+          "max": 7,
+          "median": 7.0,
+          "n": 8,
+          "p50": 7,
+          "p90": 7,
+          "p99": 7,
+          "total": 56
+        },
+        "frame_received": {
+          "histogram": {
+            "25808": 1,
+            "25840": 1,
+            "25952": 1,
+            "26144": 1,
+            "26176": 1,
+            "26224": 1,
+            "26448": 1,
+            "26544": 1
+          },
+          "max": 26544,
+          "median": 26160.0,
+          "n": 8,
+          "p50": 26144,
+          "p90": 26544,
+          "p99": 26544,
+          "total": 209136
+        },
+        "frame_sent": {
+          "histogram": {
+            "1008": 8
+          },
+          "max": 1008,
+          "median": 1008.0,
+          "n": 8,
+          "p50": 1008,
+          "p90": 1008,
+          "p99": 1008,
+          "total": 8064
+        },
+        "messages_sent": {
+          "histogram": {
+            "7": 8
+          },
+          "max": 7,
+          "median": 7.0,
+          "n": 8,
+          "p50": 7,
+          "p90": 7,
+          "p99": 7,
+          "total": 56
+        },
+        "payload_received": {
+          "histogram": {
+            "46170": 1,
+            "46213": 1,
+            "46310": 1,
+            "46446": 1,
+            "46469": 1,
+            "46524": 1,
+            "46793": 1,
+            "46834": 1
+          },
+          "max": 46834,
+          "median": 46457.5,
+          "n": 8,
+          "p50": 46446,
+          "p90": 46834,
+          "p99": 46834,
+          "total": 371759
+        },
+        "payload_sent": {
+          "histogram": {
+            "663": 8
+          },
+          "max": 663,
+          "median": 663.0,
+          "n": 8,
+          "p50": 663,
+          "p90": 663,
+          "p99": 663,
+          "total": 5304
+        },
+        "round_trips": {
+          "histogram": {
+            "7": 8
+          },
+          "max": 7,
+          "median": 7.0,
+          "n": 8,
+          "p50": 7,
+          "p90": 7,
+          "p99": 7,
+          "total": 56
+        },
+        "waves": {
+          "histogram": {
+            "7": 8
+          },
+          "max": 7,
+          "median": 7.0,
+          "n": 8,
+          "p50": 7,
+          "p90": 7,
+          "p99": 7,
+          "total": 56
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 1.3346409252751772,
+      "method": "eth_call",
+      "order_statistics_95": [
+        0.8002319450618534,
+        3.1739438728621026
+      ],
+      "paired_log_pearson": -0.4275351924139855,
+      "phase": "cold",
+      "ratio_of_medians": 1.3117391676637238,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.21002516997904805,
+          "n": 8,
+          "precision_n": 19,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.4608520787206403,
+          "n": 8,
+          "precision_n": 90,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.33013169477600957,
+          "n": 8,
+          "precision_n": 47,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "router_quote",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 630625195,
+        "median": 376142471.5,
+        "n": 8,
+        "p50": 374446238,
+        "p90": 630625195,
+        "p99": 630625195
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 45407851,
+              "median": 37437500.0,
+              "n": 8,
+              "p50": 36968459,
+              "p90": 45407851,
+              "p99": 45407851
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 217260270,
+              "median": 144777730.5,
+              "n": 8,
+              "p50": 144228952,
+              "p90": 217260270,
+              "p99": 217260270
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        3.1301423507315698,
+        4.804245655386969
+      ],
+      "candidate_latency_ns": {
+        "max": 45407851,
+        "median": 37437500.0,
+        "n": 8,
+        "p50": 36968459,
+        "p90": 45407851,
+        "p99": 45407851
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "frame_received": {
+          "histogram": {
+            "4464": 3,
+            "5392": 1,
+            "5440": 1,
+            "6160": 3
+          },
+          "max": 6160,
+          "median": 5416.0,
+          "n": 8,
+          "p50": 5392,
+          "p90": 6160,
+          "p99": 6160,
+          "total": 42704
+        },
+        "frame_sent": {
+          "histogram": {
+            "320": 8
+          },
+          "max": 320,
+          "median": 320.0,
+          "n": 8,
+          "p50": 320,
+          "p90": 320,
+          "p99": 320,
+          "total": 2560
+        },
+        "messages_sent": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "payload_received": {
+          "histogram": {
+            "4401": 3,
+            "5268": 1,
+            "5342": 1,
+            "6037": 3
+          },
+          "max": 6037,
+          "median": 5305.0,
+          "n": 8,
+          "p50": 5268,
+          "p90": 6037,
+          "p99": 6037,
+          "total": 41924
+        },
+        "payload_sent": {
+          "histogram": {
+            "240": 8
+          },
+          "max": 240,
+          "median": 240.0,
+          "n": 8,
+          "p50": 240,
+          "p90": 240,
+          "p99": 240,
+          "total": 1920
+        },
+        "round_trips": {
+          "histogram": {
+            "2": 8
+          },
+          "max": 2,
+          "median": 2.0,
+          "n": 8,
+          "p50": 2,
+          "p90": 2,
+          "p99": 2,
+          "total": 16
+        },
+        "waves": {
+          "histogram": {
+            "1": 8
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 8,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 8
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 4.147932407256858,
+      "method": "eth_getStorageAt",
+      "order_statistics_95": [
+        2.8898575735590826,
+        5.426703561505691
+      ],
+      "paired_log_pearson": 0.569989992835873,
+      "phase": "cold",
+      "ratio_of_medians": 3.8671847879799666,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.21705917080666318,
+          "n": 8,
+          "precision_n": 20,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.20511113033946382,
+          "n": 8,
+          "precision_n": 18,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.22502760331577842,
+          "n": 8,
+          "precision_n": 22,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "storage",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 217260270,
+        "median": 144777730.5,
+        "n": 8,
+        "p50": 144228952,
+        "p90": 217260270,
+        "p99": 217260270
+      },
+      "upstream_work": {},
+      "verdict": "at least 2x faster"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 262772139,
+              "median": 124227109.0,
+              "n": 8,
+              "p50": 120478998,
+              "p90": 262772139,
+              "p99": 262772139
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "response_counters": 8
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 365758205,
+              "median": 162927490.0,
+              "n": 8,
+              "p50": 160645069,
+              "p90": 365758205,
+              "p99": 365758205
+            }
+          },
+          "outcomes": {
+            "ok": 8
+          },
+          "peer_attempts": [],
+          "right_censored": 0,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 8,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 8
+          }
+        }
+      },
+      "block_evidence": {
+        "frozen_anchor": 8
+      },
+      "bootstrap_95": [
+        0.9658815701109806,
+        1.7289305844742073
+      ],
+      "candidate_latency_ns": {
+        "max": 262772139,
+        "median": 124227109.0,
+        "n": 8,
+        "p50": 120478998,
+        "p90": 262772139,
+        "p99": 262772139
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "4": 7,
+            "7": 1
+          },
+          "max": 7,
+          "median": 4.0,
+          "n": 8,
+          "p50": 4,
+          "p90": 7,
+          "p99": 7,
+          "total": 35
+        },
+        "frame_received": {
+          "histogram": {
+            "10480": 1,
+            "11728": 1,
+            "12416": 1,
+            "12992": 3,
+            "13088": 1,
+            "21888": 1
+          },
+          "max": 21888,
+          "median": 12992.0,
+          "n": 8,
+          "p50": 12992,
+          "p90": 21888,
+          "p99": 21888,
+          "total": 108576
+        },
+        "frame_sent": {
+          "histogram": {
+            "560": 7,
+            "976": 1
+          },
+          "max": 976,
+          "median": 560.0,
+          "n": 8,
+          "p50": 560,
+          "p90": 976,
+          "p99": 976,
+          "total": 4896
+        },
+        "messages_sent": {
+          "histogram": {
+            "4": 7,
+            "7": 1
+          },
+          "max": 7,
+          "median": 4.0,
+          "n": 8,
+          "p50": 4,
+          "p90": 7,
+          "p99": 7,
+          "total": 35
+        },
+        "payload_received": {
+          "histogram": {
+            "10705": 1,
+            "13608": 1,
+            "14465": 1,
+            "14601": 3,
+            "18358": 1,
+            "24389": 1
+          },
+          "max": 24389,
+          "median": 14601.0,
+          "n": 8,
+          "p50": 14601,
+          "p90": 24389,
+          "p99": 24389,
+          "total": 125328
+        },
+        "payload_sent": {
+          "histogram": {
+            "383": 7,
+            "663": 1
+          },
+          "max": 663,
+          "median": 383.0,
+          "n": 8,
+          "p50": 383,
+          "p90": 663,
+          "p99": 663,
+          "total": 3344
+        },
+        "round_trips": {
+          "histogram": {
+            "4": 7,
+            "7": 1
+          },
+          "max": 7,
+          "median": 4.0,
+          "n": 8,
+          "p50": 4,
+          "p90": 7,
+          "p99": 7,
+          "total": 35
+        },
+        "waves": {
+          "histogram": {
+            "3": 7,
+            "6": 1
+          },
+          "max": 6,
+          "median": 3.0,
+          "n": 8,
+          "p50": 3,
+          "p90": 6,
+          "p99": 6,
+          "total": 27
+        }
+      },
+      "compared": 8,
+      "conformance": {
+        "different": 0,
+        "equal": 8,
+        "skipped": 0,
+        "unavailable": 0
+      },
+      "eligible": 8,
+      "endpoint": "E3",
+      "full_run_target": 299,
+      "median_of_ratios": 1.2643094121500524,
+      "method": "eth_call",
+      "order_statistics_95": [
+        0.9309865969068523,
+        2.1406519019190022
+      ],
+      "paired_log_pearson": 0.749427583217088,
+      "phase": "cold",
+      "ratio_of_medians": 1.3115292733730124,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.32496110971767045,
+          "n": 8,
+          "precision_n": 45,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.25734411934447493,
+          "n": 8,
+          "precision_n": 29,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.3847278821118332,
+          "n": 8,
+          "precision_n": 63,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "token_balance",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 365758205,
+        "median": 162927490.0,
+        "n": 8,
+        "p50": 160645069,
+        "p90": 365758205,
+        "p99": 365758205
+      },
+      "upstream_work": {},
+      "verdict": "no difference shown"
+    },
+    {
+      "arms": {
+        "candidate": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 42774609,
+              "median": 35761711.5,
+              "n": 6,
+              "p50": 35705201,
+              "p90": 42774609,
+              "p99": 42774609
+            }
+          },
+          "outcomes": {
+            "ok": 6,
+            "stopped": 2
+          },
+          "peer_attempts": [],
+          "right_censored": 2,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 6,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing": 2,
+            "response_counters": 6
+          }
+        },
+        "upstream": {
+          "latency_ns_by_outcome": {
+            "ok": {
+              "max": 122199699,
+              "median": 119452578.5,
+              "n": 6,
+              "p50": 119125760,
+              "p90": 122199699,
+              "p99": 122199699
+            }
+          },
+          "outcomes": {
+            "ok": 6,
+            "stopped": 2
+          },
+          "peer_attempts": [],
+          "right_censored": 2,
+          "rpc_error_classes": {},
+          "scheduled": 8,
+          "started": 6,
+          "trace_by_outcome": {},
+          "trace_coverage": {
+            "missing_or_ambiguous": 6,
+            "unobserved": 2
+          }
+        }
+      },
+      "block_evidence": {
+        "canonical_block_hash": 6
+      },
+      "bootstrap_95": [
+        2.082393834239139,
+        3.481664016584512
+      ],
+      "candidate_latency_ns": {
+        "max": 42774609,
+        "median": 35761711.5,
+        "n": 6,
+        "p50": 35705201,
+        "p90": 42774609,
+        "p99": 42774609
+      },
+      "candidate_work": {
+        "exchanges": {
+          "histogram": {
+            "1": 6
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 6,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 6
+        },
+        "frame_received": {
+          "histogram": {
+            "3824": 1,
+            "3840": 1,
+            "3856": 3,
+            "3968": 1
+          },
+          "max": 3968,
+          "median": 3856.0,
+          "n": 6,
+          "p50": 3856,
+          "p90": 3968,
+          "p99": 3968,
+          "total": 23200
+        },
+        "frame_sent": {
+          "histogram": {
+            "144": 6
+          },
+          "max": 144,
+          "median": 144.0,
+          "n": 6,
+          "p50": 144,
+          "p90": 144,
+          "p99": 144,
+          "total": 864
+        },
+        "messages_sent": {
+          "histogram": {
+            "1": 6
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 6,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 6
+        },
+        "payload_received": {
+          "histogram": {
+            "3785": 1,
+            "3787": 1,
+            "3796": 3,
+            "3911": 1
+          },
+          "max": 3911,
+          "median": 3796.0,
+          "n": 6,
+          "p50": 3796,
+          "p90": 3911,
+          "p99": 3911,
+          "total": 22871
+        },
+        "payload_sent": {
+          "histogram": {
+            "103": 6
+          },
+          "max": 103,
+          "median": 103.0,
+          "n": 6,
+          "p50": 103,
+          "p90": 103,
+          "p99": 103,
+          "total": 618
+        },
+        "round_trips": {
+          "histogram": {
+            "1": 6
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 6,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 6
+        },
+        "waves": {
+          "histogram": {
+            "1": 6
+          },
+          "max": 1,
+          "median": 1.0,
+          "n": 6,
+          "p50": 1,
+          "p90": 1,
+          "p99": 1,
+          "total": 6
+        }
+      },
+      "compared": 6,
+      "conformance": {
+        "different": 0,
+        "equal": 6,
+        "skipped": 0,
+        "unavailable": 2
+      },
+      "eligible": 6,
+      "endpoint": "E4",
+      "full_run_target": 299,
+      "median_of_ratios": 2.9971671929060992,
+      "method": "eth_getBalance",
+      "order_statistics_95": [
+        1.4754199663262786,
+        3.5764579223713553
+      ],
+      "paired_log_pearson": 0.270081674634642,
+      "phase": "head_change",
+      "ratio_of_medians": 3.3402366243013843,
+      "registered_target": null,
+      "sample_size": {
+        "candidate": {
+          "log_sample_sd": 0.07953412726644069,
+          "n": 6,
+          "precision_n": 3,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "paired": {
+          "log_sample_sd": 0.3242970962451798,
+          "n": 6,
+          "precision_n": 45,
+          "tail_floor": 299,
+          "target": 299
+        },
+        "upstream": {
+          "log_sample_sd": 0.33660663772645566,
+          "n": 6,
+          "precision_n": 48,
+          "tail_floor": 299,
+          "target": 299
+        }
+      },
+      "scenario": "balance",
+      "scheduled": 8,
+      "tail_floor": 299,
+      "unsampled": 0,
+      "upstream_latency_ns": {
+        "max": 122199699,
+        "median": 119452578.5,
+        "n": 6,
+        "p50": 119125760,
+        "p90": 122199699,
+        "p99": 122199699
+      },
+      "upstream_work": {},
+      "verdict": "faster"
+    }
+  ]
+}

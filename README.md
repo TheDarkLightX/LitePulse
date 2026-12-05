@@ -31,8 +31,8 @@ Two things live in this repository:
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
 2. **A Rust implementation in `crates/` is in testing before its first release.** The aim is the same
    service, with the same answers and the same verification, in a much smaller and faster program, measured
-   against the Go service on one machine with the same peers. **No speed claim is made yet:** the comparison
-   runs under a rule fixed before the runs, and its numbers will appear here with the method and the raw data.
+   against the Go service on one machine with the same peers. **Measured on 4 December 2026, it was faster in
+   10 of 23 request types, up to 12×, with identical answers;** see [Speed](#speed).
    The Rust service follows the head named by the consensus client, finds and checks its own peers, and answers
    from data it has checked: balances, nonces, storage, code, contract calls and gas estimates at recent
    blocks, and block, transaction, receipt, log and fee queries. It checks a transaction you submit against the
@@ -48,8 +48,33 @@ Two things live in this repository:
 | [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
 | [`litepulse-netprobe`](crates/litepulse-netprobe), [`litepulse-exec-probe`](crates/litepulse-exec-probe), [`litepulse-cache-probe`](crates/litepulse-cache-probe), [`litepulse-serve-probe`](crates/litepulse-serve-probe) | Measurement probes behind the design choices: request shapes against live peers, EVM execution compared with the Go implementation, cache layouts, and HTTP serving. |
 
-Comparisons with the Go service will be published here, with the method and the raw data, once the paired
-comparison is complete.
+### Speed
+
+The Rust service answered faster than the Go service in 10 of the 23 request types with data, and at least twice as
+fast in 7 of them. All 182 answers that could be compared were identical. This was measured on 4 December 2026 at
+commit `b18b238`, with both services on the same CPU core and the same 13 PulseChain mainnet peers. Times are medians:
+
+| Request | Go | Rust | Rust is |
+|---|---:|---:|---|
+| `eth_feeHistory`, cold | 5.8 ms | 0.49 ms | 12× faster |
+| `eth_getLogs`, cold | 4.6 ms | 0.53 ms | 8.7× faster |
+| `eth_getBlockByHash`, warm | 29 ms | 3.4 ms | 8.6× faster |
+| `eth_getLogs`, warm | 4.0 ms | 0.55 ms | 7.2× faster |
+| `eth_getBlockByHash`, cold | 32 ms | 5.3 ms | 6.0× faster |
+| `eth_feeHistory`, warm | 3.7 ms | 0.75 ms | 5.0× faster |
+| `eth_getTransactionReceipt`, warm | 5.0 ms | 1.0 ms | 4.8× faster |
+| `eth_getStorageAt`, first read | 145 ms | 37 ms | 3.9× faster |
+| `eth_getBalance` again, right after a new block | 119 ms | 36 ms | 3.3× faster |
+| `eth_getStorageAt`, warm | 1.3 ms | 0.59 ms | 2.2× faster |
+
+In the other 13 types, the rule fixed before the runs showed no difference:
+- **Six warm reads:** the Rust median was 36% to 52% of the Go median, but eight pairs were too few to show it.
+- **A cold receipt query:** no difference shown.
+- **Six first reads** (balance, code, nonce, gas estimate and two contract calls) were close. In one, a first
+  `eth_getCode`, the Rust median was slower: 81 ms against 72 ms.
+
+Later commits were not re-measured. The full table, the method, the data and the command that reproduces the report
+are in [bench/results/2026-12-04](bench/results/2026-12-04/README.md).
 
 ## Building and testing the Rust crates
 
