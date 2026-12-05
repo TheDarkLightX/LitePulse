@@ -27,8 +27,9 @@ set -eu
 
 LITEPULSE_VERSION=${LITEPULSE_VERSION:-v0.1.0}
 REPOSITORY=https://github.com/TheDarkLightX/LitePulse
-# lighthouse-pulse v2.5.1, the version the Compose stack runs. The checksums
-# were taken from the release's portable archives, downloaded on 2026-12-05.
+# lighthouse-pulse v2.5.1, the version the Compose stack runs. The release
+# publishes no checksums (its four asset links name only the programs), so
+# these are the SHA-256 of its portable archives as downloaded on 2026-12-05.
 LIGHTHOUSE_VERSION=v2.5.1
 LIGHTHOUSE_BASE=https://gitlab.com/pulsechaincom/lighthouse-pulse/-/jobs/13717573284/artifacts/raw/bin
 LIGHTHOUSE_SHA256_X86_64=687ac0ff9fa690bdea470693013d86855ccba96ad0fe71bde86730faa05afb9b
@@ -133,7 +134,7 @@ else
   echo "Downloading LitePulse $LITEPULSE_VERSION"
   release=$REPOSITORY/releases/download/$LITEPULSE_VERSION
   fetch "$release/$archive" "$work/$archive" \
-    || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it)"
+    || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it), or build from source (QUICKSTART.md)"
   fetch "$release/$archive.sha256" "$work/$archive.sha256" \
     || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
 fi
