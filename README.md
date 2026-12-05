@@ -267,11 +267,19 @@ fails rather than fetching anything. Builds work offline and can't receive
 a substituted dependency. The vendored code is the code under review, so
 changes to it show up in diffs like any other source.
 
-To change dependencies (or after pulling a newer `go-pulse/` next to this
-repository), refresh the folder on a machine with network access and commit
-the result:
+The go-pulse packages come from go-pulse commit
+`60db0c8ad721b778c4ddfd0d72c0e675f1bb472a` (the head of
+[go-pulse](https://gitlab.com/pulsechaincom/go-pulse)'s master: release
+v3.3.0 plus two CI-only commits). Each vendored go-pulse file equals that
+commit's file byte for byte.
+
+To change dependencies (or to move to a newer go-pulse), refresh the folder
+on a machine with network access and commit the result. From the repository
+root:
 
 ```bash
+git clone https://gitlab.com/pulsechaincom/go-pulse.git   # beside pulselite/; not committed
+git -C go-pulse checkout 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
 cd pulselite
 go mod tidy && go mod vendor && go mod verify   # verify checks every module against go.sum
 ```
