@@ -11,11 +11,12 @@ use std::{
 use litepulse_wire::{
     messages::{self, BlockOrigin, Eth, Hash},
     rlp::ListItem,
+    session::{EthVersion, MAX_OUTBOUND, RANGE_TIMEOUT},
 };
 
 use crate::{
     head::{BEACON_DEADLINE, Beacon, BlockSelector, HeadClaim, Header, HeaderError, HeaderWindow},
-    peers::{PeerPool, Requester},
+    peers::{PeerPool, PoolError, Requester, SLOT_HOLD, WaveCounts},
     runtime::Shutdown,
     status::Acceptance,
 };
@@ -26,6 +27,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const PASS_BUDGET: Duration = Duration::from_secs(120);
 // Maximum headers in one exchange, matching the Go backfill in follow/follower.go.
 const HEADER_BATCH: u64 = 512;
+// The range is optional. Reserve one slot wait and one ETH exchange for it before
+// returning to the ordinary single-header path.
+pub(crate) const HEAD_RANGE_BUDGET: Duration = SLOT_HOLD.saturating_add(RANGE_TIMEOUT);
+const HEAD_RANGE_ATTEMPTS: usize = 1;
 // A single queued wake suffices. Each wake reads the current head again.
 const EVENT_QUEUE: usize = 1;
 // ETH/68 and ETH/69 assign BlockHeaders code 0x04.
@@ -128,24 +133,40 @@ impl Follower {
     }
 
     fn adopt_head(&self, claim: &HeadClaim, until: Instant) -> Result<(), Box<dyn Error>> {
+        self.adopt_head_with(claim, until, |request, until| {
+            self.fetch(request, Requester::Follower, until, |headers| {
+                self.adopt_fetched_head(claim, headers)
+            })
+        })
+    }
+
+    fn adopt_head_with(
+        &self,
+        claim: &HeadClaim,
+        until: Instant,
+        mut fetch: impl FnMut(&Eth<'_>, Instant) -> Result<Arc<Header>, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         let (old, amount) = self.head_adoption(claim)?;
-        let header = if amount == 1
-            && let Some(cached) = self.cached(claim.hash())?
-        {
+        let range = if amount > 1 {
+            let range_until = deadline(HEAD_RANGE_BUDGET)?.min(until);
+            match fetch(&header_request(claim.hash(), amount), range_until) {
+                Ok(head) => Some(head),
+                Err(error) if range_unavailable(error.as_ref()) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let header = if let Some(head) = range {
+            head
+        } else if let Some(cached) = self.cached(claim.hash())? {
             self.window
                 .write()
                 .map_err(|_| poisoned())?
                 .observe_head(claim, cached.wire())?
         } else {
-            // One exchange gets the head and the skipped headers. Every answer at
-            // `latest` depends on it, so it waits ahead of callers.
-            self.fetch(
-                claim.hash(),
-                amount,
-                Requester::Follower,
-                until,
-                |headers| self.adopt_fetched_head(claim, headers),
-            )?
+            // Leave any gap to background backfill after this checked head is adopted.
+            fetch(&header_request(claim.hash(), 1), until)?
         };
         if old != Some(header.hash()) {
             self.window
@@ -215,8 +236,7 @@ impl Follower {
         };
         // Older headers give way to callers' reads, and the next pass asks again.
         self.fetch(
-            child.parent_hash(),
-            amount,
+            &header_request(child.parent_hash(), amount),
             Requester::Background,
             until,
             |headers| {
@@ -233,43 +253,74 @@ impl Follower {
 
     fn fetch<T>(
         &self,
-        origin: Hash,
-        amount: u64,
+        request: &Eth<'_>,
         requester: Requester,
         until: Instant,
         mut accept: impl FnMut(&[ListItem<'_>]) -> Result<T, FetchError>,
     ) -> Result<T, Box<dyn Error>> {
-        // The peer pool allows one in-flight exchange per session and closes
-        // an unfinished exchange before trying that session again.
-        let request = Eth::GetBlockHeaders {
-            id: 0,
-            origin: BlockOrigin::Hash(origin),
-            amount,
-            skip: 0,
-            reverse: true,
+        let Eth::GetBlockHeaders { amount, .. } = *request else {
+            return Err(Box::new(PoolError::<FetchError>::InvalidRequest));
         };
-        Ok(self
-            .peers
-            .eth(&request, requester, until, |version, bytes| {
-                let Eth::BlockHeaders { headers, .. } =
-                    Eth::decode(version.number(), BLOCK_HEADERS, bytes)
-                        .map_err(FetchError::Codec)?
-                else {
-                    return Err(FetchError::Count);
-                };
-                let count = u64::try_from(headers.len()).map_err(|_| FetchError::Count)?;
-                if count == 0 || count > amount {
-                    return Err(FetchError::Count);
-                }
-                match accept(&headers) {
-                    // A checked response can exceed the local retention budget.
-                    // Keep the peer session available for other requests.
-                    Err(error @ FetchError::Header(HeaderError::Capacity)) => Ok(Err(error)),
-                    Ok(value) => Ok(Ok(value)),
-                    Err(error) => Err(error),
-                }
-            })??)
+        let complete = requester == Requester::Follower && amount > 1;
+        let attempts = if complete {
+            HEAD_RANGE_ATTEMPTS
+        } else {
+            MAX_OUTBOUND
+        };
+        Ok(self.peers.eth_checked(
+            request,
+            requester,
+            until,
+            attempts,
+            &mut WaveCounts::default(),
+            |version, bytes| header_reply(version, bytes, amount, complete, &mut accept),
+        )??)
     }
+}
+
+fn header_request(origin: Hash, amount: u64) -> Eth<'static> {
+    Eth::GetBlockHeaders {
+        id: 0,
+        origin: BlockOrigin::Hash(origin),
+        amount,
+        skip: 0,
+        reverse: true,
+    }
+}
+
+fn header_reply<T>(
+    version: EthVersion,
+    bytes: &[u8],
+    amount: u64,
+    complete: bool,
+    accept: impl FnOnce(&[ListItem<'_>]) -> Result<T, FetchError>,
+) -> Result<Option<Result<T, FetchError>>, FetchError> {
+    let Eth::BlockHeaders { headers, .. } =
+        Eth::decode(version.number(), BLOCK_HEADERS, bytes).map_err(FetchError::Codec)?
+    else {
+        return Err(FetchError::Count);
+    };
+    let count = u64::try_from(headers.len()).map_err(|_| FetchError::Count)?;
+    if count > amount {
+        return Err(FetchError::Count);
+    }
+    if count == 0 || (complete && count < amount) {
+        return Ok(None);
+    }
+    match accept(&headers) {
+        // A checked response can exceed the local retention budget.
+        // Keep the peer session available for other requests.
+        Err(error @ FetchError::Header(HeaderError::Capacity)) => Ok(Some(Err(error))),
+        Ok(value) => Ok(Some(Ok(value))),
+        Err(error) => Err(error),
+    }
+}
+
+fn range_unavailable(error: &(dyn Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<PoolError<FetchError>>(),
+        Some(PoolError::Busy | PoolError::InUse | PoolError::Exhausted(_) | PoolError::Deadline(_))
+    )
 }
 
 fn watch_events(beacon: &Beacon, wake: &mpsc::SyncSender<()>, shutdown: Option<&Shutdown>) {
@@ -456,10 +507,17 @@ mod tests {
         // A bad parent must leave the previously linked chain in place.
         let refused = follower.adopt_fetched_head(&jump, &[head, head]);
         let head_after_refusal = latest(&follower).hash();
-        let batch = [head, parent];
-        follower
-            .adopt_fetched_head(&jump, &batch[..usize::try_from(amount).unwrap()])
-            .unwrap();
+        let headers = [head, parent]
+            .into_iter()
+            .take(usize::try_from(amount).unwrap())
+            .collect();
+        let reply = Eth::BlockHeaders { id: 0, headers }.encode();
+        header_reply(EthVersion::V69, &reply, amount, true, |headers| {
+            follower.adopt_fetched_head(&jump, headers)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
         let mut window = follower.window().write().unwrap();
         let linked = window.resolve_state(BlockSelector::Number(skipped.number()));
         *authority = window.take_authority();
@@ -478,6 +536,79 @@ mod tests {
                 .hash(),
             old.hash()
         );
+    }
+
+    #[test]
+    fn an_empty_or_short_range_retries_the_head_and_leaves_the_gap() {
+        use crate::peers::{Attempt, AttemptError};
+
+        let mut authority = fixture_authority();
+        for short in [false, true] {
+            let follower = follower(&mut authority);
+            let old = latest(&follower);
+            let (skipped, _) = fixture_claim(old.hash(), old.number() + 1, [7; 32]);
+            let (jump, wire) = fixture_claim(skipped.hash(), old.number() + 2, [7; 32]);
+            let head = ListItem::decode(&wire).unwrap();
+            let mut requests = Vec::new();
+            let until = Instant::now() + RPC_DEADLINE;
+            let adopted = follower.adopt_head_with(&jump, until, |request, deadline| {
+                let Eth::GetBlockHeaders {
+                    id,
+                    origin,
+                    amount,
+                    skip,
+                    reverse,
+                } = Eth::decode(EthVersion::V69.number(), request.code(), &request.encode())
+                    .unwrap()
+                else {
+                    panic!("expected GetBlockHeaders");
+                };
+                assert!(matches!(origin, BlockOrigin::Hash(hash) if hash == jump.hash()));
+                assert_eq!(skip, 0);
+                assert!(reverse);
+                requests.push(amount);
+                let headers = if amount == 1 {
+                    assert_eq!(latest(&follower).hash(), old.hash());
+                    assert_eq!(deadline, until);
+                    vec![head]
+                } else if short {
+                    vec![head]
+                } else {
+                    Vec::new()
+                };
+                let bytes = Eth::BlockHeaders { id, headers }.encode();
+                let answer =
+                    header_reply(EthVersion::V69, &bytes, amount, amount > 1, |headers| {
+                        follower.adopt_fetched_head(&jump, headers)
+                    })?;
+                // An empty reply or a decoded reply with insufficient data leaves the
+                // exchange as an empty attempt, without giving it a delay sample.
+                if let Some(result) = answer {
+                    return Ok(result?);
+                }
+                Err(Box::new(PoolError::Exhausted(vec![
+                    Attempt::<FetchError> {
+                        endpoint: ([192, 0, 2, 18], 30303).into(),
+                        peer_id: [7; 32],
+                        failure: AttemptError::Empty,
+                    },
+                ])))
+            });
+            let mut window = follower.window().write().unwrap();
+            *authority = window.take_authority();
+            adopted.unwrap();
+            assert_eq!(requests, [2, 1]);
+            assert_eq!(
+                window.resolve(BlockSelector::Latest).unwrap().hash(),
+                jump.hash()
+            );
+            assert_eq!(
+                window.resolve(BlockSelector::Number(skipped.number())),
+                Err(crate::head::ResolveError::NotLinked)
+            );
+            assert_eq!(window.backfill_tip().unwrap().hash(), jump.hash());
+            assert!(window.acceptance().is_some());
+        }
     }
 
     /// The fetch of the header the consensus client names as head waits for the held slot, as

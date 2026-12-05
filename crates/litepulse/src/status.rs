@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     exec::chain_id,
-    follow::Follower,
+    follow::{Follower, HEAD_RANGE_BUDGET},
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
     peers::{PeerStatus, PoolError, Requester, SLOT_HOLD, VerifiedRead, WaveCounts},
@@ -91,11 +91,10 @@ const MAX_HEAD_LAG: u64 = 3;
 /// One execution block per consensus slot: `SECONDS_PER_SLOT: 10` in the `pulsechain` network
 /// configuration built into lighthouse-pulse v2.5.1 (the one with `DEPOSIT_CHAIN_ID: 369`).
 const BLOCK_INTERVAL: Duration = Duration::from_secs(10);
-// A head fetch waits at most one slot hold (peers.rs SLOT_HOLD), then takes one header exchange:
-// 5 + 4 s, under the 30 s in which MAX_HEAD_LAG blocks arrive, so callers' reads cannot hold the
-// head behind by that many blocks.
+// Allow the optional range and one slot hold plus one responsive singleton exchange.
+// Together they take up to 18 s, under the 30 s in which MAX_HEAD_LAG blocks arrive.
 const _: () = assert!(
-    SLOT_HOLD.as_millis() + RANGE_TIMEOUT.as_millis()
+    HEAD_RANGE_BUDGET.as_millis() + SLOT_HOLD.as_millis() + RANGE_TIMEOUT.as_millis()
         < BLOCK_INTERVAL.as_millis() * MAX_HEAD_LAG as u128
 );
 // Idle maintenance holds a slot for at most its share of the status pass budget.

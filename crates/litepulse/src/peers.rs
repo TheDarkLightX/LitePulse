@@ -1187,6 +1187,27 @@ impl PeerPool {
         counts: &mut WaveCounts,
         mut verify: impl FnMut(EthVersion, &[u8]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
+        self.eth_checked(
+            request,
+            requester,
+            deadline,
+            max_attempts,
+            counts,
+            |version, payload| verify(version, payload).map(Some),
+        )
+    }
+
+    /// A checked reply can be insufficient for this request. The pool leaves that peer
+    /// connected and ranks only replies whose data the caller can use.
+    pub(crate) fn eth_checked<T, E>(
+        &self,
+        request: &Eth<'_>,
+        requester: Requester,
+        deadline: Instant,
+        max_attempts: usize,
+        counts: &mut WaveCounts,
+        mut verify: impl FnMut(EthVersion, &[u8]) -> Result<Option<T>, E>,
+    ) -> Result<T, PoolError<E>> {
         if !matches!(
             request,
             Eth::GetBlockHeaders { .. } | Eth::GetBlockBodies { .. } | Eth::GetReceipts { .. }
@@ -1210,7 +1231,9 @@ impl PeerPool {
                 if response.empty {
                     return Err(AttemptError::Empty);
                 }
-                let value = verify(version, &response.payload).map_err(AttemptError::Invalid)?;
+                let value = verify(version, &response.payload)
+                    .map_err(AttemptError::Invalid)?
+                    .ok_or(AttemptError::Empty)?;
                 Ok((value, timing.elapsed))
             },
         )
