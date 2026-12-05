@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Counts the network addresses in some text that are not this host's own.
+"""Counts, per unit, the network addresses in journal entries that are not this host's.
 
-    count-foreign-addresses.py --identity IDENTITY [--own ADDRESS]... [--context FILE] TEXT...
+    count-foreign-addresses.py --identity IDENTITY [--own ADDRESS]... [--note-only UNIT]...
+                               [--context FILE] JOURNAL...
 
-TEXT is any text, such as the output of `litepulse service logs`; a line that
-appears in more than one TEXT counts once. IDENTITY is lighthouse's answer to
-GET /eth/v1/node/identity on this host. The forms counted are the ones the
-Install workflow checks its public log for: IPv4 addresses, /ip4/ and /ip6/
-multiaddresses, enode URLs and ENR records. This host's own are 0.0.0.0,
-127.0.0.1, :: and ::1, each --own ADDRESS (such as the output of
-`hostname -I`), the addresses that IDENTITY lists or its ENR carries, and every
-ENR with IDENTITY's ENR key. An ENR that does not decode counts as another
-host's.
+JOURNAL is `journalctl --output=json` output, such as `litepulse service logs
+--output=json`; an entry that appears in more than one JOURNAL counts once. An
+entry belongs to the unit that logged it (_SYSTEMD_USER_UNIT, else
+_SYSTEMD_UNIT), or else to the unit it is about (USER_UNIT, else UNIT).
+IDENTITY is lighthouse's answer to GET /eth/v1/node/identity on this host.
 
-Prints one line of counts, such as `ipv4=0 multiaddr=0 enode=0 enr=0`, and
-never an address. With --context, it also writes to FILE each line that holds
-another host's address, with every address, ENR, enode, peer ID and long hex
-string replaced by a placeholder and the journal's date and host name removed,
-so that the line says which program logged what without saying where. Exits 0
-when every count is zero, 1 when one is not, and 2 when it cannot read its
-input.
+The forms counted are the ones the Install workflow checks its public log for:
+IPv4 addresses, /ip4/ and /ip6/ multiaddresses, enode URLs and ENR records.
+This host's own are the unspecified and loopback addresses (0.0.0.0,
+127.0.0.0/8, ::, ::1), each --own ADDRESS (such as the output of
+`hostname -I`), the addresses that IDENTITY lists or its ENR carries, and
+every ENR with IDENTITY's ENR key. An ENR that does not decode counts as
+another host's.
+
+Prints one line with, per unit, the counts of other hosts' addresses by form
+and the count of this host's, and never an address. With --context, it also
+writes to FILE each entry that holds another host's address, as its unit and
+its message with every address replaced by its class (such as <IPv4 global>
+or <IPv4 this host>) and every ENR, enode, libp2p peer ID and long hex string
+by a placeholder, so that the line says which program logged what without
+saying where. Exits 1 when a unit not named by --note-only has another host's
+address, 2 when it cannot read its input, and 0 otherwise.
 """
 
 import argparse
@@ -32,11 +38,16 @@ import sys
 # A dotted quad that is not part of a longer dotted or word token, so that
 # "v1.2.3.4" and "1.2.3.4.5" are not read as addresses.
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\w)")
-MULTIADDR = re.compile(r"/ip[46]/([^/\s,;)\]]+)")
+MULTIADDR = re.compile(r"/ip([46])/([^/\s,;)\]]+)")
 # An enode URL: 64 bytes of public key in hex, then the host.
-ENODE = re.compile(r"enode://[0-9a-fA-F]{128}@(\[[^\]\s]*\]|[^:/?\s]+)")
+ENODE = re.compile(r"enode://[0-9a-fA-F]{128}@(\[[^\]\s]*\]|[^:/?\s]+)\S*")
 ENR = re.compile(r"enr:[A-Za-z0-9_-]+")
-UNSPECIFIED_AND_LOOPBACK = {"0.0.0.0", "127.0.0.1", "::", "::1"}
+# A token of hex digits and colons; it is an address when it parses as IPv6.
+IPV6_CANDIDATE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
+# libp2p peer IDs: base58 multihashes of secp256k1 and ed25519 keys.
+PEER_ID = re.compile(r"\b(?:16Uiu2|12D3Koo)[1-9A-HJ-NP-Za-km-z]+")
+LONG_HEX = re.compile(r"\b0x[0-9A-Fa-f]{16,}\b|\b[0-9A-Fa-f]{32,}\b")
+FORMS = ("ipv4", "multiaddr", "enode", "enr")
 
 
 def rlp(data, start=0):
@@ -80,107 +91,165 @@ def enr_pairs(text):
     return {bytes(key): value for key, value in zip(record[2::2], record[3::2])}
 
 
-def address(text):
-    """The normal form of an IP address, or None when TEXT is not one."""
+def parse(text):
+    """The IP address TEXT names, or None."""
     try:
-        return str(ipaddress.ip_address(text.strip("[]")))
+        return ipaddress.ip_address(text.strip("[]"))
     except ValueError:
         return None
 
 
-def own(identity):
-    """This host's addresses and ENR key, from lighthouse's identity answer."""
-    data = identity["data"]
-    addresses = set(UNSPECIFIED_AND_LOOPBACK)
-    for multiaddr in data.get("p2p_addresses", []) + data.get("discovery_addresses", []):
-        for match in MULTIADDR.finditer(multiaddr):
-            if address(match.group(1)):
-                addresses.add(address(match.group(1)))
-    pairs = enr_pairs(data["enr"])
-    for key, kind in ((b"ip", ipaddress.IPv4Address), (b"ip6", ipaddress.IPv6Address)):
-        if key in pairs:
-            addresses.add(str(kind(bytes(pairs[key]))))
-    return addresses, pairs.get(b"secp256k1")
+class Host:
+    """This host's addresses and ENR key."""
 
+    def __init__(self, identity, extra):
+        data = identity["data"]
+        self.addresses = set()
+        for multiaddr in data.get("p2p_addresses", []) + data.get("discovery_addresses", []):
+            for match in MULTIADDR.finditer(multiaddr):
+                self.add(match.group(2))
+        pairs = enr_pairs(data["enr"])
+        for key, kind in ((b"ip", ipaddress.IPv4Address), (b"ip6", ipaddress.IPv6Address)):
+            if key in pairs:
+                self.addresses.add(kind(bytes(pairs[key])))
+        self.key = pairs.get(b"secp256k1")
+        for item in extra:
+            self.add(item)
 
-def foreign(text, addresses, key):
-    """Counts each form's addresses in TEXT that are not this host's."""
-    counts = {"ipv4": 0, "multiaddr": 0, "enode": 0, "enr": 0}
-    for match in IPV4.finditer(text):
-        found = address(match.group(0))
-        counts["ipv4"] += found is not None and found not in addresses
-    for match in MULTIADDR.finditer(text):
-        counts["multiaddr"] += address(match.group(1)) not in addresses
-    for match in ENODE.finditer(text):
-        counts["enode"] += address(match.group(1)) not in addresses
-    for match in ENR.finditer(text):
+    def add(self, text):
+        found = parse(text)
+        if found is not None:
+            self.addresses.add(found)
+
+    def owns(self, text):
+        found = parse(text)
+        return found is not None and (
+            found.is_unspecified or found.is_loopback or found in self.addresses
+        )
+
+    def owns_enr(self, text):
         try:
-            other = key is None or enr_pairs(match.group(0)).get(b"secp256k1") != key
+            return self.key is not None and enr_pairs(text).get(b"secp256k1") == self.key
         except (ValueError, TypeError):
-            other = True
-        counts["enr"] += other
-    return counts
+            return False
+
+    def describe(self, text):
+        """A placeholder naming the class of the address TEXT."""
+        found = parse(text)
+        if found is None:
+            return "<not an address>"
+        kind = f"IPv{found.version}"
+        if self.owns(text):
+            return f"<{kind} this host>"
+        for name in ("multicast", "link_local", "private", "reserved", "global"):
+            if getattr(found, f"is_{name}"):
+                return f"<{kind} {name.replace('_', '-')}>"
+        return f"<{kind} other>"
 
 
-# journalctl's short output starts with the date and the host name.
-JOURNAL_PREFIX = re.compile(r"^[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \S+ ")
-# A token of hex digits and colons; it is redacted when it parses as IPv6.
-IPV6_CANDIDATE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
-REDACTIONS = (
-    (ENR, lambda match: "<ENR>"),
-    (re.compile(r"enode://\S+"), lambda match: "<enode>"),
-    (re.compile(r"/ip([46])/[^/\s,;)\]]+"), lambda match: f"/ip{match.group(1)}/<address>"),
-    # libp2p peer IDs: base58 multihashes of secp256k1 and ed25519 keys.
-    (re.compile(r"\b(?:16Uiu2|12D3Koo)[1-9A-HJ-NP-Za-km-z]+"), lambda match: "<peer-id>"),
-    (re.compile(r"\b0x[0-9A-Fa-f]{16,}\b|\b[0-9A-Fa-f]{32,}\b"), lambda match: "<hex>"),
-    (IPV6_CANDIDATE, lambda match: "<IPv6>" if address(match.group(0)) else match.group(0)),
-    (re.compile(r"\d{1,3}(?:\.\d{1,3}){3}"), lambda match: "<IPv4>"),
-)
+def count(text, host):
+    """Counts the addresses in TEXT: other hosts' by form, and this host's."""
+    other = dict.fromkeys(FORMS, 0)
+    own = 0
+    found = [("ipv4", match.group(0)) for match in IPV4.finditer(text)]
+    found += [("multiaddr", match.group(2)) for match in MULTIADDR.finditer(text)]
+    found += [("enode", match.group(1)) for match in ENODE.finditer(text)]
+    for form, value in found:
+        if form == "ipv4" and parse(value) is None:
+            continue
+        if host.owns(value):
+            own += 1
+        else:
+            other[form] += 1
+    for match in ENR.finditer(text):
+        if host.owns_enr(match.group(0)):
+            own += 1
+        else:
+            other["enr"] += 1
+    return other, own
 
 
-def redact(line):
-    """LINE without the journal prefix and with every address replaced."""
-    line = JOURNAL_PREFIX.sub("", line)
-    for pattern, replace in REDACTIONS:
-        line = pattern.sub(replace, line)
-    return line
+def redact(text, host):
+    """TEXT with every address replaced by its class and every ID by a placeholder."""
+    text = ENR.sub(lambda match: "<ENR this host>" if host.owns_enr(match.group(0)) else "<ENR>", text)
+    text = ENODE.sub(lambda match: f"<enode at {host.describe(match.group(1))[1:-1]}>", text)
+    text = MULTIADDR.sub(lambda match: f"/ip{match.group(1)}/{host.describe(match.group(2))}", text)
+    text = PEER_ID.sub("<peer-id>", text)
+    text = LONG_HEX.sub("<hex>", text)
+    text = IPV6_CANDIDATE.sub(
+        lambda match: host.describe(match.group(0)) if parse(match.group(0)) else match.group(0), text
+    )
+    return IPV4.sub(lambda match: host.describe(match.group(0)), text)
+
+
+def message(entry):
+    """An entry's MESSAGE as text; journalctl gives non-UTF-8 ones as byte lists."""
+    value = entry.get("MESSAGE")
+    if isinstance(value, list):
+        return bytes(value).decode("utf-8", "replace")
+    return value if isinstance(value, str) else ""
+
+
+def unit(entry):
+    """The litepulse unit an entry is from or about, else the unit that logged it."""
+    for field in ("_SYSTEMD_USER_UNIT", "_SYSTEMD_UNIT", "USER_UNIT", "UNIT"):
+        value = entry.get(field)
+        if isinstance(value, str) and value.startswith("litepulse"):
+            return value
+    return entry.get("_SYSTEMD_USER_UNIT") or entry.get("_SYSTEMD_UNIT") or "unknown"
 
 
 def main(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--identity", required=True)
     parser.add_argument("--own", action="append", default=[])
+    parser.add_argument("--note-only", action="append", default=[])
     parser.add_argument("--context")
-    parser.add_argument("text", nargs="+")
+    parser.add_argument("journal", nargs="+")
     try:
         args = parser.parse_args(argv)
     except SystemExit:
         return 2
     try:
         with open(args.identity, encoding="utf-8") as file:
-            addresses, key = own(json.load(file))
-        addresses |= {address(item) or item for item in args.own}
-        lines = {}
-        for path in args.text:
-            with open(path, encoding="utf-8", errors="replace") as file:
-                lines.update(dict.fromkeys(file.read().splitlines()))
-    except (OSError, ValueError, KeyError, TypeError) as error:
+            host = Host(json.load(file), args.own)
+        entries = {}
+        for path in args.journal:
+            with open(path, encoding="utf-8") as file:
+                for line in file:
+                    if line.strip():
+                        entry = json.loads(line)
+                        entries[entry.get("__CURSOR") or line] = entry
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         # The error's type only: its text could quote an address.
         print(f"cannot read the input ({type(error).__name__})", file=sys.stderr)
         return 2
-    counts = {"ipv4": 0, "multiaddr": 0, "enode": 0, "enr": 0}
-    context = []
-    for line in lines:
-        found = foreign(line, addresses, key)
-        if any(found.values()):
-            context.append(redact(line))
-        for kind, count in found.items():
-            counts[kind] += count
+    totals, context = {}, []
+    for entry in entries.values():
+        name, text = unit(entry), message(entry)
+        other, own = count(text, host)
+        total = totals.setdefault(name, [dict.fromkeys(FORMS, 0), 0])
+        for form in FORMS:
+            total[0][form] += other[form]
+        total[1] += own
+        if any(other.values()):
+            context.append(f"{name}: {redact(text, host)}")
     if args.context:
         with open(args.context, "w", encoding="utf-8") as file:
             file.writelines(line + "\n" for line in context)
-    print(" ".join(f"{kind}={count}" for kind, count in counts.items()))
-    return 1 if any(counts.values()) else 0
+    print(
+        "; ".join(
+            f"{name}: other hosts "
+            + " ".join(f"{form}={other[form]}" for form in FORMS)
+            + f", this host {own}"
+            for name, (other, own) in sorted(totals.items())
+        )
+        or "no entries"
+    )
+    failing = any(
+        any(other.values()) for name, (other, _) in totals.items() if name not in args.note_only
+    )
+    return 1 if failing else 0
 
 
 if __name__ == "__main__":

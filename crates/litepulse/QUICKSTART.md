@@ -82,6 +82,9 @@ or `wheel` group. For a user install, run `~/.local/bin/litepulse` if
 `~/.local/bin` is not on your `PATH` yet; it is added at your next login on
 Debian and Ubuntu. A user install's `logs` needs persistent journal storage,
 which Ubuntu has by default: `journalctl --user` works only with it.
+The Install workflow fails if LitePulse's own log lines hold another host's
+network address. It only reports what lighthouse's lines hold, since they are
+lighthouse's own output, so look over the logs before you share them.
 `litepulse service status` exits 0 only when both services run, LitePulse is
 ready, and a balance read carries the block it was verified against. It exits
 1 otherwise, and 2 when it cannot run.

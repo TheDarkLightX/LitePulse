@@ -66,10 +66,11 @@ install_from_empty() {
 
 # Runs `litepulse service stop`, `start` and `logs` for SCOPE (root or user) and checks
 # each: both units inactive after stop; active after start, then a verified read; and logs
-# exits 0 with lines from both units and no address of another host. The logs are kept in
-# files and never printed, since lighthouse logs its own addresses. Only counts are
-# reported, and each line holding another host's address with every address, ID and
-# long hex string replaced (count-foreign-addresses.py --context).
+# exits 0 with lines from both units and no other host's address in LitePulse's lines.
+# The logs are kept in files and never printed, since lighthouse logs addresses. Only
+# counts per unit are reported, and each entry holding another host's address, with every
+# address replaced by its class and every ID by a placeholder (count-foreign-addresses.py
+# --context). Another host's address in lighthouse's lines is reported as a NOTE.
 exercise_commands() {
   local scope=$1 program record_file started start state wait port counts rc=0
   local -a as=() ctl=(systemctl)
@@ -103,37 +104,42 @@ exercise_commands() {
   "$program" service status --wait "$wait"
   say "PASS service start: both units active, and a verified read $(since "$start") s after the start"
 
-  local recent window entries identity context
-  recent=$(mktemp) window=$(mktemp) entries=$(mktemp) identity=$(mktemp) context=$(mktemp)
+  local recent recent_json entries identity context
+  recent=$(mktemp) recent_json=$(mktemp) entries=$(mktemp) identity=$(mktemp) context=$(mktemp)
   "${as[@]}" "$program" service logs > "$recent" || fail "service logs exited with $?"
   # journalctl prints "-- No entries --" when there is nothing to show.
   local shown
   shown=$(grep -vc '^-- ' "$recent" || true)
   [ "$shown" -gt 0 ] || fail "service logs printed no log line"
-  "${as[@]}" "$program" service logs --since="@$started" --lines=all > "$window" \
-    || fail "service logs --since exited with $?"
-  "${as[@]}" "$program" service logs --since="@$started" --lines=all --output=json > "$entries" \
+  # The same recent entries, and every entry since the stop, with their fields.
+  "${as[@]}" "$program" service logs --output=json > "$recent_json" \
     || fail "service logs --output=json exited with $?"
+  "${as[@]}" "$program" service logs --since="@$started" --lines=all --output=json > "$entries" \
+    || fail "service logs --since --output=json exited with $?"
   local per_unit=""
   for unit in "${units[@]}"; do
     # The services' own lines: a user service's carry _SYSTEMD_USER_UNIT, a system service's _SYSTEMD_UNIT.
     count=$(jq -r '._SYSTEMD_USER_UNIT // ._SYSTEMD_UNIT // empty' "$entries" | grep -cxF "$unit" || true)
     [ "$count" -gt 0 ] || fail "service logs shows no line from $unit since the stop"
-    per_unit+="${per_unit:+ and }$count lines from $unit"
+    per_unit+="${per_unit:+ and }$count from $unit"
   done
+  # Read after the logs, so that every address lighthouse took for itself is listed.
   port=$("${as[@]}" cat "$record_file" | jq -r .beaconPort)
   curl -fsS -o "$identity" "http://127.0.0.1:$port/eth/v1/node/identity" \
     || fail "lighthouse did not answer its identity on port $port"
   # This host's interface addresses are its own too (hostname -I lists them).
   local -a own=()
   for item in $(hostname -I); do own+=(--own "$item"); done
+  # LitePulse's lines must hold no other host's address. lighthouse's are its own
+  # program's output: what they hold is reported, not failed.
   counts=$(python3 -I "$here/count-foreign-addresses.py" --identity "$identity" "${own[@]}" \
-    --context "$context" "$recent" "$window") || rc=$?
-  while read -r line; do say "NOTE a log line with another host's address, redacted: $line"; done < "$context"
-  rm -f "$recent" "$window" "$entries" "$identity" "$context"
-  [ "$rc" = 0 ] || fail "service logs shows addresses of other hosts, or the scan failed (exit $rc): $counts"
-  say "PASS service logs: exit 0, $shown recent lines; since the stop, $per_unit;" \
-    "addresses of other hosts: $counts"
+    --note-only litepulse-lighthouse.service --context "$context" "$recent_json" "$entries") || rc=$?
+  while read -r line; do say "NOTE an entry with another host's address, redacted: $line"; done < "$context"
+  rm -f "$recent" "$recent_json" "$entries" "$identity" "$context"
+  [ "$rc" = 0 ] || fail "service logs: LitePulse's lines hold another host's address, or the scan failed" \
+    "(exit $rc): $counts"
+  say "PASS service logs: exit 0, $shown recent lines; lines since the stop: $per_unit;" \
+    "addresses by unit: $counts"
 }
 
 phase=${1:-}
