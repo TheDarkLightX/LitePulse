@@ -223,13 +223,14 @@ func (c *Config) Validate() error {
 	if c.ExecMaxRounds < 2 {
 		return errors.New("exec.max-rounds must be at least 2")
 	}
-	// Every beacon request and upstream dial parses its URL with url.Parse, so
-	// a URL it refuses would fail each request after startup; refuse it here.
-	if err := urlProblem(c.BeaconURL); err != nil {
+	// Every mode polls the beacon node with net/http, and each upstream is
+	// dialled with rpc.DialOptions. A URL that no request could use would fail
+	// every request after startup, so refuse it here.
+	if err := beaconProblem(c.BeaconURL); err != nil {
 		return fmt.Errorf("--beacon (PULSELITE_BEACON) is not a valid URL: %w", err)
 	}
 	for i, u := range c.Upstreams {
-		if err := urlProblem(u); err != nil {
+		if err := upstreamProblem(u); err != nil {
 			return fmt.Errorf("--upstream (PULSELITE_UPSTREAM) URL %d of %d is not a valid URL: %w", i+1, len(c.Upstreams), err)
 		}
 	}
@@ -285,6 +286,68 @@ func urlProblem(raw string) error {
 		msg = strings.Join(strings.Fields(quotedInput.ReplaceAllString(msg, "")), " ")
 	}
 	return errors.New(msg)
+}
+
+// The TCP ports a request can dial. The port field is 16 bits (RFC 9293,
+// section 3.1), and Go refuses a larger port before dialling. Port 0 is
+// reserved (IANA port registry), and connecting to it is refused.
+const (
+	minDialPort = 1
+	maxDialPort = 1<<16 - 1
+)
+
+// beaconProblem reports why net/http would refuse every request to the beacon
+// node at raw. The requests append a path to raw, which keeps its scheme and
+// host. net/http sends a request only when its scheme is http or https and its
+// URL has a host, and the dial needs a port that TCP can use. The scheme is not
+// quoted: in "user:pass@host", url.Parse reads "user" as the scheme.
+func beaconProblem(raw string) error {
+	if raw == "" {
+		return errors.New("empty URL")
+	}
+	if err := urlProblem(raw); err != nil {
+		return err
+	}
+	u, _ := url.Parse(raw) // urlProblem has checked that raw parses
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("scheme must be http or https")
+	}
+	return hostProblem(u)
+}
+
+// upstreamProblem reports why rpc.DialOptions would refuse raw, or why every
+// request through it would fail. It parses raw with url.Parse and has a
+// transport for these schemes only; the empty scheme means an IPC socket path.
+// The http, https, ws and wss transports dial the URL's host over TCP. The
+// scheme is not quoted, as in beaconProblem.
+func upstreamProblem(raw string) error {
+	if err := urlProblem(raw); err != nil {
+		return err
+	}
+	u, _ := url.Parse(raw) // urlProblem has checked that raw parses
+	switch u.Scheme {
+	case "http", "https", "ws", "wss":
+		return hostProblem(u)
+	case "stdio", "":
+		return nil
+	}
+	return errors.New("scheme must be http, https, ws, wss or stdio, or none for an IPC path")
+}
+
+// hostProblem reports why u's host can't be dialled over TCP: it is empty, or
+// its explicit port is outside minDialPort to maxDialPort. An empty port means
+// the scheme's default port. The port is not quoted: in
+// "https://user:123/x@host", url.Parse reads the password's "123" as the port.
+func hostProblem(u *url.URL) error {
+	if u.Host == "" {
+		return errors.New("missing host")
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.ParseUint(p, 10, 64); err != nil || n < minDialPort || n > maxDialPort {
+			return fmt.Errorf("port must be %d to %d", minDialPort, maxDialPort)
+		}
+	}
+	return nil
 }
 
 // ParseSize parses sizes like "4GiB", "500MB", "1073741824".
