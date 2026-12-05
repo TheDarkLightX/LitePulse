@@ -1015,7 +1015,9 @@ impl History {
     ) -> Result<Arc<PreparedReceipts>, Error> {
         // A fetch holds this lock while it waits for a peer. Background work gives way to it.
         let mut cache = match ctx.requester {
-            Requester::Caller => block.receipts.lock().map_err(|_| Error::Unavailable)?,
+            Requester::Caller | Requester::Follower => {
+                block.receipts.lock().map_err(|_| Error::Unavailable)?
+            }
             Requester::Background => match block.receipts.try_lock() {
                 Ok(cache) => cache,
                 Err(TryLockError::WouldBlock) => return Err(Error::Receipt(PoolError::InUse)),

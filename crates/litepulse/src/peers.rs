@@ -1,7 +1,7 @@
 //! Authenticated PulseChain sessions and bounded wallet exchanges.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     convert::Infallible,
     fmt, fs,
     io::{self, Read, Write},
@@ -55,6 +55,19 @@ const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
 pub(crate) const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
 pub(crate) const MAX_REMEMBERED_PEERS: usize = 16;
+/// The longest one request holds a peer slot. An exchange holds it for one reply timeout:
+/// NODE_TIMEOUT (5 s) for code and trie nodes, RANGE_TIMEOUT (4 s) for account and storage
+/// ranges, headers, bodies and receipts. A transaction write gets the same
+/// ([`TRANSACTION_WRITE_TIMEOUT`]); idle maintenance gets its share of the status pass budget
+/// (status.rs STATUS_POLL_BUDGET, 4 s). The service's pool is managed: sessions open outside the
+/// slots, so no dial holds one. Every other request gives way to a waiting head fetch, so it
+/// takes the first slot released: it waits at most this long.
+pub(crate) const SLOT_HOLD: Duration = NODE_TIMEOUT;
+const _: () = assert!(RANGE_TIMEOUT.as_millis() <= SLOT_HOLD.as_millis());
+/// A transaction write holds its session's slot as an exchange does, so it gets no longer than
+/// the longest exchange; a peer that cannot take it in that time is not reading, and the write
+/// ends its session.
+const TRANSACTION_WRITE_TIMEOUT: Duration = SLOT_HOLD;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
 // address, and optionally the 16-bit discovery port. Bound even an IPv6
 // address with a numeric interface index, embedded IPv4 and a CRLF ending.
@@ -344,13 +357,16 @@ impl Slot {
 }
 
 /// Counts the releases of held peer slots, the admitted peers and the shutdown, so that a
-/// caller's request that found every serving slot held can wait for a change instead of refusing
-/// at once, and counts the callers' requests that wait, so that background work gives way to them.
+/// request that found every serving slot held can wait for a change instead of refusing at once,
+/// and keeps the requests that wait, in their order.
 ///
 /// The slot scan of an exchange runs under `state` and takes no slot for longer than the scan,
 /// so one scan never sees another scan's brief lock as a held slot. Every other holder releases
 /// through [`SlotGuard`], which counts after the unlock. A scan that found a slot held has read a
 /// count that precedes that slot's release, so the wait cannot miss it.
+///
+/// Order: a waiting head fetch ([`Requester::Follower`]) goes first; waiting callers' requests
+/// take released slots in the order they first waited; background work gives way to any waiter.
 #[derive(Default)]
 struct Releases {
     state: Mutex<Released>,
@@ -360,8 +376,31 @@ struct Releases {
 #[derive(Default)]
 struct Released {
     count: u64,
-    /// Callers' requests between their first wait and their return.
-    callers: usize,
+    /// The tickets of callers' requests that wait, in the order they first waited. Each request
+    /// joins at its first refusal and leaves when it takes a slot or returns, so the queue never
+    /// holds more than the requests in progress.
+    callers: VecDeque<u64>,
+    next_ticket: u64,
+    /// Head fetches that wait for a slot. The follower runs one at a time.
+    followers: usize,
+}
+
+impl Released {
+    /// Whether REQUESTER, holding TICKET if it already waits, may take a free slot now.
+    fn may_take(&self, requester: Requester, ticket: Option<u64>) -> bool {
+        match requester {
+            Requester::Follower => true,
+            // A caller that does not wait yet goes behind every caller that does.
+            Requester::Caller => {
+                self.followers == 0
+                    && match ticket {
+                        Some(ticket) => self.callers.front() == Some(&ticket),
+                        None => self.callers.is_empty(),
+                    }
+            }
+            Requester::Background => self.followers == 0 && self.callers.is_empty(),
+        }
+    }
 }
 
 impl Releases {
@@ -382,23 +421,68 @@ impl Releases {
         Ok(state.count != seen)
     }
 
-    /// Counts a caller's request as waiting until the guard drops.
-    fn caller_waits<E>(&self) -> Result<CallerWaits<'_>, PoolError<E>> {
-        let mut state = self.state.lock().map_err(|_| PoolError::Poisoned)?;
-        // At most one per thread in an exchange, so the count cannot overflow.
-        state.callers = state.callers.saturating_add(1);
-        Ok(CallerWaits(self))
+    /// Enter REQUESTER in the order of waiting requests, under the state lock STATE. Background
+    /// work does not wait.
+    fn enter<'a>(&'a self, state: &mut Released, requester: Requester) -> Option<Waiting<'a>> {
+        let place = match requester {
+            Requester::Caller => {
+                let ticket = state.next_ticket;
+                state.next_ticket = state.next_ticket.wrapping_add(1);
+                state.callers.push_back(ticket);
+                Place::Caller(ticket)
+            }
+            Requester::Follower => {
+                // At most one per thread in an exchange, so the count cannot overflow.
+                state.followers = state.followers.saturating_add(1);
+                Place::Follower
+            }
+            Requester::Background => return None,
+        };
+        Some(Waiting {
+            releases: self,
+            place,
+        })
     }
 }
 
-/// A caller's request that waits for a release, from its first wait until it returns.
-struct CallerWaits<'a>(&'a Releases);
+#[derive(Clone, Copy)]
+enum Place {
+    Caller(u64),
+    Follower,
+}
 
-impl Drop for CallerWaits<'_> {
+/// A request in the order of waiting requests, from its first refusal until it takes a slot or
+/// returns.
+struct Waiting<'a> {
+    releases: &'a Releases,
+    place: Place,
+}
+
+impl Waiting<'_> {
+    fn ticket(&self) -> Option<u64> {
+        match self.place {
+            Place::Caller(ticket) => Some(ticket),
+            Place::Follower => None,
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        // The count must fall even after a panic elsewhere, or background work would never run.
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.callers = state.callers.saturating_sub(1);
+        // The request must leave even after a panic elsewhere, or no one behind it would run.
+        let mut state = self
+            .releases
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.place {
+            Place::Caller(ticket) => state.callers.retain(|waiting| *waiting != ticket),
+            Place::Follower => state.followers = state.followers.saturating_sub(1),
+        }
+        // The next request in order may take a free slot now.
+        state.count = state.count.wrapping_add(1);
+        drop(state);
+        self.releases.changed.notify_all();
     }
 }
 
@@ -438,12 +522,19 @@ pub enum Requester {
     /// A caller waits on the answer: an RPC read of state, of a block's transactions, receipts
     /// or logs, a call's state, or a transaction's sender check. The request waits for a release
     /// while more than one reply timeout is left before its deadline, then refuses as in use.
+    /// Waiting callers take released slots in the order they first waited, after a waiting head
+    /// fetch.
     Caller,
-    /// No caller waits on it, or the caller can be answered without it: the head follower, the
-    /// history prefetch, the state probe, the engine API's body lookups and the body of a block
-    /// read without full transactions. The request refuses as in use at once when every serving
-    /// slot is held, and while any caller's request waits, so it never takes a peer a caller
-    /// waits for.
+    /// The head follower's fetch of the header the consensus client names as head. Every answer
+    /// at `latest` depends on it, so it waits as a caller does, within its own pass budget, and
+    /// takes the first slot released ahead of every waiting caller. Its wait is therefore at most
+    /// one slot hold in progress, [`SLOT_HOLD`].
+    Follower,
+    /// No caller waits on it, or the caller can be answered without it: the follower's backfill
+    /// of older headers, the history prefetch, the state probe, the engine API's body lookups
+    /// and the body of a block read without full transactions. The request refuses as in use at
+    /// once when every serving slot is held, and while any request waits, so it never takes a
+    /// peer a waiting request needs.
     Background,
 }
 
@@ -1025,7 +1116,7 @@ impl PeerPool {
         let Some(session) = slot.session.as_mut() else {
             return Ok(Delivery::Gone);
         };
-        let until = attempt_deadline(now, deadline, remaining);
+        let until = attempt_deadline(now, deadline, remaining).min(now + TRANSACTION_WRITE_TIMEOUT);
         let sent = match session.send_transaction(packet, until) {
             Ok(_) => Delivery::Written,
             Err(error) => {
@@ -1193,12 +1284,13 @@ impl PeerPool {
         )
     }
 
-    /// A caller's request that finds every serving slot held by another exchange waits for a
-    /// release while more than one reply timeout is left before its deadline, and only then
-    /// refuses as in use. An exchange started with less could be cut short by the deadline, and
-    /// a cut exchange ends an honest peer's session. The wait adds no limit: the deadline is the
-    /// caller's, the reply timeout the protocol's, and the waiters are requests the caller
-    /// admitted. Background requests refuse as in use instead of waiting.
+    /// A caller's request or a head fetch that finds every serving slot held by another exchange
+    /// waits for a release while more than one reply timeout is left before its deadline, and
+    /// only then refuses as in use. An exchange started with less could be cut short by the
+    /// deadline, and a cut exchange ends an honest peer's session. The wait adds no limit: the
+    /// deadline is the requester's, the reply timeout the protocol's, and the waiters are
+    /// requests the service admitted. Waiting requests take released slots in the order
+    /// [`Releases`] keeps. Background requests refuse as in use instead of waiting.
     fn exchange_with<T, E>(
         &self,
         protocol: Protocol,
@@ -1214,12 +1306,15 @@ impl PeerPool {
                 .saturating_duration_since(now())
                 .saturating_sub(protocol.reply_timeout())
         };
-        // Set at a caller's first wait and dropped when it returns: background requests give way
-        // in between, even to a slot just released for this caller.
+        // The request's place among waiting requests: taken at its first refusal, given up when
+        // it takes a slot or returns. Requests behind it, and background work, give way to it
+        // in between, even to a slot just released for it.
         let mut waiting = None;
+        // Whether the request has waited: once it has, a pass with no time left refuses.
+        let mut waited = false;
         loop {
             // A pass after a wait that ran out refuses as the pass before it did.
-            if waiting.is_some() && patience().is_zero() {
+            if waited && patience().is_zero() {
                 return Err(PoolError::InUse);
             }
             let mut seen = 0;
@@ -1231,15 +1326,24 @@ impl PeerPool {
                 &now,
                 &mut attempt,
                 &mut seen,
+                &mut waiting,
             ) {
-                Err(PoolError::InUse) if requester == Requester::Caller => {
+                Err(PoolError::InUse) if requester != Requester::Background => {
                     let left = patience();
                     if left.is_zero() {
                         return Err(PoolError::InUse);
                     }
                     if waiting.is_none() {
-                        waiting = Some(self.releases.caller_waits()?);
+                        // A slot taken by another request between this pass's scan and its
+                        // attempt: wait from the back.
+                        let mut state = self
+                            .releases
+                            .state
+                            .lock()
+                            .map_err(|_| PoolError::Poisoned)?;
+                        waiting = self.releases.enter(&mut state, requester);
                     }
+                    waited = true;
                     if !self.releases.wait(seen, left)? {
                         return Err(PoolError::InUse);
                     }
@@ -1250,14 +1354,16 @@ impl PeerPool {
     }
 
     /// One pass over the slots. It refuses as in use when no attempt started and a slot was held
-    /// by another exchange, and for background work while a caller's request waits; SEEN is the
-    /// release count its scan read.
+    /// by another exchange, and when a request ahead of this one waits; SEEN is the release count
+    /// its scan read. A refused caller or head fetch takes its place in WAITING under the scan's
+    /// lock, and gives it up once it holds a slot.
     #[allow(
         clippy::too_many_arguments,
-        reason = "one pass of exchange_with, with its arguments and the release count it read"
+        reason = "one pass of exchange_with, with its arguments, the release count it read and \
+                  the request's place among waiting requests"
     )]
-    fn exchange_once<T, E>(
-        &self,
+    fn exchange_once<'a, T, E>(
+        &'a self,
         protocol: Protocol,
         requester: Requester,
         deadline: Instant,
@@ -1265,6 +1371,7 @@ impl PeerPool {
         now: &impl Fn() -> Instant,
         attempt: &mut impl FnMut(&Peer, &mut Slot, Head, Instant) -> Result<T, AttemptError<E>>,
         seen: &mut u64,
+        waiting: &mut Option<Waiting<'a>>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
@@ -1283,15 +1390,18 @@ impl PeerPool {
         // A slot held by another exchange belongs to a peer answering now;
         // a free slot without a session, or waiting to redial, does not.
         let mut held = false;
-        let released = self
+        let mut released = self
             .releases
             .state
             .lock()
             .map_err(|_| PoolError::Poisoned)?;
-        if requester == Requester::Background && released.callers > 0 {
+        *seen = released.count;
+        if !released.may_take(requester, waiting.as_ref().and_then(Waiting::ticket)) {
+            if waiting.is_none() {
+                *waiting = self.releases.enter(&mut released, requester);
+            }
             return Err(PoolError::InUse);
         }
-        *seen = released.count;
         for peer in &peers {
             match peer.slot.try_lock() {
                 Ok(slot)
@@ -1304,6 +1414,9 @@ impl PeerPool {
                 Err(TryLockError::WouldBlock) => held = true,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
+        }
+        if eligible.is_empty() && held && waiting.is_none() {
+            *waiting = self.releases.enter(&mut released, requester);
         }
         drop(released);
         drop(control);
@@ -1333,6 +1446,9 @@ impl PeerPool {
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
+            // Holding a slot, the request no longer waits: the next one in order may take
+            // another.
+            drop(waiting.take());
             let started = now();
             if started >= deadline {
                 break;
@@ -1917,6 +2033,12 @@ impl PeerPool {
         work()
     }
 
+    /// The callers' requests and the head fetches that wait for a slot.
+    pub(crate) fn waiting_requests(&self) -> (usize, usize) {
+        let state = self.releases.state.lock().unwrap();
+        (state.callers.len(), state.followers)
+    }
+
     /// Make every slot wait to redial, so a request finds no peer to ask and no peer answering.
     pub(crate) fn defer_redials(&self) {
         for peer in self.slots::<()>().unwrap() {
@@ -2394,7 +2516,7 @@ mod tests {
     /// Returns once COUNT callers' reads are counted as waiting.
     fn await_callers(pool: &PeerPool, count: usize) {
         let bound = Instant::now() + RPC_DEADLINE;
-        while pool.releases.state.lock().unwrap().callers < count {
+        while pool.waiting_requests().0 < count {
             assert!(
                 Instant::now() < bound,
                 "a caller's read was not counted as waiting"
@@ -2539,6 +2661,206 @@ mod tests {
             );
             assert!(matches!(background, Ok((1, _))), "{protocol:?}");
         }
+    }
+
+    /// A request in its own thread on POOL's one slot: its attempt records LABEL in ORDER and
+    /// holds the slot for HOLD.
+    fn spawn_labelled(
+        pool: &Arc<PeerPool>,
+        requester: Requester,
+        label: &'static str,
+        hold: Duration,
+        order: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> std::thread::JoinHandle<Result<(), String>> {
+        let (pool, order) = (Arc::clone(pool), Arc::clone(order));
+        std::thread::spawn(move || {
+            pool.exchange_with(
+                Protocol::Eth,
+                requester,
+                Instant::now() + RPC_DEADLINE,
+                MAX_OUTBOUND,
+                Instant::now,
+                |_, _, _, _| -> Result<(), AttemptError<()>> {
+                    order.lock().unwrap().push(label);
+                    std::thread::sleep(hold);
+                    Ok(())
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    fn await_followers(pool: &PeerPool, count: usize) {
+        let bound = Instant::now() + RPC_DEADLINE;
+        while pool.waiting_requests().1 < count {
+            assert!(
+                Instant::now() < bound,
+                "a head fetch was not counted as waiting"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// While an exchange holds the only slot and callers wait, a head fetch that arrives last
+    /// takes the slot as soon as that exchange ends, ahead of every waiting caller: it waits for
+    /// one exchange in progress, not for the queue.
+    #[test]
+    fn a_head_fetch_waits_for_one_exchange_ahead_of_waiting_callers() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1]));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let in_progress = {
+            let (pool, order) = (Arc::clone(&pool), Arc::clone(&order));
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<(), AttemptError<()>> {
+                        order.lock().unwrap().push("in progress");
+                        released.recv_timeout(RPC_DEADLINE).unwrap();
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        while order.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let mut callers = Vec::new();
+        for (waiting, label) in ["first caller", "second caller", "third caller"]
+            .into_iter()
+            .enumerate()
+        {
+            callers.push(spawn_labelled(
+                &pool,
+                Requester::Caller,
+                label,
+                Duration::ZERO,
+                &order,
+            ));
+            await_callers(&pool, waiting + 1);
+        }
+        let head = spawn_labelled(&pool, Requester::Follower, "head", Duration::ZERO, &order);
+        await_followers(&pool, 1);
+        release.send(()).unwrap();
+        for request in [in_progress, head].into_iter().chain(callers) {
+            assert_eq!(request.join().unwrap(), Ok(()));
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                "in progress",
+                "head",
+                "first caller",
+                "second caller",
+                "third caller"
+            ]
+        );
+    }
+
+    /// Waiting callers take a released slot in the order they first waited. A caller that
+    /// arrives while others wait goes behind them, even when it finds the slot free before they
+    /// wake.
+    #[test]
+    fn waiting_callers_take_released_slots_in_arrival_order() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1]));
+        let peers = pool.slots::<()>().unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // Locked directly, so that unlocking it frees the slot without waking the waiters.
+        let held = peers[0].slot.lock().unwrap();
+        let mut requests = Vec::new();
+        for (waiting, label) in ["first", "second", "third"].into_iter().enumerate() {
+            requests.push(spawn_labelled(
+                &pool,
+                Requester::Caller,
+                label,
+                Duration::ZERO,
+                &order,
+            ));
+            await_callers(&pool, waiting + 1);
+        }
+        drop(held);
+        requests.push(spawn_labelled(
+            &pool,
+            Requester::Caller,
+            "late",
+            Duration::ZERO,
+            &order,
+        ));
+        await_callers(&pool, 4);
+        assert!(
+            order.lock().unwrap().is_empty(),
+            "a request passed the waiting callers"
+        );
+        pool.releases.announce();
+        for request in requests {
+            assert_eq!(request.join().unwrap(), Ok(()));
+        }
+        assert_eq!(*order.lock().unwrap(), ["first", "second", "third", "late"]);
+    }
+
+    /// A waiting caller that takes a slot leaves the queue at once, so the caller behind it
+    /// takes another free slot while the first exchange is still in progress.
+    #[test]
+    fn a_caller_that_takes_a_slot_lets_the_next_take_another() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = Arc::new(loopback_pool(&claim, [1, 2]));
+        let peers = pool.slots::<()>().unwrap();
+        let held: Vec<_> = peers.iter().map(|peer| peer.slot.lock().unwrap()).collect();
+        let (started, second_started) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<bool, AttemptError<()>> {
+                        Ok(second_started.recv_timeout(RPC_DEADLINE).is_ok())
+                    },
+                )
+                .map(|(overlapped, _)| overlapped)
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        await_callers(&pool, 1);
+        let second = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.exchange_with(
+                    Protocol::Eth,
+                    Requester::Caller,
+                    Instant::now() + RPC_DEADLINE,
+                    MAX_OUTBOUND,
+                    Instant::now,
+                    |_, _, _, _| -> Result<(), AttemptError<()>> {
+                        started.send(()).unwrap();
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+            })
+        };
+        await_callers(&pool, 2);
+        drop(held);
+        pool.releases.announce();
+        assert_eq!(second.join().unwrap(), Ok(()));
+        assert_eq!(
+            first.join().unwrap(),
+            Ok(true),
+            "the second caller waited for the first caller's exchange"
+        );
     }
 
     /// The block fetchers hand their requester to the pool: with every slot held, a caller's

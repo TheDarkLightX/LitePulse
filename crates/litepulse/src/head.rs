@@ -266,6 +266,17 @@ pub(crate) fn fixture_advance(window: &mut HeaderWindow, state_root: Digest) -> 
     claim
 }
 
+/// A fixture header numbered NUMBER with PARENT and STATE_ROOT, its claim and its bytes, not yet
+/// published.
+#[cfg(test)]
+pub(crate) fn fixture_claim(
+    parent: Digest,
+    number: u64,
+    state_root: Digest,
+) -> (HeadClaim, Vec<u8>) {
+    tests::fixture_with_root(parent, number, state_root)
+}
+
 #[cfg(test)]
 impl HeaderWindow {
     pub(crate) fn take_authority(&mut self) -> Option<HeadAuthority<Keccak>> {

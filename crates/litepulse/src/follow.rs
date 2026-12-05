@@ -140,7 +140,8 @@ impl Follower {
                 .map_err(|_| poisoned())?
                 .observe_head(claim, cached.wire())?
         } else {
-            self.fetch(claim.hash(), 1, until, |headers| {
+            // Every answer at `latest` depends on this header: it waits ahead of callers.
+            self.fetch(claim.hash(), 1, Requester::Follower, until, |headers| {
                 let [header] = headers else {
                     return Err(FetchError::Count);
                 };
@@ -188,14 +189,21 @@ impl Follower {
             let amount = child.number().saturating_sub(floor).min(HEADER_BATCH);
             (child, amount)
         };
-        self.fetch(child.parent_hash(), amount, until, |headers| {
-            let wire: Vec<_> = headers.iter().map(|header| header.raw()).collect();
-            self.window
-                .write()
-                .map_err(|_| FetchError::Window)?
-                .backfill_from(&child, &wire)
-                .map_err(FetchError::Header)
-        })?;
+        // Older headers give way to callers' reads, and the next pass asks again.
+        self.fetch(
+            child.parent_hash(),
+            amount,
+            Requester::Background,
+            until,
+            |headers| {
+                let wire: Vec<_> = headers.iter().map(|header| header.raw()).collect();
+                self.window
+                    .write()
+                    .map_err(|_| FetchError::Window)?
+                    .backfill_from(&child, &wire)
+                    .map_err(FetchError::Header)
+            },
+        )?;
         Ok(())
     }
 
@@ -203,6 +211,7 @@ impl Follower {
         &self,
         origin: Hash,
         amount: u64,
+        requester: Requester,
         until: Instant,
         mut accept: impl FnMut(&[ListItem<'_>]) -> Result<T, FetchError>,
     ) -> Result<T, Box<dyn Error>> {
@@ -215,10 +224,9 @@ impl Follower {
             skip: 0,
             reverse: true,
         };
-        // The follower gives way to callers' reads and tries again at its next poll.
         Ok(self
             .peers
-            .eth(&request, Requester::Background, until, |version, bytes| {
+            .eth(&request, requester, until, |version, bytes| {
                 let Eth::BlockHeaders { headers, .. } =
                     Eth::decode(version.number(), BLOCK_HEADERS, bytes)
                         .map_err(FetchError::Codec)?
@@ -300,3 +308,136 @@ impl fmt::Display for FetchError {
 }
 
 impl Error for FetchError {}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use litepulse_verify::consensus::HeadAuthority;
+
+    use super::*;
+    use crate::{
+        head::{WindowConfig, fixture_advance, fixture_authority, fixture_claim},
+        peers::loopback_pool,
+        per_head::RPC_DEADLINE,
+        read::Keccak,
+    };
+
+    /// A follower at one fixture head, with one peer slot.
+    fn follower(authority: &mut Option<HeadAuthority<Keccak>>) -> Follower {
+        let mut window =
+            HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap())
+                .unwrap();
+        let claim = fixture_advance(&mut window, [7; 32]);
+        Follower::new(
+            Beacon::new("http://127.0.0.1:1", NonZeroUsize::MIN).unwrap(),
+            loopback_pool(&claim, [1]),
+            window,
+        )
+    }
+
+    fn latest(follower: &Follower) -> Arc<Header> {
+        follower
+            .window()
+            .read()
+            .unwrap()
+            .resolve(BlockSelector::Latest)
+            .unwrap()
+    }
+
+    /// Waits until DONE holds, for at most one request deadline.
+    fn settle(done: impl Fn() -> bool) {
+        let bound = Instant::now() + RPC_DEADLINE;
+        while !done() && Instant::now() < bound {
+            thread::yield_now();
+        }
+    }
+
+    /// Runs FETCH while the only slot is held and a caller's read waits for it, and returns the
+    /// waiting callers and head fetches once FETCH has waited or returned, and whether it
+    /// returned. Closing the pool then ends both.
+    fn while_a_caller_waits(
+        follower: &Follower,
+        fetch: impl FnOnce() -> Result<(), String> + Send,
+    ) -> ((usize, usize), bool) {
+        let peers = follower.peers();
+        let request = Eth::GetBlockHeaders {
+            id: 0,
+            origin: BlockOrigin::Number(0),
+            amount: 1,
+            skip: 0,
+            reverse: false,
+        };
+        let until = Instant::now() + RPC_DEADLINE;
+        peers.with_slots_held(|| {
+            thread::scope(|scope| {
+                let caller = scope.spawn(|| {
+                    peers
+                        .eth(&request, Requester::Caller, until, |_, _| Ok::<_, ()>(()))
+                        .is_ok()
+                });
+                settle(|| peers.waiting_requests() == (1, 0));
+                assert_eq!(peers.waiting_requests(), (1, 0), "the caller waits");
+                let fetch = scope.spawn(fetch);
+                settle(|| fetch.is_finished() || peers.waiting_requests() != (1, 0));
+                let seen = (peers.waiting_requests(), fetch.is_finished());
+                let _busy = peers.shutdown(Instant::now());
+                assert!(
+                    !caller.join().unwrap(),
+                    "the closed pool refuses the caller"
+                );
+                assert!(
+                    fetch.join().unwrap().is_err(),
+                    "the closed pool refuses the fetch"
+                );
+                seen
+            })
+        })
+    }
+
+    /// The fetch of the header the consensus client names as head waits for the held slot, as
+    /// a head fetch: ahead of the waiting caller, not behind it, and without refusing at once.
+    #[test]
+    fn the_head_fetch_waits_ahead_of_waiting_callers() {
+        let mut authority = fixture_authority();
+        let follower = follower(&mut authority);
+        let head = latest(&follower);
+        let (next, _) = fixture_claim(head.hash(), head.number() + 1, [7; 32]);
+        let until = Instant::now() + RPC_DEADLINE;
+        let seen = while_a_caller_waits(&follower, || {
+            follower
+                .adopt_head(&next, until)
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(
+            seen,
+            ((1, 1), false),
+            "the head fetch waits as a head fetch"
+        );
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// The backfill of older headers gives way: with a caller waiting it refuses at once and
+    /// tries again at the next pass.
+    #[test]
+    fn backfill_gives_way_to_a_waiting_caller() {
+        let mut authority = fixture_authority();
+        let follower = follower(&mut authority);
+        let head = latest(&follower);
+        // A head beyond a gap leaves the headers below it to backfill.
+        let (jump, wire) = fixture_claim([9; 32], head.number() + 4, [7; 32]);
+        follower
+            .window()
+            .write()
+            .unwrap()
+            .observe_head(&jump, &wire)
+            .unwrap();
+        assert!(follower.window().read().unwrap().backfill_tip().is_some());
+        let until = Instant::now() + RPC_DEADLINE;
+        let seen = while_a_caller_waits(&follower, || {
+            follower.backfill(until).map_err(|error| error.to_string())
+        });
+        assert_eq!(seen, ((1, 0), true), "the backfill refused at once");
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+}

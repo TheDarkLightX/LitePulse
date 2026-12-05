@@ -8,6 +8,7 @@ use std::{
 };
 
 use litepulse_verify::{network::Network, state::Address, trie::Digest};
+use litepulse_wire::session::RANGE_TIMEOUT;
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, PoolError, Requester, VerifiedRead, WaveCounts},
+    peers::{PeerStatus, PoolError, Requester, SLOT_HOLD, VerifiedRead, WaveCounts},
     read::{self, Reader},
 };
 
@@ -87,6 +88,18 @@ fn unix_millis(wall: SystemTime) -> u128 {
         .map_or(0, |time| time.as_millis())
 }
 const MAX_HEAD_LAG: u64 = 3;
+/// One execution block per consensus slot: `SECONDS_PER_SLOT: 10` in the `pulsechain` network
+/// configuration built into lighthouse-pulse v2.5.1 (the one with `DEPOSIT_CHAIN_ID: 369`).
+const BLOCK_INTERVAL: Duration = Duration::from_secs(10);
+// A head fetch waits at most one slot hold (peers.rs SLOT_HOLD), then takes one header exchange:
+// 5 + 4 s, under the 30 s in which MAX_HEAD_LAG blocks arrive, so callers' reads cannot hold the
+// head behind by that many blocks.
+const _: () = assert!(
+    SLOT_HOLD.as_millis() + RANGE_TIMEOUT.as_millis()
+        < BLOCK_INTERVAL.as_millis() * MAX_HEAD_LAG as u128
+);
+// Idle maintenance holds a slot for at most its share of the status pass budget.
+const _: () = assert!(STATUS_POLL_BUDGET.as_millis() <= SLOT_HOLD.as_millis());
 const MAX_PROBE_LAG: u64 = 6;
 const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
 const HEAD_STALL: i64 = 5 * 60;
