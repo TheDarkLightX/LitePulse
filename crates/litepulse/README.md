@@ -68,8 +68,8 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--blocks.window` | blocks | `128` | Match the Go reorganization window. |
 | `--state.window` | blocks | `120` | Match the Go state availability window. |
 | `--headers.cache-bytes` | bytes | `16777216` | A sizing choice. A header that does not fit is refused; the previous verified chain stays (Limits). |
-| `--history.body-cache-bytes` | bytes | `67108864` | A sizing choice. A body that does not fit is not kept, and the request that needs it is refused (Limits). |
-| `--history.receipt-cache-bytes` | bytes | `67108864` | A sizing choice. Receipts that do not fit are not kept, and the request that needs them is refused (Limits). |
+| `--history.body-cache-bytes` | bytes | `67108864` | A sizing choice. Newer bodies can evict the oldest held bodies (Limits). |
+| `--history.receipt-cache-bytes` | bytes | `67108864` | A sizing choice. Newer receipts can evict the oldest held receipts (Limits). |
 | `--state.cache-entries` | entries | `15540` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
 | `--state.cache-bytes` | bytes | `16777216` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
 | `--state.code-cache-bytes` | bytes | `1032192` | A sizing choice: 42 contracts of the EIP-170 maximum, 24,576 bytes. Past it, checked code is used but not kept (Limits). |
@@ -156,8 +156,8 @@ and their sum as `ceilingBytes`.
 | Engine connections | `--authrpc.max-connections` | 4 connections | Connections above the independent Engine cap are closed. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
 | Beacon response | `--beacon.max-response-bytes` | 5 MiB | A longer Beacon response, or event line, is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
 | Header cache | `--headers.cache-bytes` | 16 MiB | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
-| Body cache | `--history.body-cache-bytes` | 64 MiB | A body that does not fit is not kept, and the request that needs it gets `-32000` `recent block cache byte limit`. | `per_head.rs` `body_admission_refuses_and_counts_an_evicted_block_until_last_reader` |
-| Receipt cache | `--history.receipt-cache-bytes` | 64 MiB | As for bodies, with receipts. | `per_head.rs` `receipt_admission_refuses_and_keeps_a_shared_result_charged` |
+| Body cache | `--history.body-cache-bytes` | 64 MiB | A newer body evicts the oldest held bodies until it fits. A reader keeps its charge after eviction until it releases the body. | `per_head.rs` `newest_body_evicts_the_lowest_block` |
+| Receipt cache | `--history.receipt-cache-bytes` | 64 MiB | The same admission and charge rules apply to receipts. | `per_head.rs` `newest_receipts_evict_the_lowest_block_and_fee_history_answers_at_head` |
 | State values | `--state.cache-entries` | 15,540 entries | A checked account or storage value is served but not kept, so the next read fetches and checks it again. | `read/store.rs` `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot` |
 | State bytes | `--state.cache-bytes` | 16 MiB | As for entries. | `read/store.rs` `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry` |
 | Code cache | `--state.code-cache-bytes` | 1,032,192 bytes, 42 times the EIP-170 maximum contract size of 24,576 bytes | Checked bytecode is used but not kept. | `read/store.rs` `code_retention_charges_spare_capacity_and_preserves_exact_fit` |
@@ -260,10 +260,10 @@ devp2p port and answers `true`.
 ## Block reads
 
 - **A block read without full transactions.** `eth_getBlockByNumber` and
-  `eth_getBlockByHash` with `false` wait for no peer. When the service holds
-  no body for the block and no peer can send it within the request, the answer
-  has the header's fields and an empty `uncles`, without `transactions`,
-  `size` and `withdrawals`. The Go service answers the same way for a body it
+  `eth_getBlockByHash` with `false` can try a peer whose slot is already free.
+  If the service has yet to hold the body and cannot fetch it, it can return
+  the header fields and an empty `uncles`. That response omits
+  `transactions`, `size` and `withdrawals`. The Go service answers the same way for a body it
   lacks: its `GetBlockByNumber` fetches a body only for full transactions
   ([eth.go line 514](../../pulselite/internal/rpcapi/eth.go#L514)), and
   `marshalBlock` returns the header's fields for a missing body
@@ -426,9 +426,8 @@ they leave a live index, and their backing stays charged until it is released.
 
 Header, body and receipt charges include their indexes. The header index
 admits an inclusive canonical window and leaves room for the next checked
-batch. Each history cache makes room for a newer block by dropping the
-oldest held entries first. Prefetch starts at the head and stops when older
-data cannot fit. A caller can fetch evicted data again within its deadline.
+batch. History prefetch starts at the head and stops when older data cannot
+fit. A caller can fetch evicted data again within its deadline.
 When required data cannot be supplied, the service refuses the request.
 A block that cannot fit its cache can produce a capacity error.
 
@@ -444,9 +443,8 @@ Every way the service refuses a request, by layer. A JSON-RPC error's
 text beside the condition that produces it.
 
 **Connections.** The public listener closes a connection that exceeds its
-RPC slots and its status slot. If only the status slot is free, an RPC
-request receives HTTP 503 before the service reads its body. The Engine
-listener closes a connection above `--authrpc.max-connections`.
+RPC slots and its status slot. The Engine listener closes a connection
+above `--authrpc.max-connections`.
 
 **HTTP**, on both listeners unless noted:
 
@@ -464,7 +462,7 @@ listener closes a connection above `--authrpc.max-connections`.
 | `431 Request Header Fields Too Large` | `request headers too large` | The header exceeds 1 MiB. |
 | `500 Internal Server Error` | `request buffer unavailable` | The service could not allocate the request buffer. |
 | `501 Not Implemented` | `unsupported transfer encoding` | A `Transfer-Encoding` other than one `chunked`, or one on HTTP/1.0. |
-| `503 Service Unavailable` | `HTTP RPC connection limit` | The request needs an RPC slot and the only free public slot is reserved for status. |
+| `503 Service Unavailable` | `HTTP RPC connection limit` | The only free slot is reserved for status and the request needs an RPC slot. The service refuses it before reading the request body. |
 | `503 Service Unavailable` | the readiness JSON | `GET /ready` while a check is not passing (see [Readiness](#readiness-and-failure-behavior)). |
 
 **JSON-RPC errors** on the public listener, and for the `eth_`, `net_` and
@@ -476,7 +474,7 @@ listener closes a connection above `--authrpc.max-connections`.
 | `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
 | `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
 | `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
-| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `recent block data is not held`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `recent block data is not held`, `recent block cache byte limit`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
 | `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
 | `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
 | `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |

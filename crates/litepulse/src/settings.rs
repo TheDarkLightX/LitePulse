@@ -28,13 +28,9 @@ pub(super) const BEACON_BYTES: NonZeroUsize = nonzero(5 << 20);
 /// previous verified chain stays (head.rs,
 /// `head_and_backfill_refusal_keep_the_previous_chain`).
 pub(super) const HEADER_BYTES: NonZeroUsize = nonzero(16 << 20);
-/// `--history.body-cache-bytes`: a body that does not fit is not kept, and the
-/// request that needs it is refused with `recent block cache byte limit`
-/// (per_head.rs,
-/// `body_admission_refuses_and_counts_an_evicted_block_until_last_reader`).
+/// `--history.body-cache-bytes` bounds the bodies retained after oldest-first eviction.
 pub(super) const BODY_BYTES: NonZeroUsize = nonzero(64 << 20);
-/// `--history.receipt-cache-bytes`: as for bodies (per_head.rs,
-/// `receipt_admission_refuses_and_keeps_a_shared_result_charged`).
+/// `--history.receipt-cache-bytes` bounds the receipts retained after oldest-first eviction.
 pub(super) const RECEIPT_BYTES: NonZeroUsize = nonzero(64 << 20);
 /// `--state.cache-entries`: past it, a checked account or storage value is
 /// served but not kept (read/store.rs,
@@ -266,14 +262,14 @@ fn rows() -> Vec<Row> {
             "--history.body-cache-bytes",
             "bytes",
             BODY_BYTES.to_string(),
-            "A sizing choice. A body that does not fit is not kept, and the request that needs it is refused (Limits).",
+            "A sizing choice. Newer bodies can evict the oldest held bodies (Limits).",
         ),
         row(
             ReceiptBytes,
             "--history.receipt-cache-bytes",
             "bytes",
             RECEIPT_BYTES.to_string(),
-            "A sizing choice. Receipts that do not fit are not kept, and the request that needs them is refused (Limits).",
+            "A sizing choice. Newer receipts can evict the oldest held receipts (Limits).",
         ),
         row(
             StateEntries,

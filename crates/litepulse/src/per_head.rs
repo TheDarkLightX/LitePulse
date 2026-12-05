@@ -1528,6 +1528,17 @@ mod tests {
     }
 
     #[test]
+    fn cache_limit_is_documented_as_a_rpc_refusal() {
+        let error = Error::Capacity;
+        let prefix = format!("| `{}` |", error.code());
+        let row = include_str!("../README.md")
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .expect("a README row for the RPC refusal code");
+        assert!(row.contains(&format!("`{error}`")));
+    }
+
+    #[test]
     fn fee_history_spells_gas_used_ratios_as_the_go_service() {
         let history = fees::FeeHistory {
             oldest_block: 41,
