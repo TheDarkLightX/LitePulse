@@ -360,11 +360,42 @@ fn unit_head(layout: &Layout, description: &str, documentation: &str) -> String 
     text
 }
 
-fn unit_tail(layout: &Layout) -> &'static str {
-    match layout.scope {
-        Scope::System => "NoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n",
-        Scope::User => "NoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-    }
+/// Sandboxing for the system units: what deploy/litepulse.service's
+/// `DynamicUser=` implies (`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+/// `RemoveIPC`, `RestrictSUIDSGID`), and kernel, device and namespace
+/// protections that neither program needs to lack. Only the data directory
+/// stays writable (`ReadWritePaths=`, added per install). A user's service
+/// manager needs user namespaces for most of these, which Ubuntu restricts, so
+/// user units keep `NoNewPrivileges=` only.
+const SYSTEM_SANDBOX: &str = "\
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RemoveIPC=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# Netlink stays allowed: libp2p may list the network interfaces through it.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+";
+
+fn unit_tail(layout: &Layout) -> Result<String, Box<dyn Error>> {
+    Ok(match layout.scope {
+        Scope::System => format!(
+            "NoNewPrivileges=yes\n{SYSTEM_SANDBOX}ReadWritePaths={}\n\n[Install]\nWantedBy=multi-user.target\n",
+            word(&layout.data)?
+        ),
+        Scope::User => "NoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n".to_owned(),
+    })
 }
 
 fn litepulse_unit(layout: &Layout, record: &Record) -> Result<String, Box<dyn Error>> {
@@ -393,7 +424,7 @@ fn litepulse_unit(layout: &Layout, record: &Record) -> Result<String, Box<dyn Er
          # Two application shutdown windows, one to drain and one to reap.\n\
          TimeoutStopSec=20s\n",
     );
-    text.push_str(unit_tail(layout));
+    text.push_str(&unit_tail(layout)?);
     Ok(text)
 }
 
@@ -434,7 +465,7 @@ fn lighthouse_unit(layout: &Layout, record: &Record) -> Result<String, Box<dyn E
          TimeoutStopSec={LIGHTHOUSE_STOP}\n",
         word(&layout.launcher())?,
     ));
-    text.push_str(unit_tail(layout));
+    text.push_str(&unit_tail(layout)?);
     Ok(text)
 }
 
@@ -1178,6 +1209,27 @@ mod tests {
         assert!(unit.ends_with("WantedBy=default.target\n"));
         let unit = litepulse_unit(&user, &testnet).unwrap();
         assert!(unit.contains(" --network pulsechain-testnet-v4 "));
+
+        // System units are sandboxed with only the data directory writable;
+        // user units are not (a user manager needs user namespaces for it).
+        for unit in [
+            litepulse_unit(&system, &record).unwrap(),
+            lighthouse_unit(&system, &record).unwrap(),
+        ] {
+            let service = unit.split("[Install]").next().unwrap();
+            for line in SYSTEM_SANDBOX.lines().filter(|line| !line.starts_with('#')) {
+                assert!(service.lines().any(|candidate| candidate == line), "{line}");
+            }
+            assert!(service.contains("\nReadWritePaths=\"/var/lib/litepulse\"\n"));
+            assert_eq!(service.matches("ReadWritePaths=").count(), 1);
+        }
+        for unit in [
+            litepulse_unit(&user, &record).unwrap(),
+            lighthouse_unit(&user, &record).unwrap(),
+        ] {
+            assert!(unit.contains("NoNewPrivileges=yes\n"));
+            assert!(!unit.contains("ProtectSystem") && !unit.contains("ReadWritePaths"));
+        }
     }
 
     #[test]

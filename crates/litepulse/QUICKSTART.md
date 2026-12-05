@@ -31,7 +31,9 @@ sh install.sh
 ```
 
 Run as root (for example `curl ... | sudo sh`), the install creates system
-services that run as a `litepulse` account and start at boot. Run as another
+services that run as a `litepulse` account and start at boot. systemd
+sandboxes them: they can write only to `/var/lib/litepulse`, and they cannot
+see home directories or devices or change the kernel's settings. Run as another
 user, it creates that user's services. They start at login, and at boot once
 lingering is on. The install turns lingering on where the system allows it,
 and otherwise prints the one command that does (`sudo loginctl enable-linger
