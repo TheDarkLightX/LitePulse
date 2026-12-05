@@ -88,8 +88,8 @@ litepulse service status            # both services, lighthouse's sync, readines
 litepulse service status --wait     # wait until all of that is good, or a service fails
 litepulse service logs -f           # follow both services' logs
 litepulse service stop              # stop both; start starts both again
-litepulse service uninstall         # remove both services and programs, keep the data
-litepulse service uninstall --purge # also delete the data and the litepulse account
+litepulse service uninstall         # remove both services and programs; keep the data and choices
+litepulse service uninstall --purge # also delete the data, and the litepulse account if the install created it
 ```
 
 After a root install, any user can run `status`; `start`, `stop` and
@@ -114,10 +114,15 @@ ready, and a balance read carries the block it was verified against. It exits
 
 Running the installer again upgrades in place: it stops both services,
 replaces the programs and units, keeps the data, the JWT secret and the
-choices recorded in `service.json`, and starts both again. lighthouse starts
-from a fresh checkpoint sync each time its unit starts and re-checkpoints when
-its database outgrows 2,000 MB, as in the Compose stack. LitePulse keeps its
-node key and remembered peers in `litepulse/`.
+choices recorded in `service.json`, and starts both again. A plain `uninstall`
+keeps `service.json` with the data, so installing again after it also uses the
+recorded network and ports, unless options change them. To delete the data
+after a plain `uninstall`, run `litepulse service uninstall --purge` with the
+`litepulse` program from a release archive, since the installed copy is gone.
+
+lighthouse starts from a fresh checkpoint sync each time its unit starts and
+re-checkpoints when its database outgrows 2,000 MB, as in the Compose stack.
+LitePulse keeps its node key and remembered peers in `litepulse/`.
 
 ### How long it takes
 
