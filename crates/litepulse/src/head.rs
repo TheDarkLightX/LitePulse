@@ -409,6 +409,9 @@ pub enum ResolveError {
     SafeUnknown,
     FinalizedUnknown,
     OutsideWindow(BlockSelector),
+    /// A number inside the header window, below the lowest header linked to the head: after a
+    /// start or a head jump, until backfill links the headers between.
+    NotLinked,
     NonCanonical(Digest),
     RootUnavailable,
 }
@@ -437,6 +440,9 @@ impl fmt::Display for ResolveError {
             }
             Self::OutsideWindow(BlockSelector::Earliest) => write!(f, "block #0: {OUTSIDE}"),
             Self::OutsideWindow(_) => f.write_str(OUTSIDE),
+            Self::NotLinked => f.write_str(
+                "block not linked to the head yet: older headers are still being fetched",
+            ),
             Self::NonCanonical(hash) => {
                 write!(f, "hash {} is not currently canonical", hex::encode(hash))
             }
@@ -783,8 +789,14 @@ impl HeaderWindow {
             }
             BlockSelector::Safe => self.safe.ok_or(ResolveError::SafeUnknown)?,
             BlockSelector::Finalized => self.finalized.ok_or(ResolveError::FinalizedUnknown)?,
-            BlockSelector::Earliest => *self.canonical.get(&0).ok_or(outside)?,
-            BlockSelector::Number(number) => *self.canonical.get(&number).ok_or(outside)?,
+            BlockSelector::Earliest => *self
+                .canonical
+                .get(&0)
+                .ok_or_else(|| self.missing(0, outside))?,
+            BlockSelector::Number(number) => *self
+                .canonical
+                .get(&number)
+                .ok_or_else(|| self.missing(number, outside))?,
             BlockSelector::Hash { hash, .. } => hash,
         };
         let missing = match selector {
@@ -798,11 +810,57 @@ impl HeaderWindow {
             require_canonical: true,
             ..
         } = selector
-            && self.canonical.get(&header.number) != Some(&hash)
         {
-            return Err(ResolveError::NonCanonical(hash));
+            self.check_canonical(header)?;
         }
         Ok(Arc::clone(header))
+    }
+
+    /// Whether HEADER is the canonical header at its number. NonCanonical when another header
+    /// is, or when the lowest linked header names another parent; NotLinked when none is linked
+    /// there yet inside the window, since it may be.
+    fn check_canonical(&self, header: &Header) -> Result<(), ResolveError> {
+        let other = ResolveError::NonCanonical(header.hash);
+        match self.canonical.get(&header.number) {
+            Some(hash) if *hash == header.hash => Ok(()),
+            Some(_) => Err(other),
+            None => {
+                if let Some((low, hash)) = self.canonical.first_key_value()
+                    && header.number.checked_add(1) == Some(*low)
+                    && self
+                        .headers
+                        .get(hash)
+                        .is_some_and(|low| low.parent_hash != header.hash)
+                {
+                    return Err(other);
+                }
+                Err(self.missing(header.number, other))
+            }
+        }
+    }
+
+    /// Whether every number from FLOOR to the head is linked to the head.
+    pub(crate) fn linked_from(&self, floor: u64) -> bool {
+        self.canonical
+            .first_key_value()
+            .is_none_or(|(low, _)| *low <= floor)
+    }
+
+    /// Why NUMBER has no canonical header. Inside the header window and below the lowest linked
+    /// header, it is not linked yet: a block may exist there, so the answer is a refusal, not
+    /// null. Otherwise OUTSIDE: beyond the head, or below the window.
+    fn missing(&self, number: u64, outside: ResolveError) -> ResolveError {
+        match (
+            self.canonical.first_key_value(),
+            self.canonical.last_key_value(),
+        ) {
+            (Some((low, _)), Some((head, _)))
+                if number < *low && number >= head.saturating_sub(self.config.headers) =>
+            {
+                ResolveError::NotLinked
+            }
+            _ => outside,
+        }
     }
 
     /// Resolve BLOCKHASH relative to the pinned execution block, including
@@ -812,7 +870,10 @@ impl HeaderWindow {
         let mut expected_number = from.number.checked_sub(1).ok_or(outside)?;
         let mut hash = from.parent_hash;
         while expected_number >= number {
-            let parent = self.headers.get(&hash).ok_or(outside)?;
+            let parent = self
+                .headers
+                .get(&hash)
+                .ok_or_else(|| self.missing(expected_number, outside))?;
             if parent.number != expected_number {
                 return Err(outside);
             }
@@ -839,9 +900,7 @@ impl HeaderWindow {
         if age.is_none_or(|age| age > self.config.state) {
             return Err(ResolveError::OutsideWindow(selector));
         }
-        if self.canonical.get(&header.number) != Some(&header.hash) {
-            return Err(ResolveError::NonCanonical(header.hash));
-        }
+        self.check_canonical(&header)?;
         let trust = header.trust.as_ref().ok_or(ResolveError::RootUnavailable)?;
         let root = trust.header.state_root();
         Ok((header, root))
@@ -1071,10 +1130,7 @@ mod tests {
             window.backfill_from(&head, &[&parent_wire, &parent_wire]),
             Err(HeaderError::HashMismatch)
         );
-        assert_eq!(
-            window.resolve(number),
-            Err(ResolveError::OutsideWindow(number))
-        );
+        assert_eq!(window.resolve(number), Err(ResolveError::NotLinked));
         assert_eq!(
             window
                 .backfill_from(&head, &[&parent_wire, &genesis_wire])
@@ -1139,10 +1195,7 @@ mod tests {
         let (gap, gap_wire) = fixture([9; 32], 3, 3);
         window.observe_head(&gap, &gap_wire).unwrap();
         let number = BlockSelector::Number(2);
-        assert_eq!(
-            window.resolve(number),
-            Err(ResolveError::OutsideWindow(number))
-        );
+        assert_eq!(window.resolve(number), Err(ResolveError::NotLinked));
         assert_eq!(
             window.resolve(hash_selector(old.hash, false)).unwrap(),
             old_head
@@ -1155,6 +1208,86 @@ mod tests {
             Err(ResolveError::OutsideWindow(old_hash))
         );
         assert_eq!(old_head.hash(), old.hash);
+    }
+
+    /// After a head jump, the numbers from the window floor up to the lowest header linked to the
+    /// head are not linked yet: a block may exist there. Beyond the head and below the floor they
+    /// are outside the window. A header held below the gap answers by hash, but as canonical it
+    /// is not linked yet either. Backfill links them.
+    #[test]
+    fn a_head_jump_leaves_numbers_not_linked_until_backfill_links_them() {
+        // The default keeps the side headers of the last blocks, so the held one stays.
+        let config = WindowConfig::default();
+        let mut window = HeaderWindow::new(config).unwrap();
+        // Far enough from block 0 that the window has a floor above it.
+        let first = config.headers * 2;
+        let mut parent = [0; 32];
+        let chain: Vec<_> = (first..first + 10)
+            .map(|number| {
+                let (claim, wire) = fixture(parent, number, 1);
+                parent = claim.hash;
+                (claim, wire)
+            })
+            .collect();
+        for (claim, wire) in &chain[..3] {
+            window.observe_head(claim, wire).unwrap();
+        }
+        let head = window.observe_head(&chain[9].0, &chain[9].1).unwrap();
+        let floor = head.number - config.headers;
+        for number in [floor, first + 1, first + 5, first + 8] {
+            let selector = BlockSelector::Number(number);
+            assert_eq!(
+                window.resolve(selector),
+                Err(ResolveError::NotLinked),
+                "{number}"
+            );
+            assert_eq!(
+                window.resolve_state(selector).map(|_| ()),
+                Err(ResolveError::NotLinked)
+            );
+        }
+        for number in [floor - 1, head.number + 1] {
+            let selector = BlockSelector::Number(number);
+            assert_eq!(
+                window.resolve(selector),
+                Err(ResolveError::OutsideWindow(selector))
+            );
+        }
+        let held = chain[1].0.hash;
+        assert_eq!(
+            window.resolve(hash_selector(held, false)).unwrap().number,
+            first + 1
+        );
+        assert_eq!(
+            window.resolve(hash_selector(held, true)),
+            Err(ResolveError::NotLinked)
+        );
+        assert!(!window.linked_from(head.number - 1));
+        let wires: Vec<&[u8]> = chain[3..9]
+            .iter()
+            .rev()
+            .map(|(_, wire)| &wire[..])
+            .collect();
+        window.backfill_from(&head, &wires).unwrap();
+        assert_eq!(
+            window
+                .resolve(BlockSelector::Number(first + 5))
+                .unwrap()
+                .number,
+            first + 5
+        );
+        assert!(window.linked_from(first + 3));
+        assert_eq!(
+            window.resolve(BlockSelector::Number(first + 1)),
+            Err(ResolveError::NotLinked)
+        );
+        let tip = window.backfill_tip().unwrap();
+        let wires: Vec<&[u8]> = chain[..3].iter().rev().map(|(_, wire)| &wire[..]).collect();
+        window.backfill_from(&tip, &wires).unwrap();
+        assert_eq!(
+            window.resolve(hash_selector(held, true)).unwrap().number,
+            first + 1
+        );
     }
 
     #[test]
@@ -1275,7 +1408,7 @@ mod tests {
         let number = BlockSelector::Number(parent.number);
         assert!(matches!(
             window.resolve_state(number),
-            Err(ResolveError::OutsideWindow(_))
+            Err(ResolveError::NotLinked)
         ));
         window
             .backfill_from(&tip, &[&parent_wire, &old_wire])
