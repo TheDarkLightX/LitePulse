@@ -118,6 +118,15 @@ testnet, the published instructions run lighthouse-pulse with
 remembered on the testnet are kept in `p2p/pulsechain-testnet-v4/` under the
 data directory, apart from mainnet's; the node key is shared.
 
+On 2026-12-04, discovery from go-pulse's testnet v4 bootnodes found no
+execution peer on chain 943. Give the testnet peers yourself: `--peers FILE`
+takes a file with one `enode://` URL per line, and the service tries those
+peers before discovered ones. A peer is admitted only after it proves state at
+the current head over the `snap` protocol, so at least one listed node must
+serve `snap` and follow the head. The service has such a peer when
+`/api/status` reports `p2p.snap` of 1 or more and the `peers` check is `ok`;
+the log line `LitePulse managed peer event=first_verified` marks the first one.
+
 ## Peer limits
 
 The service reads the selected network's bootnodes from go-pulse's
