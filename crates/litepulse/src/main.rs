@@ -17,7 +17,9 @@ use litepulse_verify::{consensus::HeadAuthority, network::Network};
 use serde_json::{Value, json};
 
 use litepulse::{
-    CacheLimits, Rpc, dashboard,
+    CacheLimits, Rpc,
+    access::{Access, Allowed},
+    dashboard,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
     engine::Engine,
     follow::Follower,
@@ -41,6 +43,7 @@ const USAGE: &str = "usage: litepulse [--beacon URL] [OPTIONS], see --help";
 
 struct Settings {
     address: SocketAddr,
+    access: Access,
     relay: Relay,
     source: Option<(Source, managed_peers::Config)>,
     http_connections: NonZeroUsize,
@@ -69,6 +72,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
     let mut http_connections = settings::HTTP_CONNECTIONS;
+    let mut hosts = Allowed::parse(litepulse::access::DEFAULT_HOSTS);
+    let mut origins = Allowed::parse("");
+    let mut http_secret = None::<PathBuf>;
+    let mut unauthenticated = false;
     let mut engine_connections = settings::HTTP_CONNECTIONS;
     let mut has_engine_connections = false;
     let mut header_bytes = settings::HEADER_BYTES;
@@ -90,11 +97,16 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             relay = Relay::Off;
             continue;
         }
+        if matches!(flag, Flag::HttpUnauthenticated) {
+            unauthenticated = true;
+            continue;
+        }
         let value = args.next().ok_or(USAGE)?;
         match flag {
             Flag::Peers => peers = Some(value.into()),
             Flag::DataDir => datadir = value.into(),
             Flag::AuthJwt => jwt_secret = Some(value.into()),
+            Flag::HttpJwt => http_secret = Some(value.into()),
             flag => {
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
@@ -104,6 +116,8 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                     }
                     Flag::Listen => address = value.parse()?,
                     Flag::HttpConnections => http_connections = value.parse()?,
+                    Flag::HttpHosts => hosts = Allowed::parse(value),
+                    Flag::HttpOrigins => origins = Allowed::parse(value),
                     Flag::AuthConnections => {
                         engine_connections = value.parse()?;
                         has_engine_connections = true;
@@ -145,6 +159,15 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?, engine_connections)),
         _ => return Err("set --authrpc.listen and --authrpc.jwtsecret together".into()),
     };
+    let token = http_secret.map(JwtSecret::read).transpose()?;
+    if !address.ip().is_loopback() && token.is_none() && !unauthenticated {
+        return Err(concat!(
+            "a nonloopback --listen address requires --http.jwtsecret, ",
+            "or --http.unauthenticated behind a port published on loopback only"
+        )
+        .into());
+    }
+    let access = Access::new(hosts, origins, token);
     if !discovery && peers.is_none() {
         return Err("--no-discovery requires --peers".into());
     }
@@ -176,6 +199,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .transpose()?;
     Ok(Some(Settings {
         address,
+        access,
         relay,
         source,
         engine,
@@ -579,8 +603,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     eprintln!("LitePulse listening on {}", server.local_addr());
     let connection_source = source.clone();
-    let outcome = server
-        .serve(move |request| Ok(operations.reply(&rpc, connection_source.as_deref(), request)?));
+    let access = settings.access;
+    let outcome = server.serve(move |request| {
+        access.respond(request, |request| {
+            Ok(operations.reply(&rpc, connection_source.as_deref(), request)?)
+        })
+    });
     let deadline = shutdown.stop();
     if let Some(source) = source
         && let Err(error) = source.follower.peers().shutdown(deadline)

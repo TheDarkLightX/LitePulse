@@ -46,6 +46,10 @@ choose a free port.
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
 | `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
+| `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
+| `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
+| `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
+| `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
@@ -72,8 +76,34 @@ choose a free port.
 
 The Go RPC port, four block windows, and two disk limits come from
 [`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L97).
-Rust binds loopback by default. A nonloopback listen address exposes the public
-JSON-RPC listener to the network.
+Rust binds loopback by default. The public listener applies three access
+rules, in go-ethereum's order (`node/rpcstack.go`):
+
+1. **Host names.** A request whose `Host` names a host outside `--http.vhosts`
+   gets `403 Forbidden` with `invalid host specified`. This stops a web page
+   that re-points its own name at 127.0.0.1 (DNS rebinding) from reaching the
+   service. A `Host` that is an IP address, and a request without a `Host`, are
+   always served, since DNS cannot re-point them.
+2. **Browser origins.** With no `--http.corsdomain`, no response carries a CORS
+   header, so a web page cannot read the answers, and its JSON requests fail
+   their preflight. A listed origin gets `Access-Control-Allow-Origin` on every
+   answer, and its preflight gets `204 No Content` before any token check.
+   The rule does not change what the service sent before it existed: it never
+   sent CORS headers.
+3. **Token.** With `--http.jwtsecret`, every request on the public listener,
+   including `/ready`, `/metrics` and the dashboard, needs
+   `Authorization: Bearer` with an HS256 token whose `iat` is within 60 seconds
+   of the service's clock, as for the Engine API. Otherwise the answer is
+   `401 Unauthorized`.
+
+A nonloopback `--listen` address exposes the listener to the network, so the
+service refuses to start with one unless `--http.jwtsecret` is set. The
+container image listens on all of its own interfaces and passes
+`--http.unauthenticated`; publish its port on loopback only, as
+[`docker-compose.litepulse.yml`](../../deploy/docker-compose.litepulse.yml)
+does. Wallets cannot send a token. To use a wallet on another machine, keep
+LitePulse on loopback and forward the port over SSH
+(`ssh -N -L 8545:127.0.0.1:8545 HOST`).
 
 The measured wallet profile sizes the HTTP connection registry. Engine
 connections use a separate registry. For the Engine API, set both

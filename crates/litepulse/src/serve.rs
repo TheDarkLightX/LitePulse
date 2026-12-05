@@ -41,6 +41,21 @@ pub struct Request<'a> {
     pub authorization: Option<&'a str>,
     /// Whether an `Accept` header lists `text/html`, as a browser's navigation does.
     pub accepts_html: bool,
+    /// The headers that the listener's access rules read.
+    pub access: AccessHeaders<'a>,
+}
+
+/// The request headers that decide access: the `Host` a DNS-rebinding page
+/// cannot choose, and the `Origin` and CORS preflight fields a browser sends
+/// with a cross-origin request. Each is absent when the request has none.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AccessHeaders<'a> {
+    pub host: Option<&'a str>,
+    pub origin: Option<&'a str>,
+    /// `Access-Control-Request-Method`, present only in a CORS preflight.
+    pub preflight_method: Option<&'a str>,
+    /// `Access-Control-Request-Headers` of a CORS preflight.
+    pub preflight_headers: Option<&'a str>,
 }
 
 pub struct Response {
@@ -71,6 +86,7 @@ struct RequestHead<'a> {
     content_type: Option<&'a str>,
     authorization: Option<&'a str>,
     accepts_html: bool,
+    access: AccessHeaders<'a>,
     framing: Framing,
     expect_continue: bool,
     close: bool,
@@ -314,6 +330,7 @@ fn serve<T: Read + Write>(
             body: &body,
             authorization: head.authorization,
             accepts_html: head.accepts_html,
+            access: head.access,
         })?;
         set_deadlines(reader.get_mut(), reply_deadlines(now())?);
         let close = head.close || !lifecycle(RequestPhase::Response);
@@ -452,13 +469,13 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
     }
     let mut content_length = None;
     let mut chunked = false;
-    let mut has_host = false;
     let mut close = false;
     let mut keepalive = false;
     let mut expect_continue = false;
     let mut authorization = None;
     let mut content_type = None;
     let mut accepts_html = false;
+    let mut access = AccessHeaders::default();
     for line in lines.take_while(|line| !line.is_empty()) {
         let (name, value) = header_field(line)?;
         if name.eq_ignore_ascii_case("content-length") {
@@ -475,10 +492,16 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
             }
             chunked = true;
         } else if name.eq_ignore_ascii_case("host") {
-            if has_host || value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            if value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_graphic()) {
                 return Err(Refusal::BadRequest);
             }
-            has_host = true;
+            single(&mut access.host, value)?;
+        } else if name.eq_ignore_ascii_case("origin") {
+            single(&mut access.origin, value)?;
+        } else if name.eq_ignore_ascii_case("access-control-request-method") {
+            single(&mut access.preflight_method, value)?;
+        } else if name.eq_ignore_ascii_case("access-control-request-headers") {
+            single(&mut access.preflight_headers, value)?;
         } else if name.eq_ignore_ascii_case("connection") {
             for token in value.split(',').map(trim_ows) {
                 close |= token.eq_ignore_ascii_case("close");
@@ -499,7 +522,7 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
             accepts_html |= lists_html(value);
         }
     }
-    if (!has_host && version == "HTTP/1.1") || (chunked && content_length.is_some()) {
+    if (access.host.is_none() && version == "HTTP/1.1") || (chunked && content_length.is_some()) {
         return Err(Refusal::BadRequest);
     }
     let framing = if chunked {
@@ -522,6 +545,7 @@ fn parse_header(buffer: &[u8]) -> Result<RequestHead<'_>, Refusal> {
         content_type,
         authorization,
         accepts_html,
+        access,
         framing,
         expect_continue,
         close: close || (version == "HTTP/1.0" && !keepalive),
@@ -647,6 +671,14 @@ fn read_trailers(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> Result<(), 
         {
             return Err(Refusal::BadRequest.into());
         }
+    }
+}
+
+/// Keeps the one value of a field that a request may send only once.
+fn single<'a>(slot: &mut Option<&'a str>, value: &'a str) -> Result<(), Refusal> {
+    match slot.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(Refusal::BadRequest),
     }
 }
 
@@ -813,6 +845,44 @@ mod tests {
         assert_eq!(reader.capacity(), HTTP_READ_BUFFER_BYTES);
         let output = std::str::from_utf8(&reader.get_ref().output).unwrap();
         assert_eq!(output.matches("HTTP/1.1 200 OK").count(), 2);
+    }
+
+    #[test]
+    fn carries_the_access_headers_and_refuses_a_repeated_one() {
+        let head = parse_header(
+            b"OPTIONS / HTTP/1.1\r\nHost: localhost:8545\r\nOrigin: https://app.example\r\n\
+              Access-Control-Request-Method: POST\r\n\
+              Access-Control-Request-Headers: content-type\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            head.access,
+            AccessHeaders {
+                host: Some("localhost:8545"),
+                origin: Some("https://app.example"),
+                preflight_method: Some("POST"),
+                preflight_headers: Some("content-type"),
+            }
+        );
+        let plain = parse_header(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        assert_eq!(plain.access, AccessHeaders::default());
+        for field in [
+            "Host: localhost",
+            "Origin: https://a",
+            "Access-Control-Request-Method: POST",
+            "Access-Control-Request-Headers: x",
+        ] {
+            let host = if field.starts_with("Host") {
+                ""
+            } else {
+                "Host: localhost\r\n"
+            };
+            let twice = format!("POST / HTTP/1.1\r\n{host}{field}\r\n{field}\r\n\r\n");
+            assert!(
+                matches!(parse_header(twice.as_bytes()), Err(Refusal::BadRequest)),
+                "{field}"
+            );
+        }
     }
 
     #[test]

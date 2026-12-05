@@ -703,6 +703,7 @@ mod tests {
                         body: bytes,
                         authorization: None,
                         accepts_html: false,
+                        access: Default::default(),
                     },
                     &Rpc::default(),
                     None,

@@ -18,4 +18,6 @@ USER litepulse:litepulse
 WORKDIR /var/lib/litepulse
 EXPOSE 8546
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/litepulse", "--listen", "0.0.0.0:8546", "--datadir", "/var/lib/litepulse"]
+# The container listens on all of its interfaces so that a published port reaches it. Publish the port on
+# loopback only (as docker-compose.litepulse.yml does); the listener then needs no token.
+ENTRYPOINT ["/usr/local/bin/litepulse", "--listen", "0.0.0.0:8546", "--http.unauthenticated", "--datadir", "/var/lib/litepulse"]
