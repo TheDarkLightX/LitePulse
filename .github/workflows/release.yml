@@ -1,5 +1,6 @@
 # Builds static Linux binaries of the Rust service.
-# A pull request that changes this file builds and checks them without publishing anything.
+# A pull request that changes this file, or a run a maintainer starts from the Actions tab,
+# builds and checks them without publishing anything.
 # A tag that starts with "v" also attaches them to a draft release, which a maintainer
 # reviews and publishes.
 name: Release
@@ -9,6 +10,7 @@ on:
     tags: ["v*"]
   pull_request:
     paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
