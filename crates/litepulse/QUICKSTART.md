@@ -31,6 +31,10 @@ editing. The installer's own options:
 - `--lighthouse-archive FILE` uses a lighthouse-pulse archive you already
   have, after the same checksum check.
 - `--no-wait` returns once the services have started.
+- `--dry-run` downloads and checks both archives, prints the two unit files
+  the install would write, and exits without installing or starting anything.
+- `-h` or `--help` prints the installer's usage and exits before any check or
+  download. Under `curl ... | sh`, pass options after `sh -s --`.
 
 `LITEPULSE_VERSION` selects the release to download, for example
 `LITEPULSE_VERSION=v0.1.0`. Other options go to `litepulse service install`

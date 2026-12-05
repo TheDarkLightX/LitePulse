@@ -121,3 +121,20 @@ jobs:
         run: docker build --file deploy/litepulse.Dockerfile --tag litepulse:check .
       - name: The image's binary starts
         run: docker run --rm --entrypoint /usr/local/bin/litepulse litepulse:check --help > /dev/null
+
+  installer:
+    name: Installer script (POSIX sh, help without network)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The installer parses as POSIX sh
+        run: dash -n deploy/install.sh
+      - name: --help prints the usage and exits 0 before any download
+        # The new network namespace has only a loopback device, and it is
+        # down, so any download fails: exit 0 with the usage text shows that
+        # --help returns first.
+        run: |
+          sudo unshare --net -- sh deploy/install.sh --help > "$RUNNER_TEMP/usage"
+          grep -qx 'Options:' "$RUNNER_TEMP/usage"
+          grep -q -- '^  -h, --help ' "$RUNNER_TEMP/usage"
+          grep -q -- '^  --dry-run ' "$RUNNER_TEMP/usage"
