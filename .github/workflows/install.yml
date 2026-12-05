@@ -105,9 +105,13 @@ jobs:
           name: install-results-${{ github.run_id }}
           path: install-results.txt
           if-no-files-found: error
-      - name: Unit states after a failure (no log lines)
+      - name: Unit states after a failure
         if: failure()
+        # Properties only: `systemctl status` would list the processes' command
+        # lines, and the lighthouse launcher passes remembered peers' addresses
+        # on lighthouse's command line.
         run: |
-          systemctl status --no-pager --lines 0 litepulse.service litepulse-lighthouse.service || true
-          XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user status --no-pager --lines 0 \
+          properties=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts
+          systemctl show -p "$properties" litepulse.service litepulse-lighthouse.service || true
+          XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show -p "$properties" \
             litepulse.service litepulse-lighthouse.service || true
