@@ -24,6 +24,23 @@ use crate::serve::{self, Request, RequestPhase, Response};
 // pulselite/cmd/pulselite/main.go:442–447.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+// After an accept or connection-registration error, such as running out of
+// file descriptors, wait as Go's `net/http` server does in `Server.Serve`
+// (Go 1.24 net/http/server.go:3420–3451; the Go service listens through
+// `http.Server.Serve`, pulselite/cmd/pulselite/main.go:106): 5 ms after the
+// first error, doubling on each further error, at most 1 s, and back to the
+// start after a successful accept. A short wait lets callers in the listen
+// queue in as soon as a descriptor is free.
+const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(5);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// The wait after another accept error, given the wait after the previous one.
+fn next_accept_retry(previous: Option<Duration>) -> Duration {
+    previous.map_or(ACCEPT_RETRY_FIRST, |delay| {
+        delay.saturating_mul(2).min(ACCEPT_RETRY_MAX)
+    })
+}
+
 #[derive(Clone)]
 pub struct Shutdown {
     shared: Arc<Shared>,
@@ -414,6 +431,7 @@ impl Server {
     ) -> io::Result<Drain> {
         let Self { listener, shutdown } = self;
         let handler = Arc::new(handler);
+        let mut retry = None;
         let accepted = loop {
             if shutdown.is_stopping() {
                 break Ok(());
@@ -423,12 +441,13 @@ impl Server {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     eprintln!("LitePulse HTTP accept: {error}");
-                    // Give pending headers one timeout to free connections
-                    // before retrying a listener resource error.
-                    shutdown.wait_timeout(serve::HEADER_DEADLINE);
+                    let delay = next_accept_retry(retry);
+                    retry = Some(delay);
+                    shutdown.wait_timeout(delay);
                     continue;
                 }
             };
+            retry = None;
             let lease = match shutdown.admit(&stream) {
                 Ok(Admission::Accepted(lease)) => lease,
                 Ok(Admission::Stopping) => break Ok(()),
@@ -436,7 +455,9 @@ impl Server {
                 Err(error) => {
                     eprintln!("LitePulse HTTP connection registration: {error}");
                     drop(stream);
-                    shutdown.wait_timeout(serve::HEADER_DEADLINE);
+                    let delay = next_accept_retry(retry);
+                    retry = Some(delay);
+                    shutdown.wait_timeout(delay);
                     continue;
                 }
             };
@@ -472,6 +493,19 @@ mod tests {
 
     fn listener() -> TcpListener {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    #[test]
+    fn accept_errors_back_off_as_the_go_server_does() {
+        let mut delay = None;
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            let next = next_accept_retry(delay);
+            waits.push(next.as_millis());
+            delay = Some(next);
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert_eq!(next_accept_retry(None), ACCEPT_RETRY_FIRST);
     }
 
     fn connect(server: &Server) -> TcpStream {

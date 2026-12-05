@@ -67,7 +67,7 @@ scripts' 10-second grace periods, and 55 s is their recovery limit: a
 | Wall clock steps back by an hour while Beacon stalls | The stepped clock calls the held head new, but its age is read from its acceptance plus monotonic time: `latest` is refused and readiness clears once its true age passes 90 seconds (last answer at 90.6 s measured). A head accepted while the clock was already behind is refused once held for 90 seconds. | 20 s after the clock is corrected and a fresh head arrives (7.9 s measured) | unit: `status::tests::a_wall_clock_stepped_back_after_acceptance_cannot_make_the_head_younger`, `status::tests::no_head_looks_fresh_once_held_past_the_age_limit_whatever_the_wall_clock`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-backward`; model: the age reading under one clock step and one stall |
 | Abrupt stop (idle, request in flight, seeded points during startup), then restart | The restart on the same data directory reaches readiness and a checked answer. | 55 s from restart (10.1 to 15.2 s measured) | loopback: `abrupt-stops` (cut points fixed by `--seed`) |
 | Every data-directory state a stop can leave while the node key is written | A start reaches readiness and a checked answer; a published key is kept. A staging file left by a stop stays on disk. | 55 s from start (10.1 to 15.2 s measured) | loopback: `crash-states` |
-| Open-file limit just above steady use | No wrong answer, and the service serves afterwards. Callers it cannot accept wait in the listen queue: after a descriptor error the accept loop waits 10 seconds before it tries again, so a caller can time out without a reply. | 55 s after the burst (served at once measured) | loopback: `open-file-limit` |
+| Open-file limit just above steady use | No wrong answer, and the service serves afterwards. Callers it cannot accept wait in the listen queue. After a descriptor error the accept loop tries again as Go's HTTP server does: after 5 ms, doubling on each further error up to 1 second, so a queued caller is accepted within about a second of a descriptor becoming free. | 55 s after the burst (served at once measured) | loopback: `open-file-limit` |
 | Memory limit below steady use | Under half the resident set the service keeps serving correct answers; under half its anonymous memory the kernel stops it before it serves. A restart without the limit on the same directory serves. | 55 s from restart | loopback: `memory-limit` (needs `systemd-run --user`) |
 | SIGINT or SIGTERM during a request | Listeners stop; active handlers drain for up to ten seconds. | exits within the 10 s drain (3.9 s measured) | unit (runtime); loopback: `sigterm-in-flight` |
 | Disk limit exceeded at start or at runtime | Startup refuses; at runtime the process exits nonzero. | does not recover by itself: once space is freed or the limit raised, a restart serves (P3) | unit (disk); loopback: `disk-limit-at-start`, `disk-limit-at-runtime` |
@@ -141,8 +141,8 @@ can be started on demand with a chosen seed count.
 - **A stopped process.** No reply can arrive while the service is paused or
   killed; P2 is checked for the running process only.
 - **Callers the service has not accepted.** P2 starts when a connection is
-  accepted. Under descriptor exhaustion a caller can wait in the listen queue
-  past its own timeout.
+  accepted. Under descriptor exhaustion a caller waits in the listen queue
+  until a descriptor is free, and can time out there if none frees in time.
 - **Lifetime peaks.** Resource figures are sampled, so a short spike between
   samples can be missed.
 - **Faults outside the listed sets.** The model and the seeded schedules cover
