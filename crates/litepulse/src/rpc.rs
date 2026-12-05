@@ -265,11 +265,8 @@ impl Rpc {
             .ok_or(StateError::ReaderUnavailable)?
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
-        let exchanges = trace.counts.messages_completed;
-        let start = Instant::now();
-        let deadline = start + RPC_DEADLINE;
-        let counts = &mut trace.counts;
-        let value = match slot {
+        let deadline = Instant::now() + RPC_DEADLINE;
+        verified_read(peers, &header, &mut trace.counts, |counts| match slot {
             Some(slot) => reader
                 .storage(
                     peers,
@@ -300,10 +297,8 @@ impl Rpc {
                     }
                     .quantity_or_data()
                 }),
-        }
-        .map_err(StateError::Read)?;
-        note_verified_read(peers, &header, start, exchanges, &trace.counts);
-        Ok(value)
+        })
+        .map_err(StateError::Read)
     }
 
     fn call(
@@ -345,20 +340,17 @@ impl Rpc {
             root: &root,
         };
         let mut stats = Stats::default();
-        let exchanges = trace.counts.messages_completed;
-        let start = Instant::now();
-        let answer = state.calls.answer(
-            source,
-            kind,
-            &call,
-            Keccak.hash(&identity),
-            &mut trace.counts,
-            &mut stats,
-        );
+        let answer = verified_read(peers, &header, &mut trace.counts, |counts| {
+            state.calls.answer(
+                source,
+                kind,
+                &call,
+                Keccak.hash(&identity),
+                counts,
+                &mut stats,
+            )
+        });
         trace.add_discovery(stats);
-        if answer.is_ok() {
-            note_verified_read(peers, &header, start, exchanges, &trace.counts);
-        }
         answer
     }
 
@@ -424,16 +416,19 @@ enum TraceBlock {
     Multiple,
 }
 
-/// A state read that succeeded after a peer answered during it is a verified read the status
-/// counts as a state check. One served from the cache alone shows nothing about the peers now.
-fn note_verified_read(
+/// Runs READ, a state read or call at HEADER that adds its peer exchanges to COUNTS. When it
+/// succeeds after a peer answered during it, it is a verified read the status counts as a state
+/// check. One that failed, or that the cache alone served, shows nothing about the peers now.
+fn verified_read<T, E>(
     peers: &PeerPool,
     header: &Header,
-    start: Instant,
-    exchanges: usize,
-    counts: &WaveCounts,
-) {
-    if counts.messages_completed > exchanges {
+    counts: &mut WaveCounts,
+    read: impl FnOnce(&mut WaveCounts) -> Result<T, E>,
+) -> Result<T, E> {
+    let exchanges = counts.messages_completed;
+    let start = Instant::now();
+    let answer = read(counts);
+    if answer.is_ok() && counts.messages_completed > exchanges {
         peers.note_verified_read(VerifiedRead {
             block: header.number(),
             hash: header.hash(),
@@ -442,6 +437,7 @@ fn note_verified_read(
             latency: start.elapsed(),
         });
     }
+    answer
 }
 
 impl StateTrace {
@@ -637,20 +633,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A read counts as a state check only when a peer answered during it: one served from the
-    /// cache alone shows nothing about the peers now.
+    /// A state read or a call counts as a state check only when it succeeded after a peer
+    /// answered during it: one that failed, or that the cache alone served, shows nothing about
+    /// the peers now. `read_state` and `call` both record through this.
     #[test]
-    fn only_a_read_a_peer_answered_counts_as_a_state_check() {
+    fn only_a_successful_read_a_peer_answered_counts_as_a_state_check() {
         let (claim, _) = crate::head::fixture_state_root([7; 32]);
         let pool = crate::peers::loopback_pool(&claim, [1]);
         let body = crate::history::empty_body_fixture();
-        let counts = WaveCounts {
+        let mut counts = WaveCounts {
             messages_completed: 2,
             ..WaveCounts::default()
         };
-        note_verified_read(&pool, body.header(), Instant::now(), 2, &counts);
-        assert!(pool.last_verified_read().is_none());
-        note_verified_read(&pool, body.header(), Instant::now(), 1, &counts);
+        let answered = |counts: &mut WaveCounts| counts.messages_completed += 1;
+        let cached = verified_read(&pool, body.header(), &mut counts, |_| Ok::<_, ()>(()));
+        assert_eq!(cached, Ok(()));
+        assert!(pool.last_verified_read().is_none(), "served from the cache");
+        let failed = verified_read(&pool, body.header(), &mut counts, |counts| {
+            answered(counts);
+            Err::<(), _>("execution reverted")
+        });
+        assert_eq!(failed, Err("execution reverted"));
+        assert!(pool.last_verified_read().is_none(), "the read failed");
+        let read = verified_read(&pool, body.header(), &mut counts, |counts| {
+            answered(counts);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(read, Ok(()));
         let read = pool.last_verified_read().map(|read| read.hash);
         assert_eq!(read, Some(body.header().hash()));
     }
