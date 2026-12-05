@@ -73,6 +73,16 @@ def rows_for(item, upstream, candidate):
     return rows
 
 
+# The methods whose pairs in every_method_identical name the block by its number, so they have
+# block evidence only when the anchor was confirmed before and after the requests.
+UNBOUND_METHODS = {"eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt", "eth_call",
+                   "eth_estimateGas", "eth_feeHistory", "eth_getBlockByNumber", "eth_getBlockTransactionCountByNumber",
+                   "eth_getUncleCountByBlockNumber", "eth_getTransactionByBlockNumberAndIndex"}
+# A pair answer that leaves the case unsent: the cohort stopped before it.
+UNSENT = object()
+IN_USE = ("rpc_code:-32000", {"code": -32000, "message": "every serving peer is answering another request"})
+
+
 def write_run(root, pairs, *, bound=True, status="complete", snapshot=True, raw=None):
     """A sealed attach run of one cohort. PAIRS is a list of (case, upstream answer, candidate answer)."""
     cohort = root / "cohort-0001"
@@ -93,7 +103,8 @@ def write_run(root, pairs, *, bound=True, status="complete", snapshot=True, raw=
              "method": report.HEAD_METHOD, "params": [ANCHOR["number"], False], "outcome": "ok",
              "result": {"number": ANCHOR["number"], "hash": ANCHOR["hash"]}} for role in report.ROLES]
     for item, upstream, candidate in pairs:
-        rows.extend(rows_for(item, upstream, candidate))
+        if upstream is not UNSENT:
+            rows.extend(rows_for(item, upstream, candidate))
     text = "".join(json.dumps(row) + "\n" for row in rows)
     for old, new in (raw or {}).items():
         text = text.replace(old, new)
@@ -115,6 +126,11 @@ def receipt_result():
 
 def every_method_identical():
     """One pinned case per checked method, answered alike by both services."""
+    return [({**item, "case_id": f"cold/every/{item['case_id']}"}, upstream, candidate)
+            for item, upstream, candidate in every_method_pair()]
+
+
+def every_method_pair():
     balance = [workload.WPLS, ANCHOR["number"]]
     log_filter = [{"blockHash": PARENT, "address": workload.WPLS, "topics": [workload.TRANSFER]}]
     log = {"address": workload.WPLS, "blockHash": PARENT, "blockNumber": "0x29", "logIndex": "0x0"}
@@ -163,6 +179,19 @@ class DefinitionTest(unittest.TestCase):
         self.assertFalse(conformance.CHECKED_METHODS & set(conformance.NOT_CHECKED))
         self.assertEqual(served, conformance.CHECKED_METHODS | set(conformance.NOT_CHECKED))
         self.assertEqual(set(conformance.CONSTANT_INPUTS), report.CONSTANT_METHODS)
+
+    def test_availability_refusals_are_the_rust_services_own(self):
+        readme = (HERE.parent / "crates/litepulse/README.md").read_text()
+        row = next(line for line in readme.splitlines() if line.startswith(f"| `{conformance.AVAILABILITY_CODE}` |"))
+        sources = "".join((HERE.parent / "crates/litepulse/src" / name).read_text() for name in ("peers.rs", "head.rs"))
+        for message in conformance.AVAILABILITY_REFUSALS:
+            self.assertIn(f"`{message}`", row)
+            self.assertIn(f'write_str("{message}")', sources)
+
+    def test_a_family_is_a_case_without_its_phase(self):
+        self.assertEqual({conformance.family(name) for name in ("cold/0/balance", "warm/0/balance",
+                                                                "head_change/0/balance")}, {"0/balance"})
+        self.assertEqual(conformance.family("warm/constant/web3_sha3/0-bytes"), "constant/web3_sha3/0-bytes")
 
     def test_reserve_counts_every_read_and_wait(self):
         call = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
@@ -243,19 +272,26 @@ class VerdictTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
 
+    def write(self, pairs, **options):
+        return write_run(self.root / f"run-{len(list(self.root.iterdir()))}", pairs, **options)
+
     def judge(self, pairs, **options):
-        return conformance.judge(write_run(self.root / f"run-{len(list(self.root.iterdir()))}", pairs, **options))
+        return conformance.judge([self.write(pairs, **options)])
 
     def test_every_checked_method_identical_passes(self):
         verdict = self.judge(every_method_identical())
         self.assertEqual(verdict["reasons"], [])
         self.assertEqual(verdict["status"], "pass")
-        self.assertEqual(verdict["pairs"], {"identical": 19, "different": 0, "unpinned": 0, "unanswered": 0})
-        self.assertEqual(verdict["constant_pairs"], {"identical": 6, "different": 0, "unanswered": 0})
+        self.assertEqual(verdict["pairs"],
+                         {"identical": 19, "different": 0, "unpinned": 0, "unanswered": 0, "unavailable": 0})
+        self.assertEqual(verdict["constant_pairs"], {"identical": 6, "different": 0, "unanswered": 0, "unavailable": 0})
         groups = {item["method"]: item["group"] for item in verdict["methods"]}
         self.assertEqual({method for method, group in groups.items() if group == "constant"},
                          report.CONSTANT_METHODS)
-        self.assertEqual(verdict["anchors"], [{"number": 42, "hash": ANCHOR["hash"], "confirmed": True}])
+        self.assertEqual(verdict["anchors"], [{"cohort": 1, "number": 42, "hash": ANCHOR["hash"], "confirmed": True}])
+        self.assertEqual(verdict["cohorts"], [{"cohort": 1, "status": "complete", "stop_reason": None, "anchor": 42,
+                                               "compared": 25, "unavailable": 0}])
+        self.assertEqual(verdict["pending"], [])
         gas = next(item for item in verdict["diagnostic"] if item["method"] == "eth_gasPrice")
         self.assertEqual((gas["equal"], gas["different"]), (0, 1))
 
@@ -275,11 +311,7 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict["uncovered"], sorted(mismatched))
         # Without a confirmed anchor, the numbered selectors have no evidence either.
         unbound = self.judge(every_method_identical(), bound=False)
-        self.assertEqual({item["method"] for item in unbound["methods"] if item["unpinned"]},
-                         {"eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt",
-                          "eth_call", "eth_estimateGas", "eth_feeHistory", "eth_getBlockByNumber",
-                          "eth_getBlockTransactionCountByNumber", "eth_getUncleCountByBlockNumber",
-                          "eth_getTransactionByBlockNumberAndIndex"})
+        self.assertEqual({item["method"] for item in unbound["methods"] if item["unpinned"]}, UNBOUND_METHODS)
         self.assertIn("anchor block was not confirmed", " ".join(unbound["reasons"]))
 
     def test_differences_fail_and_name_method_and_case(self):
@@ -330,15 +362,78 @@ class VerdictTest(unittest.TestCase):
         self.assertIn("DIFFERENT eth_chainId cold/constant/eth_chainId (constant, value)", lines)
         self.assertEqual(lines[0], "FAIL 19 block-pinned pairs identical and 4 different, at block 42; "
                                    "6 constant pairs identical and 2 different; 0 answered without block "
-                                   "evidence, 3 unanswered")
-        self.assertIn("NOTE eth_chainId (constant): 1 identical, 1 different, 0 unanswered", lines)
+                                   "evidence, 3 unanswered, 0 left to a later cohort")
+        self.assertIn("NOTE eth_chainId (constant): 1 identical, 1 different, 0 unanswered, "
+                      "0 left to a later cohort", lines)
 
     def test_a_stopped_run_or_a_missing_method_fails(self):
         stopped = self.judge(every_method_identical(), status="stopped")
-        self.assertIn("the comparison stopped: readiness lost during the comparison", stopped["reasons"])
+        self.assertEqual(["no cohort completed: readiness lost during the comparison"], stopped["reasons"])
         missing = self.judge([pair for pair in every_method_identical() if pair[0]["method"] != "eth_getLogs"])
         self.assertEqual(missing["uncovered"], ["eth_getLogs"])
         self.assertEqual(missing["status"], "fail")
+
+
+    def test_a_peer_availability_refusal_is_left_to_a_later_cohort(self):
+        pairs = every_method_identical()
+        balance = [workload.WPLS, ANCHOR["number"]]
+        refusals = sorted(conformance.AVAILABILITY_REFUSALS)
+        for index, message in enumerate(refusals):
+            refused = ("rpc_code:-32000", {"code": -32000, "message": message})
+            answers = ("0x1", refused) if index % 2 else (refused, "0x1")
+            pairs.append((case(f"cold/{index}/balance", "eth_getBalance", balance, scenario="balance"), *answers))
+        verdict = self.judge(pairs)
+        self.assertEqual(verdict["reasons"], [])
+        self.assertEqual(verdict["pairs"]["unavailable"], len(refusals))
+        self.assertEqual(verdict["pending"], [f"{index}/balance" for index in range(len(refusals))])
+        lines = list(conformance.summary_lines(verdict))
+        self.assertIn("NOTE left to a later cohort eth_getBalance cold/1/balance (cohort 1): Rust refused for "
+                      f"peer availability ({conformance.AVAILABILITY_REFUSALS[refusals[1]]}: {refusals[1]}); "
+                      "not sent again before the deadline", lines)
+        self.assertIn(f"NOTE cohort 1 at block 42: complete; 25 pairs judged, {len(refusals)} left to a later cohort",
+                      lines)
+        # Only the exact code and message: anything else is a refusal against an answer.
+        near = [("rpc_code:-32000", {"code": -32000, "message": refusals[0] + "."}),
+                ("rpc_code:-32603", {"code": -32603, "message": refusals[0]})]
+        pairs = every_method_identical() + [
+            (case(f"cold/{index}/nonce", "eth_getTransactionCount", balance, scenario="nonce"), "0x1", refused)
+            for index, refused in enumerate(near)]
+        verdict = self.judge(pairs)
+        self.assertEqual([item["kind"] for item in verdict["differences"]], ["outcome", "outcome"])
+        self.assertEqual(verdict["pairs"]["unavailable"], 0)
+
+    def test_a_later_cohort_sends_the_families_left_by_a_stop_or_a_refusal(self):
+        balance = [workload.WPLS, ANCHOR["number"]]
+
+        def family(name, first, second):
+            return [(case(f"cold/0/{name}", "eth_getBalance", balance, scenario=name), *first),
+                    (case(f"warm/0/{name}", "eth_getBalance", balance, phase="warm", scenario=name), *second)]
+
+        # The first cohort stops after a refused warm read and before a family is sent.
+        first = self.write(every_method_identical() + family("refused", ("0x1", "0x1"), ("0x1", IN_USE))
+                           + family("unsent", (UNSENT, UNSENT), (UNSENT, UNSENT)), status="stopped")
+        verdict = conformance.judge([first])
+        self.assertEqual(verdict["pending"], ["0/refused", "0/unsent"])
+        self.assertEqual(verdict["reasons"], ["no cohort completed: readiness lost during the comparison"])
+        # The pairs judged before the stop stand.
+        self.assertEqual(verdict["pairs"]["identical"], 20)
+        second = self.write(family("refused", ("0x1", "0x1"), ("0x1", "0x1"))
+                            + family("unsent", ("0x1", "0x1"), ("0x1", "0x1")))
+        verdict = conformance.judge([first, second])
+        self.assertEqual(verdict["reasons"], [])
+        self.assertEqual(verdict["pending"], [])
+        self.assertEqual([(item["cohort"], item["status"]) for item in verdict["cohorts"]],
+                         [(1, "stopped"), (2, "complete")])
+        self.assertEqual({(item["case_id"], item["sent_again_in"]) for item in verdict["unavailable"]},
+                         {("warm/0/refused", 2), ("cold/0/unsent", 2), ("warm/0/unsent", 2)})
+        self.assertEqual(verdict["pairs"]["identical"], 24)
+        # A cohort that stopped before its anchor was confirmed again leaves the pairs pinned by it.
+        unbound = conformance.judge([self.write(every_method_identical(), status="stopped", bound=False)])
+        self.assertEqual({item["method"] for item in unbound["unavailable"]}, UNBOUND_METHODS)
+        self.assertEqual(unbound["pairs"]["unpinned"], 0)
+        # A difference in any cohort fails the run, stopped or not.
+        third = self.write(family("refused", ("0x1", "0x2"), ("0x1", "0x1")), status="stopped")
+        self.assertIn("block-pinned pairs that differ: 1", conformance.judge([first, second, third])["reasons"])
 
 
 @contextmanager
@@ -363,7 +458,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self.reply(b'{"ready":true}' if self.path == "/ready" else b"", 200 if self.path == "/ready" else 404)
+        if self.path != "/ready":
+            self.reply(b"", 404)
+        elif self.chain.ready():
+            self.reply(b'{"ready":true}', 200)
+        else:
+            self.reply(b'{"ready":false}', 503)
 
     def do_POST(self):
         call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -383,11 +483,16 @@ class Handler(BaseHTTPRequestHandler):
 
 class Chain(Fixture):
     """The sampler fixture's twenty blocks, served for every checked method, with a head that
-    moves to a child block after a hot key is primed. PLANT changes three answers."""
+    moves to a child block after a hot key is primed. PLANT changes three answers. REFUSE maps a
+    method to the error message its first request gets. After LOSE_AFTER requests, the next
+    readiness check fails once."""
 
-    def __init__(self, plant=False):
+    def __init__(self, plant=False, refuse=None, lose_after=None):
         super().__init__()
         self.plant = plant
+        self.refuse = dict(refuse or {})
+        self.lose_after = lose_after
+        self.requests = 0
         self.lock = threading.Lock()
         self.head = workload.RECENT_BLOCKS
         self.polls_since_prime = None
@@ -418,7 +523,17 @@ class Chain(Fixture):
 
     def rpc(self, method, params):
         with self.lock:
+            self.requests += 1
+            if method in self.refuse:
+                raise workload.RPCError(self.refuse.pop(method))
             return self.answer(method, params)
+
+    def ready(self):
+        with self.lock:
+            if self.lose_after is not None and self.requests >= self.lose_after:
+                self.lose_after = None
+                return False
+            return True
 
     def answer(self, method, params):
         if params and isinstance(params[-1], dict) and params[-1].get("requireCanonical"):
@@ -517,8 +632,37 @@ class RunTest(unittest.TestCase):
             self.assertEqual(identical.pop("web3_sha3"), 10)  # Five inputs, cold and warm.
             self.assertEqual(identical, {method: 0 if method in verdict["uncovered"] else 2 for method in identical})
             self.assertEqual(verdict["pairs"]["unanswered"] + verdict["pairs"]["unpinned"], 0)
-            self.assertEqual(verdict["constant_pairs"], {"identical": 18, "different": 2, "unanswered": 0})
+            self.assertEqual(verdict["constant_pairs"],
+                             {"identical": 18, "different": 2, "unanswered": 0, "unavailable": 0})
+            self.assertEqual([item["status"] for item in verdict["cohorts"]], ["complete"])
             self.assertIn("DIFFERENT eth_getUncleCountByBlockNumber", result.stdout)
+            self.assertEqual(list(findings(out)), [])
+
+    @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    def test_run_sends_again_what_a_lost_readiness_or_a_refusal_left(self):
+        # The candidate refuses its first balance read for peer availability, and loses readiness
+        # once during the cold cases: the cohort's cold phase has more requests than this.
+        refusal = "every serving peer is answering another request"
+        candidate_chain = Chain(refuse={"eth_getBalance": refusal}, lose_after=20)
+        with TemporaryDirectory() as directory, server(Chain()) as upstream, server(candidate_chain) as candidate:
+            out = Path(directory) / "out"
+            result = subprocess.run(
+                [sys.executable, "-B", HERE / "conformance.py", "run", "--upstream", upstream,
+                 "--upstream-ready", upstream + "/ready", "--candidate", candidate,
+                 "--candidate-ready", candidate + "/ready", "--driver", os.environ["LITEPULSE_BENCH_BINARY"],
+                 "--out", out, "--deadline", str(time.time() + 2 * conformance.reserve_seconds())],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            verdict = json.loads((out / "verdict.json").read_text())
+            self.assertEqual([(item["status"], item["stop_reason"]) for item in verdict["cohorts"]],
+                             [("stopped", "readiness lost during the comparison"), ("complete", None)])
+            refused = [item for item in verdict["unavailable"] if "peer availability" in item["note"]]
+            self.assertEqual([(item["method"], item["cohort"], item["sent_again_in"], item["note"])
+                              for item in refused],
+                             [("eth_getBalance", 1, 2, f"Rust refused for peer availability (in use: {refusal})")])
+            self.assertTrue(all(item["sent_again_in"] == 2 for item in verdict["unavailable"]))
+            self.assertEqual((verdict["pending"], verdict["uncovered"], verdict["differences"]), ([], [], []))
+            self.assertEqual(sorted(path.name for path in out.iterdir()), ["cohort-1", "cohort-2", "verdict.json"])
             self.assertEqual(list(findings(out)), [])
 
 

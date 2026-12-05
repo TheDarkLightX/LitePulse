@@ -348,7 +348,7 @@ text beside the condition that produces it.
 | `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
 | `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
 | `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
-| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
 | `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
 | `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
 | `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |
