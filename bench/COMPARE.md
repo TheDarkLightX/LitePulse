@@ -286,8 +286,32 @@ python3.12 bench/conformance.py run \
 ```
 
 `--deadline` is in seconds since the epoch. The run exits 0 when it passes
-and 1 when it fails. `conformance.py reserve` prints the longest the run can
-take.
+and 1 when it fails. `conformance.py reserve` prints the longest one full
+cohort can take.
+
+**Cohorts.** A cohort samples the workload at the current head, so at a new
+anchor, and sends it. Two things leave pairs of a cohort unjudged, and their
+inputs go to the next cohort:
+
+- **A peer-availability refusal** on either side: application error `-32000`
+  with one of the Rust service's messages for "no peer or head can serve this
+  now", exactly as the [refusal table](../crates/litepulse/README.md#refusals)
+  lists them: `every serving peer is answering another request`,
+  `no eligible idle peer slots`, `no verified serving peers`,
+  `no head yet: waiting for the consensus client` and
+  `latest verified head is stale`. Any other refusal against an answer is a
+  difference.
+- **A cohort that stops**, for example when a service loses readiness: its
+  pairs not sent, not answered, or answered without block evidence (the anchor
+  was not confirmed after the requests) are left. Its judged pairs stand.
+
+The next cohort waits until both services are ready again, then samples and
+sends every case of each family left: a family is a case's cold, warm and
+head-change cases (the same case name without its phase), so a warm case is
+never sent without its cold case. Cohorts continue until no family is left
+and one cohort has completed, or until the services are not ready in time for
+the next cohort to finish before the deadline. Its time is the sampling plus
+the driving time of the families it sends, counted as for `reserve`.
 
 **Request set.** Every method the Rust service checks is asked on every case
 of the frozen workload ([WORKLOAD.md](WORKLOAD.md)), with one replicate, at
@@ -340,22 +364,28 @@ meets the rule for numbers.
   each service's number spelling but not its member order, so member order
   is not compared;
 - every compared method has at least one identical pair;
-- the anchor block was confirmed on both services; and
-- `compare.py` completed rather than stopped.
+- at least one cohort completed rather than stopped; and
+- each completed cohort's anchor block was confirmed on both services.
 
 A different value, a different number spelling (such as `0` and `0.0`),
 different revert data, or one service answering where the other refused,
-fails the run, and each is listed by method and case. Reported and never
-failed: the unpinned fee suggestions, pairs both services refused with the
-same error class or reverted with the same data, pairs where a service gave
-no answer, replies without block evidence, and cases the sampler could not
-fill.
+fails the run in any cohort, stopped or not, and each is listed by method
+and case. Reported and never failed: the unpinned fee suggestions, pairs both
+services refused with the same error class or reverted with the same data,
+pairs where a service gave no answer, replies without block evidence, cases
+the sampler could not fill, and pairs left to a later cohort, each with the
+cohort that sent its family again or the note that none did before the
+deadline.
 
 **Outputs.** `verdict.json` (schema `litepulse-conformance-v1`) holds the
 counts for the block-pinned and the constant pairs and per method, with each
-method's group, every difference, the anchor and the methods not checked.
-`inputs/` holds the snapshot, the frozen workload and the extended workload;
-`comparison/` is the `compare.py` folder with its report. The workflow adds
+method's group, every difference, each cohort with its anchor, status and
+stop reason, the pairs left to a later cohort, the families still left at the
+end, and the methods not checked. Each `cohort-N/` holds `inputs/` (the
+snapshot, the frozen workload and the workload sent: the extended workload,
+or after the first cohort its families left) and `comparison/`, the
+`compare.py` folder with its report. `conformance.py verdict` judges such
+folders again, given in the order they ran. The workflow adds
 `results.txt` with one line per result, `memory.json` and
 `memory-samples.txt` for LitePulse's resident memory (VmRSS every 5 s, the
 readiness polling cadence, from before its unit starts until the finish step;
@@ -371,9 +401,10 @@ other hosts' addresses as in the Install workflow.
 that limit, less the finish step's three stops (each within `STOP_SECONDS`)
 and the measured time of its logs check and of keeping the results. The
 readiness waits end `conformance.py reserve` seconds before that deadline, so
-the comparison keeps the longest it can take: each sampler call, request and
-control read at the 26 s client deadline plus the 500 ms pace, each readiness
-check at the 5 s local timeout, and the 90 s head-change wait.
+the comparison keeps the longest one full cohort can take: each sampler call,
+request and control read at the 26 s client deadline plus the 500 ms pace,
+each readiness check at the 5 s local timeout, and the 90 s head-change wait.
+Later cohorts run only when they fit before the same deadline.
 
 ## Scope of the comparison
 

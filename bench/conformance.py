@@ -6,14 +6,18 @@
     conformance.py reserve
     conformance.py go-listeners --log FILE --pid PID --deadline EPOCH
     conformance.py extend --snapshot FILE --workload FILE --out FILE
-    conformance.py verdict RUN [--out FILE]
+    conformance.py verdict RUN... [--out FILE]
 
 `run` samples a workload from the upstream (the Go service) with freeze_workload.py, extends it
 to every method the Rust service checks and every constant method (`extend`), sends both
 services each request with compare.py attach and the paired driver, and judges the pairs
-(`verdict`). It exits 1 when a block-pinned or constant pair differs, when a checked method has
-no identical pair, or when the anchor block was not confirmed on both services. `reserve`
-prints the longest `run` can take.
+(`verdict`). That is one cohort. A pair with a peer-availability refusal (AVAILABILITY_REFUSALS)
+is not judged, and a cohort can stop when a service loses readiness; their inputs are sent again
+in a fresh cohort at a new anchor, once both services are ready, until none is left or no further
+cohort fits before the deadline. `run` exits 1 when a block-pinned or constant pair differs, when
+a checked method has no identical pair, when no cohort completed, or when a completed cohort's
+anchor block was not confirmed on both services. `reserve` prints the longest one full cohort
+can take.
 `go-listeners` waits for the Go service's three loopback listeners and prints them as JSON.
 """
 
@@ -28,6 +32,8 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.error import URLError
+from urllib.request import urlopen
 
 import compare
 from freeze_workload import (QUOTE_ATTEMPTS_PER_REPLICATE, RECENT_BLOCKS, SCENARIO_METHODS, ABI_WORD,
@@ -74,6 +80,18 @@ NOT_CHECKED = {
     "net_listening": ("whether this node accepts connections: the Go service listens on its devp2p port "
                       "and answers true, LitePulse only dials out and answers false"),
     "eth_syncing": "this node's progress", "eth_blockNumber": "this node's head, which moves",
+}
+# The Rust service's refusals that say no peer or head could serve a request now: application
+# error -32000 with one of these messages, exactly as crates/litepulse/README.md's refusal table
+# lists them, each with its class. A pair with one on either side is not judged; its inputs are
+# sent again in the next cohort.
+AVAILABILITY_CODE = -32000
+AVAILABILITY_REFUSALS = {
+    "every serving peer is answering another request": "in use",
+    "no eligible idle peer slots": "busy",
+    "no verified serving peers": "no serving peers",
+    "no head yet: waiting for the consensus client": "no head",
+    "latest verified head is stale": "stale head",
 }
 # compare.py attach reads each service's version and readiness, and the anchor block before and
 # after the driver: four reads per service besides the driver's.
@@ -126,22 +144,79 @@ def written_results(path):
     return results
 
 
-def reserve_seconds():
-    """The longest `run` can take: every read at its full deadline and pacing, plus every wait."""
-    call = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
-    # freeze_workload.sample: the head, then each recent block and its logs, the quote probes,
-    # and the head again.
-    sampling = 1 + 2 * RECENT_BLOCKS + REPLICATES * QUOTE_ATTEMPTS_PER_REPLICATE + 1
-    constants = sum(map(len, CONSTANT_INPUTS.values())) * len(CONSTANT_PHASES)
-    requests = REPLICATES * (sum(len(phases(scenario)) for scenario in SCENARIO_METHODS)
-                             + len(EXTENSIONS) * len(("cold", "warm"))) + constants
-    head_changes = REPLICATES * sum("head_change" in phases(scenario) for scenario in SCENARIO_METHODS)
+# One read at its full deadline and pacing.
+CALL_SECONDS = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
+
+
+def sampling_seconds():
+    """The longest freeze_workload.sample can take: the head, then each recent block and its logs,
+    the quote probes, and the head again, each read at its full deadline and pacing."""
+    return CALL_SECONDS * (1 + 2 * RECENT_BLOCKS + REPLICATES * QUOTE_ATTEMPTS_PER_REPLICATE + 1)
+
+
+def driving_seconds(requests, head_changes):
+    """The longest compare.py attach can take on a workload of REQUESTS cases, HEAD_CHANGES of
+    them in the head-change phase."""
     # The driver confirms the anchor, then sends each request, to each service.
     driving = len(compare.ARMS) * (1 + requests)
     controls = len(compare.ARMS) * CONTROL_READS
     checks = READINESS_CHECKS * len(compare.ARMS) * compare.LOCAL_TIMEOUT_SECONDS
     waits = head_changes * compare.HEAD_WAIT_MS / 1000
-    return math.ceil(call * (sampling + driving + controls) + checks + waits)
+    return CALL_SECONDS * (driving + controls) + checks + waits
+
+
+def full_cohort():
+    """The number of cases in a full cohort, and how many are in the head-change phase."""
+    constants = sum(map(len, CONSTANT_INPUTS.values())) * len(CONSTANT_PHASES)
+    requests = REPLICATES * (sum(len(phases(scenario)) for scenario in SCENARIO_METHODS)
+                             + len(EXTENSIONS) * len(("cold", "warm"))) + constants
+    head_changes = REPLICATES * sum("head_change" in phases(scenario) for scenario in SCENARIO_METHODS)
+    return requests, head_changes
+
+
+def reserve_seconds():
+    """The longest one full cohort can take: every read at its full deadline and pacing, plus
+    every wait."""
+    return math.ceil(sampling_seconds() + driving_seconds(*full_cohort()))
+
+
+def cohort_size(cases):
+    """The number of CASES, and how many of them are in the head-change phase."""
+    return len(cases), sum(case["phase"] == "head_change" for case in cases)
+
+
+def family_sizes(cases):
+    """Each family's cohort_size."""
+    members = {}
+    for case in cases:
+        members.setdefault(family(case["case_id"]), []).append(case)
+    return {name: cohort_size(group) for name, group in members.items()}
+
+
+def family(case_id):
+    """A case's name without its phase: the cold, warm and head-change cases of one input share
+    it, so a warm case is never sent again without the cold case before it."""
+    return case_id.partition("/")[2]
+
+
+def ready(urls, until):
+    """True once every readiness URL answers 200, polled at compare.py's readiness interval;
+    False if that has not happened by UNTIL (seconds since the epoch)."""
+    while True:
+        left = until - time.time()
+        if left <= 0:
+            return False
+        if all(answers_ready(url, min(compare.LOCAL_TIMEOUT_SECONDS, left)) for url in urls):
+            return True
+        time.sleep(max(0, min(compare.READY_POLL_SECONDS, until - time.time())))
+
+
+def answers_ready(url, timeout):
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            return response.status == 200
+    except (OSError, URLError, ValueError):
+        return False
 
 
 def go_listeners(log, pid, deadline):
@@ -207,49 +282,86 @@ def extend(workload, snapshot):
                          + by_phase["head_change"])}
 
 
-def judge(run):
-    """Classifies every pair of a sealed compare.py run and decides the run."""
-    manifest = report.load_json(run / "manifest.json")
-    spawn = manifest["mode"] == "spawn"
+# Pair notes that leave the pair to a later cohort when its cohort stopped: the stop can be why.
+NOT_SENT = "not sent to both services with the same parameters"
+NO_ANSWER = "a service gave no answer"
+
+
+def judge(runs):
+    """Classifies every pair of the sealed compare.py runs, one cohort each, in the order they
+    ran, and decides the conformance run.
+
+    A pair with a peer-availability refusal, and a pair of a cohort that stopped that was not
+    sent, not answered, or answered without block evidence, is left to a later cohort: it is
+    counted as unavailable, never as a difference. Its family is pending until a later cohort
+    sends it."""
     counts = {method: Counter() for method in sorted(CHECKED_METHODS - report.UNPINNED_METHODS)}
     diagnostic = {method: Counter() for method in sorted(report.UNPINNED_METHODS)}
-    differences, unanswered, unsampled, reasons, anchors = [], [], [], [], []
-    for cohort in manifest["cohorts"]:
-        path = report.cohort_path(run, cohort["directory"])
-        if not (path / "workload.json").exists():
-            reasons.append(f"{cohort['directory']} was not run")
-            continue
-        plan = report.load_json(path / "workload.json", parse_float=Decimal)
-        snapshot = report.load_json(path / "snapshot.json") if (path / "snapshot.json").exists() else None
-        rows, requests, _ = report.observations(path / "rpc.jsonl")
-        written = written_results(path / "rpc.jsonl")
-        pins = report.BlockEvidence(cohort, plan, snapshot, rows, spawn=spawn)
-        if pins.anchor is not None:
-            anchors.append({"number": pins.anchor[0], "hash": pins.anchor[1], "confirmed": pins.bound})
-        if not pins.bound:
-            reasons.append(f"{cohort['directory']}: the anchor block was not confirmed on both services"
-                           " before and after the requests")
-        unsampled.extend({key: entry.get(key) for key in ("scenario", "method", "reason")}
-                         for entry in plan.get("unavailable", ()))
-        for case in plan["requests"]:
-            cid, method = case["case_id"], case["method"]
-            left, right = (requests.get((cid, role)) for role in report.ROLES)
-            entry = {"case_id": cid, "scenario": case["scenario"], "method": method, "phase": case["phase"],
-                     **{role: outcome(row) for role, row in zip(report.ROLES, (left, right))}}
-            if not case.get("compare", True) or method in report.UNPINNED_METHODS:
-                answered = report.matching_request(case, left, right) and left["outcome"] == right["outcome"] == "ok"
-                same = answered and report.json_equal(left["result"], right["result"])
-                diagnostic.setdefault(method, Counter())["equal" if same else
-                                                         "different" if answered else "unanswered"] += 1
+    differences, unanswered, unavailable, reasons, anchors, cohorts = [], [], [], [], [], []
+    unsampled, sent, pending = {}, [], None
+    for number, run in enumerate(runs, 1):
+        manifest = report.load_json(run / "manifest.json")
+        spawn = manifest["mode"] == "spawn"
+        complete = manifest.get("status") == "complete"
+        families, waiting, compared, anchor = set(), set(), 0, None
+        for cohort in manifest["cohorts"]:
+            path = report.cohort_path(run, cohort["directory"])
+            if not (path / "workload.json").exists():
                 continue
-            label, note = classify(case, left, right, written, pins)
-            counts.setdefault(method, Counter())[label.partition(" ")[0]] += 1
-            if label.startswith("different"):
-                differences.append({**entry, "group": group_of(method), "kind": label.partition(" ")[2]})
-            elif label != "identical":
-                unanswered.append({**entry, "note": note})
-    if manifest.get("status") != "complete":
-        reasons.append(f"the comparison stopped: {manifest.get('stop_reason')}")
+            plan = report.load_json(path / "workload.json", parse_float=Decimal)
+            snapshot = report.load_json(path / "snapshot.json") if (path / "snapshot.json").exists() else None
+            rows, requests, _ = report.observations(path / "rpc.jsonl")
+            written = written_results(path / "rpc.jsonl")
+            pins = report.BlockEvidence(cohort, plan, snapshot, rows, spawn=spawn)
+            if pins.anchor is not None:
+                anchor = pins.anchor[0]
+                anchors.append({"cohort": number, "number": pins.anchor[0], "hash": pins.anchor[1],
+                                "confirmed": pins.bound})
+            if complete and not pins.bound:
+                reasons.append(f"cohort {number}: the anchor block was not confirmed on both services"
+                               " before and after the requests")
+            for entry in plan.get("unavailable", ()):
+                item = {key: entry.get(key) for key in ("scenario", "method", "reason")}
+                unsampled[json.dumps(item, sort_keys=True)] = item
+            for case in plan["requests"]:
+                cid, method = case["case_id"], case["method"]
+                families.add(family(cid))
+                left, right = (requests.get((cid, role)) for role in report.ROLES)
+                entry = {"cohort": number, "case_id": cid, "scenario": case["scenario"], "method": method,
+                         "phase": case["phase"],
+                         **{role: outcome(row) for role, row in zip(report.ROLES, (left, right))}}
+                if not case.get("compare", True) or method in report.UNPINNED_METHODS:
+                    answered = (report.matching_request(case, left, right)
+                                and left["outcome"] == right["outcome"] == "ok")
+                    same = answered and report.json_equal(left["result"], right["result"])
+                    diagnostic.setdefault(method, Counter())["equal" if same else
+                                                             "different" if answered else "unanswered"] += 1
+                    continue
+                label, note = classify(case, left, right, written, pins)
+                if not complete and (label == "unpinned" or note in (NOT_SENT, NO_ANSWER)):
+                    label, note = "unavailable", f"{note or 'answered alike, without block evidence'}; the cohort stopped"
+                counts.setdefault(method, Counter())[label.partition(" ")[0]] += 1
+                if label == "unavailable":
+                    waiting.add(family(cid))
+                    unavailable.append({**entry, "note": note})
+                    continue
+                compared += 1
+                if label.startswith("different"):
+                    differences.append({**entry, "group": group_of(method), "kind": label.partition(" ")[2]})
+                elif label != "identical":
+                    unanswered.append({**entry, "note": note})
+        sent.append(families)
+        cohorts.append({"cohort": number, "status": manifest.get("status"), "stop_reason": manifest.get("stop_reason"),
+                        "anchor": anchor, "compared": compared,
+                        "unavailable": sum(item["cohort"] == number for item in unavailable)})
+        pending = waiting | (pending - families if pending is not None else set())
+    for item in unavailable:
+        later = [number for number, families in enumerate(sent, 1)
+                 if number > item["cohort"] and family(item["case_id"]) in families]
+        item["sent_again_in"] = later[0] if later else None
+    if not any(cohort["status"] == "complete" for cohort in cohorts):
+        last = cohorts[-1]["stop_reason"] if cohorts else "no cohort ran"
+        reasons.append(f"no cohort completed: {last}")
     uncovered = [method for method, tally in counts.items() if not tally["identical"]]
     for group in GROUPS:
         count = sum(item["group"] == group for item in differences)
@@ -257,19 +369,22 @@ def judge(run):
             reasons.append(f"{group} pairs that differ: {count}")
     if uncovered:
         reasons.append(f"no identical pair for {', '.join(uncovered)}")
-    keys = ("identical", "different", "unpinned", "unanswered")
+    keys = ("identical", "different", "unpinned", "unanswered", "unavailable")
     totals = {group: Counter() for group in GROUPS}
     for method, tally in counts.items():
         totals[group_of(method)].update(tally)
     return {
         "schema": SCHEMA, "status": "fail" if reasons else "pass", "reasons": reasons, "anchors": anchors,
+        "cohorts": cohorts,
         "pairs": {key: totals["block-pinned"][key] for key in keys},
-        "constant_pairs": {key: totals["constant"][key] for key in ("identical", "different", "unanswered")},
+        "constant_pairs": {key: totals["constant"][key]
+                           for key in ("identical", "different", "unanswered", "unavailable")},
         "methods": [{"method": method, "group": group_of(method), **{key: tally[key] for key in keys}}
                     for method, tally in counts.items()],
         "diagnostic": [{"method": method, **{key: tally[key] for key in ("equal", "different", "unanswered")}}
                        for method, tally in diagnostic.items()],
-        "differences": differences, "unanswered": unanswered, "unsampled": unsampled, "uncovered": uncovered,
+        "differences": differences, "unanswered": unanswered, "unavailable": unavailable,
+        "pending": sorted(pending or ()), "unsampled": list(unsampled.values()), "uncovered": uncovered,
         "not_checked": NOT_CHECKED,
     }
 
@@ -282,10 +397,22 @@ def group_of(method):
     return "constant" if method in report.CONSTANT_METHODS else "block-pinned"
 
 
+def availability(row):
+    """The class of ROW's peer-availability refusal (AVAILABILITY_REFUSALS), or None."""
+    error = row.get("error") if row is not None and row["outcome"] == "rpc_error" else None
+    if not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != AVAILABILITY_CODE:
+        return None
+    return AVAILABILITY_REFUSALS.get(error.get("message"))
+
+
 def classify(case, left, right, written, pins):
-    """One pair's label (identical, different KIND, unpinned or unanswered) and a note."""
+    """One pair's label (identical, different KIND, unpinned, unanswered or unavailable) and a note."""
     if not report.matching_request(case, left, right):
-        return "unanswered", "not sent to both services with the same parameters"
+        return "unanswered", NOT_SENT
+    refusals = [f"{name} refused for peer availability ({availability(row)}: {row['error']['message']})"
+                for name, row in (("Go", left), ("Rust", right)) if availability(row)]
+    if refusals:
+        return "unavailable", "; ".join(refusals)
     cid = case["case_id"]
     upstream, candidate = written[cid, "upstream"], written[cid, "candidate"]
     if left["outcome"] == right["outcome"] == "ok":
@@ -308,7 +435,7 @@ def classify(case, left, right, written, pins):
     if "ok" in (left["outcome"], right["outcome"]) and "rpc_error" in (left["outcome"], right["outcome"]):
         # The paired driver counts an answer against a refusal as a difference.
         return "different outcome", None
-    return "unanswered", "a service gave no answer"
+    return "unanswered", NO_ANSWER
 
 
 def outcome(row):
@@ -325,14 +452,22 @@ def summary_lines(verdict):
     yield (f"{verdict['status'].upper()} {pairs['identical']} block-pinned pairs identical and "
            f"{pairs['different']} different, at {anchor}; {constants['identical']} constant pairs identical and "
            f"{constants['different']} different; {pairs['unpinned']} answered without block evidence, "
-           f"{pairs['unanswered'] + constants['unanswered']} unanswered")
+           f"{pairs['unanswered'] + constants['unanswered']} unanswered, "
+           f"{pairs['unavailable'] + constants['unavailable']} left to a later cohort")
+    for item in verdict["cohorts"]:
+        state = item["status"] if item["status"] == "complete" else f"{item['status']} ({item['stop_reason']})"
+        at = f" at block {item['anchor']:,}" if item["anchor"] is not None else ""
+        yield (f"NOTE cohort {item['cohort']}{at}: {state}; {item['compared']} pairs judged, "
+               f"{item['unavailable']} left to a later cohort")
     for item in verdict["methods"]:
         if item["group"] == "constant":
             yield (f"NOTE {item['method']} (constant): {item['identical']} identical, "
-                   f"{item['different']} different, {item['unanswered']} unanswered")
+                   f"{item['different']} different, {item['unanswered']} unanswered, "
+                   f"{item['unavailable']} left to a later cohort")
         else:
             yield (f"NOTE {item['method']}: {item['identical']} identical, {item['different']} different, "
-                   f"{item['unpinned']} without block evidence, {item['unanswered']} unanswered")
+                   f"{item['unpinned']} without block evidence, {item['unanswered']} unanswered, "
+                   f"{item['unavailable']} left to a later cohort")
     for item in verdict["diagnostic"]:
         yield (f"NOTE {item['method']} (no block pin, diagnostic only): {item['equal']} equal, "
                f"{item['different']} different, {item['unanswered']} unanswered")
@@ -343,6 +478,11 @@ def summary_lines(verdict):
     for item in verdict["unanswered"]:
         yield (f"NOTE not compared {item['method']} {item['case_id']}: Go {item['upstream']}, "
                f"Rust {item['candidate']}; {item['note']}")
+    for item in verdict["unavailable"]:
+        again = (f"sent again in cohort {item['sent_again_in']}" if item["sent_again_in"]
+                 else "not sent again before the deadline")
+        yield (f"NOTE left to a later cohort {item['method']} {item['case_id']} (cohort {item['cohort']}): "
+               f"{item['note']}; {again}")
     for item in verdict["unsampled"]:
         yield f"NOTE not sampled: {item['scenario']} {item['method']} ({item['reason']})"
     for reason in verdict["reasons"]:
@@ -350,7 +490,7 @@ def summary_lines(verdict):
 
 
 def tool(command, deadline):
-    """Runs one tool to completion, or stops it at the deadline."""
+    """Runs one tool to completion, or stops it at the deadline, and returns its exit status."""
     # Standard output carries the verdict lines only.
     process = subprocess.Popen([sys.executable, "-B", *map(str, command)], stdout=sys.stderr)
     try:
@@ -359,42 +499,78 @@ def tool(command, deadline):
         # compare.py stops its driver and seals its manifest on SIGTERM.
         process.terminate()
         process.wait()
-        raise SystemExit(f"{Path(command[0]).name} did not finish before the deadline")
+        print(f"{Path(command[0]).name} did not finish before the deadline", file=sys.stderr)
+        return process.returncode or 1
 
 
-def run(args):
-    args.out.mkdir()
-    inputs = args.out / "inputs"
-    inputs.mkdir()
-    snapshot, frozen, extended = (inputs / name for name in ("snapshot.json", "workload.json", "extended.json"))
-    for command in (
+def sample(args, snapshot, frozen):
+    """Samples and freezes a workload at the current head; True when both tools succeeded."""
+    return not any(tool(command, args.deadline) for command in (
         [HERE / "freeze_workload.py", "sample", "--rpc", args.upstream, "--seed", SEED,
          "--replicates", REPLICATES, "--timeout-ms", compare.RPC_TIMEOUT_MS, "--pace-ms", compare.PACE_MS,
          "--out", snapshot],
         [HERE / "freeze_workload.py", "freeze", "--snapshot", snapshot, "--out", frozen],
-    ):
-        if tool(command, args.deadline):
-            raise SystemExit("sampling the workload failed")
-    workload = extend(json.loads(frozen.read_text()), json.loads(snapshot.read_text()))
-    extended.write_text(json.dumps(workload, sort_keys=True, indent=2) + "\n")
-    comparison = args.out / "comparison"
-    cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))))
-    # No speed is reported, so the driver may use every CPU. The services keep their own disk
-    # limits (Go's --disk.limit, LitePulse's --disk.limit, lighthouse's database budget), and a
-    # service that stops serving fails compare.py's readiness check, so its free-space stop is off.
-    tool([HERE / "compare.py", "attach", "--driver", args.driver, "--out", comparison, "--driver-cpus", cpus,
-          "--startup-seconds", max(1, int(args.deadline - time.time())), "--min-free-bytes", 0,
-          "--upstream", args.upstream, "--candidate", args.candidate, "--upstream-ready", args.upstream_ready,
-          "--candidate-ready", args.candidate_ready, "--workload", extended], args.deadline)
-    if not (comparison / "manifest.json").exists():
-        raise SystemExit("compare.py stopped before it wrote its manifest")
-    # compare.py attach copies the frozen workload only; the snapshot gives the history pairs
-    # their block evidence, and its digest is the one the workload names.
-    for cohort in json.loads((comparison / "manifest.json").read_text())["cohorts"]:
-        if (comparison / cohort["directory"]).is_dir():
-            shutil.copyfile(snapshot, comparison / cohort["directory"] / "snapshot.json")
-    report.write_report([comparison], comparison)
-    verdict = judge(comparison)
+    ))
+
+
+def run(args):
+    """Sends cohorts until every family has been judged in one, or no further cohort fits before
+    the deadline, then judges them all."""
+    args.out.mkdir()
+    runs, pending, complete, sizes = [], None, False, {}
+    urls = (args.upstream_ready, args.candidate_ready)
+    while pending is None or pending or not complete:
+        # A cohort sends the pending families again, or every case when none is pending. The
+        # caller reserved the first cohort's time (`reserve`), and compare.py waits for readiness
+        # within it; a later cohort starts only once both services are ready in time for it to
+        # finish before the deadline.
+        resend = pending or None
+        size = tuple(map(sum, zip(*(sizes[name] for name in resend)))) if resend else full_cohort()
+        budget = sampling_seconds() + driving_seconds(*size)
+        if runs and not ready(urls, args.deadline - budget):
+            print(f"no further cohort: the services were not both ready {math.ceil(budget)} s before the deadline",
+                  file=sys.stderr)
+            break
+        cohort = args.out / f"cohort-{len(runs) + 1}"
+        inputs = cohort / "inputs"
+        inputs.mkdir(parents=True)
+        snapshot, frozen, extended = (inputs / name for name in ("snapshot.json", "workload.json", "extended.json"))
+        if not sample(args, snapshot, frozen):
+            if not runs:
+                raise SystemExit("sampling the workload failed")
+            print("no further cohort: sampling the workload failed", file=sys.stderr)
+            break
+        workload = extend(json.loads(frozen.read_text()), json.loads(snapshot.read_text()))
+        sizes.update(family_sizes(workload["requests"]))
+        if resend:
+            workload["requests"] = [case for case in workload["requests"] if family(case["case_id"]) in resend]
+            if not workload["requests"]:
+                print("no further cohort: no pending case was sampled at the new anchor", file=sys.stderr)
+                break
+        extended.write_text(json.dumps(workload, sort_keys=True, indent=2) + "\n")
+        comparison = cohort / "comparison"
+        cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))))
+        # No speed is reported, so the driver may use every CPU. The services keep their own disk
+        # limits (Go's --disk.limit, LitePulse's --disk.limit, lighthouse's database budget), and a
+        # service that stops serving fails compare.py's readiness check, so its free-space stop is
+        # off. compare.py may wait for readiness until this cohort's own time is left.
+        startup = max(1, int(args.deadline - driving_seconds(*cohort_size(workload["requests"])) - time.time()))
+        tool([HERE / "compare.py", "attach", "--driver", args.driver, "--out", comparison, "--driver-cpus", cpus,
+              "--startup-seconds", startup, "--min-free-bytes", 0,
+              "--upstream", args.upstream, "--candidate", args.candidate, "--upstream-ready", args.upstream_ready,
+              "--candidate-ready", args.candidate_ready, "--workload", extended], args.deadline)
+        if not (comparison / "manifest.json").exists():
+            raise SystemExit("compare.py stopped before it wrote its manifest")
+        # compare.py attach copies the frozen workload only; the snapshot gives the history pairs
+        # their block evidence, and its digest is the one the workload names.
+        for item in json.loads((comparison / "manifest.json").read_text())["cohorts"]:
+            if (comparison / item["directory"]).is_dir():
+                shutil.copyfile(snapshot, comparison / item["directory"] / "snapshot.json")
+        report.write_report([comparison], comparison)
+        runs.append(comparison)
+        verdict = judge(runs)
+        pending, complete = set(verdict["pending"]), any(item["status"] == "complete" for item in verdict["cohorts"])
+    verdict = judge(runs)
     (args.out / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n")
     for line in summary_lines(verdict):
         print(line)
@@ -420,7 +596,7 @@ def main(argv=None):
     grow.add_argument("--workload", type=Path, required=True)
     grow.add_argument("--out", type=Path, required=True)
     decide = modes.add_parser("verdict")
-    decide.add_argument("run", type=Path)
+    decide.add_argument("run", type=Path, nargs="+", help="each cohort's compare.py run, in the order they ran")
     decide.add_argument("--out", type=Path)
     args = cli.parse_args(argv)
     if args.mode == "run":
