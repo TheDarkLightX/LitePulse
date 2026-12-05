@@ -2,14 +2,16 @@
 
 use std::{
     fmt,
-    fs::File,
-    io::{self, Read},
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -40,6 +42,23 @@ impl JwtSecret {
 
     pub fn read(path: impl AsRef<Path>) -> Result<Self, SecretError> {
         read_secret(File::open(path).map_err(SecretError::Io)?)
+    }
+
+    /// Writes a new secret from the operating system's random source to `path`,
+    /// as one line of hex that only the file's owner can read. An existing file
+    /// is never replaced.
+    pub fn create(path: impl AsRef<Path>) -> io::Result<()> {
+        let mut secret = [0; SECRET_BYTES];
+        OsRng
+            .try_fill_bytes(&mut secret)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(format!("{}\n", hex::encode(secret)).as_bytes())?;
+        file.sync_all()
     }
 
     pub fn authorize(&self, authorization: Option<&str>) -> Result<(), AuthError> {
@@ -366,6 +385,27 @@ mod tests {
         let response = AuthError::MissingToken.response();
         assert_eq!(response.status, "401 Unauthorized");
         assert_eq!(response.body, b"missing token\n");
+    }
+
+    #[test]
+    fn creates_an_owner_only_secret_that_reads_back_and_never_replaces_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!("litepulse-jwt-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("jwt.hex");
+        JwtSecret::create(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 2 * SECRET_BYTES + 1);
+        assert!(text.ends_with('\n'));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(JwtSecret::read(&path).is_ok());
+        let error = JwtSecret::create(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

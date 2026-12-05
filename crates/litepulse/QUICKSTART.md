@@ -3,6 +3,100 @@
 LitePulse needs a trusted PulseChain Beacon REST endpoint. It discovers execution
 peers and checks their state proofs against headers anchored to that Beacon node.
 
+## Install as a background service (Linux)
+
+One command installs LitePulse together with lighthouse-pulse, the PulseChain
+consensus client that LitePulse trusts. Both run as background services that
+start at boot and restart after a failure. The command waits until LitePulse
+answers a balance read it has verified, or until a service fails. Ctrl-C ends
+only the wait; the services keep running. Set `LITEPULSE_WAIT=SECONDS` to
+bound the wait.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
+```
+
+The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
+and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
+release archive and checks it against the checksum file published with the
+release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
+written in the installer itself. Nothing needs editing.
+
+To read the installer before running it, download it first:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh
+less install.sh
+sh install.sh
+```
+
+Run as root (for example `curl ... | sudo sh`), the install creates system
+services that run as a `litepulse` account and start at boot. Run as another
+user, it creates that user's services. They start at login, and at boot once
+lingering is on. The install turns lingering on where the system allows it,
+and otherwise prints the one command that does (`sudo loginctl enable-linger
+USER`).
+
+| What | Root install | User install |
+| --- | --- | --- |
+| `litepulse` program | `/usr/local/bin/litepulse` | `~/.local/bin/litepulse` |
+| lighthouse and its launcher | `/usr/local/lib/litepulse/` | `~/.local/share/litepulse/` |
+| Data: JWT secret, `litepulse/`, `lighthouse/`, `service.json` | `/var/lib/litepulse/` | `~/.local/share/litepulse/` |
+| Units `litepulse.service` and `litepulse-lighthouse.service` | `/etc/systemd/system/` | `~/.config/systemd/user/` |
+
+The services listen on loopback only:
+
+| Port | Service |
+| --- | --- |
+| `127.0.0.1:8545` | LitePulse JSON-RPC, dashboard, `/ready`, `/api/status`, `/metrics` |
+| `127.0.0.1:8551` | LitePulse's Engine API, for lighthouse only (JWT) |
+| `127.0.0.1:5052` | lighthouse REST, which LitePulse reads |
+| `9000` TCP and UDP, `9001` UDP | lighthouse peer-to-peer (outbound connections suffice) |
+
+Pass `--listen`, `--engine-port`, `--beacon-port` or `--p2p-port` to the
+installer to choose others, and `--network pulsechain-testnet-v4` for the
+testnet. The install checks that every port is free before it writes any file.
+
+### Manage the services
+
+```sh
+litepulse service status            # both services, lighthouse's sync, readiness, a verified read
+litepulse service status --wait     # wait until all of that is good, or a service fails
+litepulse service logs -f           # follow both services' logs
+litepulse service stop              # stop both; start starts both again
+litepulse service uninstall         # remove both services and programs, keep the data
+litepulse service uninstall --purge # also delete the data and the litepulse account
+```
+
+For a user install, run `~/.local/bin/litepulse` if `~/.local/bin` is not on
+your `PATH` yet; it is added at your next login on Debian and Ubuntu.
+`litepulse service status` exits 0 only when both services run, LitePulse is
+ready, and a balance read carries the block it was verified against. It exits
+1 otherwise, and 2 when it cannot run.
+
+Running the installer again upgrades in place: it stops both services,
+replaces the programs and units, keeps the data, the JWT secret and the
+choices recorded in `service.json`, and starts both again. lighthouse starts
+from a fresh checkpoint sync at every start and re-checkpoints when its
+database outgrows 2,000 MB, as in the Compose stack. LitePulse keeps its node
+key and remembered peers in `litepulse/`.
+
+### Point your wallet at it
+
+Wait until `litepulse service status` exits 0. Then, in your wallet's network
+settings, open the PulseChain network (chain ID 369) and change its RPC URL to
+`http://127.0.0.1:8545`, or add that URL and select it. If the wallet has no
+PulseChain network, add one with chain ID `369`, currency symbol `PLS` and that
+RPC URL. A web page cannot do this step for you: under EIP-3085, wallets refuse
+a page's request to add an `http:` RPC URL or a chain ID they already have.
+
+### Other systems
+
+macOS (launchd) and Windows are not supported by the installer or by
+`litepulse service` yet: neither could be tested here. On those systems, run
+LitePulse from source or in Docker as described below, with your own
+lighthouse-pulse.
+
 ## Run from source
 
 Install Rust with `rustup` and run the commands from the repository root. Cargo

@@ -35,6 +35,7 @@ use litepulse::{
     submit::Relay,
 };
 
+mod service;
 mod settings;
 
 use settings::Flag;
@@ -495,6 +496,19 @@ fn report_drain(listener: &str, drain: Drain) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == "service")
+    {
+        // 0: done or all good; 1: `status` found something not good; 2: refused.
+        std::process::exit(match service::main(env::args_os().skip(2)) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("litepulse service: {error}");
+                2
+            }
+        });
+    }
     let authority = HeadAuthority::take(Keccak).ok_or("consensus authority already acquired")?;
     let Some(settings) = settings(authority)? else {
         print!("{}", settings::help());

@@ -337,7 +337,10 @@ impl Flags {
 }
 
 pub(super) fn help() -> String {
-    let mut help = String::from("Usage: litepulse [--beacon URL] [OPTIONS]\n\n");
+    let mut help = String::from(
+        "Usage: litepulse [--beacon URL] [OPTIONS]\n       \
+         litepulse service install|start|stop|status|logs|uninstall (see litepulse service --help)\n\n",
+    );
     for row in rows() {
         writeln!(
             help,

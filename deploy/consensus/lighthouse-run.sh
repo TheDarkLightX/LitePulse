@@ -15,23 +15,34 @@
 # restarted here on its existing database (no re-checkpoint) with discovery
 # disabled, dialing those peers. Once fewer than LH_MIN_PEERS remain, it is
 # restarted with discovery on to find new ones.
+#
+# The LH_* settings below default to the Compose stack's layout; the
+# `litepulse service` units set them for a local install.
 set -u
 
-DATADIR=/blockchain/consensus/lighthouse
+LIGHTHOUSE=${LH_BINARY:-lighthouse}
+DATADIR=${LH_DATADIR:-/blockchain/consensus/lighthouse}
+NETWORK=${LH_NETWORK:-pulsechain}
+CHECKPOINT=${LH_CHECKPOINT_URL:-https://checkpoint.pulsechain.com}
+EXECUTION=${LH_EXECUTION_ENDPOINT:-http://execution:8551}
+JWT=${LH_JWT:-/blockchain/jwt.hex}
+HTTP_ADDRESS=${LH_HTTP_ADDRESS:-0.0.0.0}
+HTTP_PORT=${LH_HTTP_PORT:-3500}
+P2P_PORT=${LH_P2P_PORT:-13000}
 PEERS=$DATADIR/known-peers.txt
 FRESH=${LH_FRESH_START:-false}
 BUDGET_MB=${LH_DB_BUDGET_MB:-0}
 CHECK=${LH_CHECK_SECONDS:-300}
 MIN_PEERS=${LH_MIN_PEERS:-3}
 
-# api PATH prints the body of GET http://127.0.0.1:3500PATH (the image has no
-# curl or wget).
+# api PATH prints the body of GET http://127.0.0.1:$HTTP_PORT PATH (the image has
+# no curl or wget).
 api() {
   perl -MIO::Socket::INET -e '
     alarm 10;
-    my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1:3500", Timeout => 5) or exit 1;
+    my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$ARGV[1]", Timeout => 5) or exit 1;
     print $s "GET $ARGV[0] HTTP/1.0\r\nHost: localhost\r\n\r\n";
-    local $/; my $r = <$s> // ""; $r =~ s/^.*?\r\n\r\n//s; print $r;' "$1" 2>/dev/null
+    local $/; my $r = <$s> // ""; $r =~ s/^.*?\r\n\r\n//s; print $r;' "$1" "$HTTP_PORT" 2>/dev/null
 }
 
 # save_peers merges the connected outbound peers into $PEERS (newest first,
@@ -78,14 +89,14 @@ while :; do
     echo "lighthouse-run: discovery off, dialing $(wc -l < "$PEERS") known peers"
   fi
   # shellcheck disable=SC2086 # word lists
-  lighthouse bn \
-    --network=pulsechain \
+  "$LIGHTHOUSE" bn \
+    --network="$NETWORK" \
     --datadir="$DATADIR" \
-    --execution-endpoint=http://execution:8551 \
-    --execution-jwt=/blockchain/jwt.hex \
-    --checkpoint-sync-url=https://checkpoint.pulsechain.com \
-    --http --http-address=0.0.0.0 --http-port=3500 \
-    --port=13000 \
+    --execution-endpoint="$EXECUTION" \
+    --execution-jwt="$JWT" \
+    --checkpoint-sync-url="$CHECKPOINT" \
+    --http --http-address="$HTTP_ADDRESS" --http-port="$HTTP_PORT" \
+    --port="$P2P_PORT" \
     --target-peers="${CL_TARGET_PEERS:-50}" \
     --prune-payloads=true \
     --logfile-max-number=0 \

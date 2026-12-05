@@ -9,8 +9,11 @@ cargo build --locked --release -p litepulse
 ./target/release/litepulse --beacon http://127.0.0.1:3500
 ```
 
-See [Run LitePulse](QUICKSTART.md) for lighthouse-pulse, a balance check,
-Docker Compose, systemd, and troubleshooting. If the Go service occupies the
+On Linux with systemd, one command installs LitePulse and lighthouse-pulse as
+background services: see
+[Install as a background service](QUICKSTART.md#install-as-a-background-service-linux).
+See [Run LitePulse](QUICKSTART.md) also for a balance check, Docker Compose,
+a hand-made systemd unit, and troubleshooting. If the Go service occupies the
 wallet port, add `--listen 127.0.0.1:8546` to the Rust command.
 
 ## Trust
