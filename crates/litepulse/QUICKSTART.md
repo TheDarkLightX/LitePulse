@@ -90,6 +90,37 @@ from a fresh checkpoint sync at every start and re-checkpoints when its
 database outgrows 2,000 MB, as in the Compose stack. LitePulse keeps its node
 key and remembered peers in `litepulse/`.
 
+### How long it takes
+
+The install is one command; the wallet needs one settings change. The
+repository's Install workflow (`.github/workflows/install.yml`) measures the
+rest on fresh GitHub-hosted Ubuntu 24.04 machines (4 CPUs, 16 GB of memory,
+systemd 255) against PulseChain mainnet. Two runs on 2026-12-05 gave:
+
+| From the command or event to the result | Run 47467068673 (commit bf3a0d2) | Run 47470902061 (commit 4fb8310) |
+| --- | --- | --- |
+| Root install (the one command), until a verified balance read | 318.6 s | 247.7 s |
+| User install (the same command), until a verified balance read | not measured (a bug, fixed since, stopped it) | 1,776.4 s |
+| LitePulse killed with `kill -9`, until it runs again | 35.2 s | 35.3 s |
+| lighthouse killed with `kill -9`, until it runs again | 1.0 s | 1.0 s |
+| After both restarts, until a verified read | 25.1 s | 25.1 s |
+| Running the installer again (upgrade), until a verified read | 33.7 s | 28.6 s |
+| Peak memory after the root install: LitePulse / lighthouse | 19.0 MB / 941.1 MB | 11.7 MB / 1,021.6 MB |
+
+Both runs installed LitePulse from an archive built in the run. The first
+downloaded lighthouse-pulse from GitLab inside each install; the second used a
+copy it had downloaded once, in 1 s. In the second run's fresh installs,
+nearly all of the time went to finding the first execution peers that serve
+state: the status poll (every 5 s) first saw them about 238 s into the root
+install and about 1,746 s into the user install. A first start can therefore
+take minutes or longer; `litepulse service status` shows what is still
+pending. A restart or an upgrade keeps LitePulse's node key and remembered
+peers; in both runs those reads came back within 35 s. The units set the
+restart delays: 35 s for LitePulse and systemd's default 100 ms for
+lighthouse; the check polls once a second. Neither run rebooted the machine: the boot start is read from the units, which are
+enabled and wanted by `multi-user.target` (root) or `default.target` (user,
+with lingering on).
+
 ### Point your wallet at it
 
 Wait until `litepulse service status` exits 0. Then, in your wallet's network
