@@ -297,11 +297,21 @@ impl<'a> arbitrary::Arbitrary<'a> for SignedAuthorization {
             NonZeroScalar,
             ecdsa::{SigningKey, signature::hazmat::PrehashSigner},
         };
-        use rand::{SeedableRng, rngs::StdRng};
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
 
         let rng_seed = u.arbitrary::<[u8; 32]>()?;
         let mut rand_gen = StdRng::from_seed(rng_seed);
-        let signing_key: SigningKey = NonZeroScalar::random(&mut rand_gen).into();
+        // k256 0.14 takes rand_core 0.10 generators. Draw the scalar as k256 0.13's
+        // `NonZeroScalar::random` did (32 bytes, rejected when zero or not below the
+        // order), so a seed still gives the same key.
+        let scalar: NonZeroScalar = loop {
+            let mut bytes = k256::FieldBytes::default();
+            rand_gen.fill_bytes(&mut bytes);
+            if let Some(scalar) = NonZeroScalar::from_repr(bytes).into() {
+                break scalar;
+            }
+        };
+        let signing_key: SigningKey = scalar.into();
 
         let inner = u.arbitrary::<Authorization>()?;
         let signature_hash = inner.signature_hash();

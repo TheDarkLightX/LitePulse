@@ -291,7 +291,7 @@ default-features = false
 version = "1"
 
 [dependencies.k256]
-version = "0.13"
+version = "0.14"
 features = ["ecdsa"]
 optional = true
 default-features = false
@@ -302,7 +302,8 @@ optional = true
 default-features = false
 
 [dependencies.paste]
-version = "1.0"
+version = "0.2.3"
+package = "pastey"
 
 [dependencies.postgres-types]
 version = "0.2.6"
