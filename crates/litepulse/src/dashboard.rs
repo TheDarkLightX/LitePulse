@@ -113,6 +113,22 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_omits_unused_verification_counters() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        for unused in [
+            "s.verified",
+            "proofsFailed",
+            r#"id="proofs""#,
+            "cacheHitRatio",
+        ] {
+            assert!(!page.contains(unused), "{unused}");
+        }
+        for measured in [r#"id="requests""#, r#"id="latency""#] {
+            assert!(page.contains(measured), "{measured}");
+        }
+    }
+
+    #[test]
     fn status_text_is_never_inserted_as_markup() {
         let page = std::str::from_utf8(PAGE).unwrap();
         for sink in [

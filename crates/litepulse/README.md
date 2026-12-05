@@ -417,7 +417,6 @@ omitted until they can be reported.
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
 | `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
 | `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest canonical blocks with a held body (`bodiesFrom`) and held receipts (`receiptsFrom`). A held floor is null when no such block is held. The floors can have holes above them. |
-| `verified` | Reserved fields `proofs`, `proofsFailed`, `headers`, `receipts`, `codes`, and `cacheHitRatio` currently report null. |
 | `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
 | `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
 

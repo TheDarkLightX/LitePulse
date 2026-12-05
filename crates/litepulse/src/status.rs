@@ -885,7 +885,6 @@ impl Snapshot {
             ("historyCoverage".into(), coverage.map_or(Value::Null, HistoryCoverage::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
             ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from, "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from), "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from)})),
-            ("verified".into(), json!({"proofs": null, "proofsFailed": null, "headers": null, "receipts": null, "codes": null, "cacheHitRatio": null})),
             ("rpc".into(), json!({
                 "requests": self.rpc.map(|rpc| rpc.requests),
                 "avgLatencyMs": self.rpc.filter(|rpc| rpc.requests > 0).map(|rpc| rpc.duration.as_secs_f64() * 1000.0 / rpc.requests as f64),
@@ -1501,6 +1500,12 @@ mod tests {
         let stale = snapshot.status_json();
         assert_eq!(stale.pointer("/window/bodiesFrom"), Some(&Value::Null));
         assert_eq!(stale.pointer("/window/receiptsFrom"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn status_omits_unused_verification_counters() {
+        let status = Status::new().snapshot(None, Usage::default()).status_json();
+        assert!(status.get("verified").is_none());
     }
 
     // A wall-clock step larger than any head age, in either direction.
