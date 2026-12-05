@@ -73,8 +73,10 @@ In the other 13 types, the rule fixed before the runs showed no difference:
 - **Six first reads** (balance, code, nonce, gas estimate and two contract calls) were close. In one, a first
   `eth_getCode`, the Rust median was slower: 81 ms against 72 ms.
 
-Later commits were not re-measured. The full table, the method, the data and the command that reproduces the report
-are in [bench/results/2026-12-04](bench/results/2026-12-04/README.md).
+Later commits were not re-measured. Since then the Go service has also moved to Go 1.27 and newer modules, including
+x/crypto's pure-Go Keccak and the GODEBUG defaults of Go 1.26, and neither service's speed at the current commit was
+measured. The full table, the method, the data and the command that reproduces the report are in
+[bench/results/2026-12-04](bench/results/2026-12-04/README.md).
 
 ## Building and testing the Rust crates
 
