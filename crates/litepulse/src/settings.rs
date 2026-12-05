@@ -15,20 +15,11 @@ pub(super) const LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8545);
 pub(super) const DATADIR: &str = "litepulse-data";
 
-// Connection and memory limits (README, Limits). No measurement is recorded
-// for any of these defaults, so each is a sizing choice that the caller can
-// change with its flag. Reaching one fails closed: the service closes the
-// connection, refuses the input or request, or uses a freshly checked value
-// without keeping it. It never keeps more than the cap and never answers from
-// unchecked data. Each cache charge includes its backing and indexes. The
-// test named beside each limit reaches it with a small cap.
-
-/// `--http.max-connections` and `--authrpc.max-connections`: one slot each
-/// for a wallet, a readiness poll, a control call and a metrics sampler. A
-/// connection past them is closed (runtime.rs,
-/// `bounded_listener_releases_capacity_after_refusal_and_recovers`). No
-/// Engine listener runs by default.
-pub(super) const HTTP_CONNECTIONS: NonZeroUsize = nonzero(4);
+// Connection and memory limits (README, Limits). Each cache charge includes
+// its backing and indexes. The limits are adjustable and fail closed.
+pub(super) const HTTP_CONNECTIONS: NonZeroUsize = litepulse::runtime::DEFAULT_HTTP_CONNECTIONS;
+// An adjustable starting point for bounding the Engine listener's buffers and workers.
+pub(super) const AUTH_CONNECTIONS: NonZeroUsize = nonzero(4);
 /// `--beacon.max-response-bytes`: a longer Beacon response is refused and no
 /// head is taken from it (head/beacon.rs,
 /// `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies`).
@@ -163,7 +154,7 @@ fn rows() -> Vec<Row> {
             "--http.max-connections",
             "connections",
             HTTP_CONNECTIONS.to_string(),
-            "A sizing choice: one slot each for a wallet, a readiness poll, a control call and a metrics sampler. A connection past them is closed (Limits).",
+            "Match Chromium and Firefox’s normal HTTP connection group, with one additional status-only connection.",
         ),
         row(
             HttpHosts,
@@ -351,8 +342,8 @@ fn rows() -> Vec<Row> {
             AuthConnections,
             "--authrpc.max-connections",
             "connections",
-            HTTP_CONNECTIONS.to_string(),
-            "A sizing choice: four slots, held apart from the public listener's. A connection past them is closed (Limits).",
+            AUTH_CONNECTIONS.to_string(),
+            "Adjust the independent memory and worker bound for overlapping Engine calls.",
         ),
     ]
 }

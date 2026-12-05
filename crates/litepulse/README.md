@@ -52,7 +52,7 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--help, -h` | switch | `off` | Print this reference and exit. |
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
-| `--http.max-connections` | connections | `4` | A sizing choice: one slot each for a wallet, a readiness poll, a control call and a metrics sampler. A connection past them is closed (Limits). |
+| `--http.max-connections` | connections | `6` | Match Chromium and Firefox’s normal HTTP connection group, with one additional status-only connection. |
 | `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
 | `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
@@ -79,7 +79,13 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--disk.watch` | directory paths | `empty` | Monitor only the execution data directory by default. |
 | `--authrpc.listen` | IP:port | `unset` | The authenticated Engine listener is opt-in. |
 | `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
-| `--authrpc.max-connections` | connections | `4` | A sizing choice: four slots, held apart from the public listener's. A connection past them is closed (Limits). |
+| `--authrpc.max-connections` | connections | `4` | Adjust the independent memory and worker bound for overlapping Engine calls. |
+
+Chromium’s `g_max_sockets_per_group` and Firefox’s
+`network.http.max-persistent-connections-per-server`, checked on 2026-12-05,
+both set the normal direct HTTP connection group to six. The extra public
+status connection serves bodyless `GET` or `HEAD` requests to `/ready`,
+`/api/status`, `/metrics`, and the dashboard, then closes.
 
 The Go RPC port and four block windows come from
 [`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L102),
@@ -135,21 +141,19 @@ after the newline reserves an attempt before the socket is opened.
 
 ## Limits
 
-The ten connection and memory limits in the flag table have no recorded
-measurement: no run of this service has recorded each store's peak charge
-over a full window with its command, machine and date. Each default is
-therefore a sizing choice. A caller can change it with its flag, and
-reaching it fails closed: the service closes the connection, refuses the
-input or the request, or uses a freshly checked value without keeping it.
-It never keeps more than the cap, and it never answers from unchecked data.
+The public RPC connection default follows the browser connection group
+described above. The other connection and memory defaults are sizing choices.
+Each cap can be changed with its flag. At the cap the service closes the
+connection, refuses the request, evicts held data, or uses a freshly checked
+value without keeping it.
 The constants and these reasons are in [`settings.rs`](src/settings.rs).
 `/api/status` reports each store's charge and cap under `retainedMemory`,
 and their sum as `ceilingBytes`.
 
 | Limit | Flag | Default | Reaching it | Test that reaches it |
 | --- | --- | --- | --- | --- |
-| Public connections | `--http.max-connections` | 4 connections | A further connection is closed at once, and memory stays at the cap. The four slots allow a wallet, a readiness poll, a control call and a metrics sampler at once. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
-| Engine connections | `--authrpc.max-connections` | 4 connections | As above, on the Engine listener, whose slots are separate. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers`; both listeners use `Server::with_connection_limit` |
+| Public connections | `--http.max-connections` | 6 RPC connections and 1 status connection | The additional slot serves a status request while all RPC connections are waiting. | `runtime.rs` `default_rpc_load_leaves_status_responsive` |
+| Engine connections | `--authrpc.max-connections` | 4 connections | Connections above the independent Engine cap are closed. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
 | Beacon response | `--beacon.max-response-bytes` | 5 MiB | A longer Beacon response, or event line, is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
 | Header cache | `--headers.cache-bytes` | 16 MiB | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
 | Body cache | `--history.body-cache-bytes` | 64 MiB | A body that does not fit is not kept, and the request that needs it gets `-32000` `recent block cache byte limit`. | `per_head.rs` `body_admission_refuses_and_counts_an_evicted_block_until_last_reader` |
@@ -440,8 +444,10 @@ Every way the service refuses a request, by layer. A JSON-RPC error's
 `message` gives the particular reason; the [source](src/) has each message
 text beside the condition that produces it.
 
-**Connections.** A connection beyond `--http.max-connections` (or
-`--authrpc.max-connections`) is accepted and closed at once, with no answer.
+**Connections.** The public listener closes a connection that exceeds its
+RPC slots and its status slot. If only the status slot is free, an RPC
+request receives HTTP 503 before the service reads its body. The Engine
+listener closes a connection above `--authrpc.max-connections`.
 
 **HTTP**, on both listeners unless noted:
 
@@ -459,6 +465,7 @@ text beside the condition that produces it.
 | `431 Request Header Fields Too Large` | `request headers too large` | The header exceeds 1 MiB. |
 | `500 Internal Server Error` | `request buffer unavailable` | The service could not allocate the request buffer. |
 | `501 Not Implemented` | `unsupported transfer encoding` | A `Transfer-Encoding` other than one `chunked`, or one on HTTP/1.0. |
+| `503 Service Unavailable` | `HTTP RPC connection limit` | The request needs an RPC slot and the only free public slot is reserved for status. |
 | `503 Service Unavailable` | the readiness JSON | `GET /ready` while a check is not passing (see [Readiness](#readiness-and-failure-behavior)). |
 
 **JSON-RPC errors** on the public listener, and for the `eth_`, `net_` and

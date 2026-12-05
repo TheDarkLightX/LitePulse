@@ -24,6 +24,13 @@ use crate::serve::{self, Request, RequestPhase, Response};
 // pulselite/cmd/pulselite/main.go:442–447.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+// One dedicated slot lets a status poll finish while all RPC slots are waiting.
+const STATUS_CONNECTIONS: usize = 1;
+// The normal direct HTTP connection group has six slots in Chromium's
+// net/socket/client_socket_pool_manager.cc and Firefox's modules/libpref/init/all.js.
+// Both sources checked 2026-12-05.
+pub const DEFAULT_HTTP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
+
 // After an accept or connection-registration error, such as running out of
 // file descriptors, wait as Go's `net/http` server does in `Server.Serve`
 // (Go 1.24 net/http/server.go:3420–3451; the Go service listens through
@@ -78,7 +85,10 @@ enum Admission {
 
 enum Connections {
     Dynamic(HashMap<u64, Connection>),
-    Bounded(Box<[Option<Connection>]>),
+    Bounded {
+        slots: Box<[Option<Connection>]>,
+        status_slot: Option<usize>,
+    },
 }
 
 impl Default for Connections {
@@ -88,10 +98,35 @@ impl Default for Connections {
 }
 
 impl Connections {
+    fn bounded(limit: NonZeroUsize, reserve_status: bool) -> io::Result<Self> {
+        let overflow =
+            || io::Error::new(io::ErrorKind::InvalidInput, "HTTP retained bytes overflow");
+        let slots = limit
+            .get()
+            .checked_add(if reserve_status {
+                STATUS_CONNECTIONS
+            } else {
+                0
+            })
+            .ok_or_else(overflow)?;
+        (size_of::<Option<Connection>>() + serve::HTTP_READ_BUFFER_BYTES)
+            .checked_mul(slots)
+            .ok_or_else(overflow)?;
+        let mut allocated = Vec::new();
+        allocated
+            .try_reserve_exact(slots)
+            .map_err(io::Error::other)?;
+        allocated.resize_with(slots, || None);
+        Ok(Self::Bounded {
+            slots: allocated.into_boxed_slice(),
+            status_slot: reserve_status.then_some(limit.get()),
+        })
+    }
+
     fn iter(&self) -> impl Iterator<Item = &Connection> {
         let (dynamic, bounded) = match self {
             Self::Dynamic(connections) => (Some(connections.values()), None),
-            Self::Bounded(slots) => (None, Some(slots.iter().flatten())),
+            Self::Bounded { slots, .. } => (None, Some(slots.iter().flatten())),
         };
         dynamic
             .into_iter()
@@ -102,14 +137,16 @@ impl Connections {
     fn len(&self) -> usize {
         match self {
             Self::Dynamic(connections) => connections.len(),
-            Self::Bounded(_) => self.iter().count(),
+            Self::Bounded { .. } => self.iter().count(),
         }
     }
 
     fn get_mut(&mut self, id: ConnectionId) -> Option<&mut Connection> {
         match (self, id) {
             (Self::Dynamic(connections), ConnectionId::Dynamic(id)) => connections.get_mut(&id),
-            (Self::Bounded(slots), ConnectionId::Slot(index)) => slots.get_mut(index)?.as_mut(),
+            (Self::Bounded { slots, .. }, ConnectionId::Slot(index)) => {
+                slots.get_mut(index)?.as_mut()
+            }
             _ => None,
         }
     }
@@ -119,7 +156,7 @@ impl Connections {
             (Self::Dynamic(connections), ConnectionId::Dynamic(id)) => {
                 connections.remove(&id);
             }
-            (Self::Bounded(slots), ConnectionId::Slot(index)) => slots[index] = None,
+            (Self::Bounded { slots, .. }, ConnectionId::Slot(index)) => slots[index] = None,
             _ => {}
         }
     }
@@ -139,7 +176,7 @@ pub struct HttpRetention {
 impl Shutdown {
     pub fn http_retention(&self) -> Option<HttpRetention> {
         let state = self.state();
-        let Connections::Bounded(slots) = &state.connections else {
+        let Connections::Bounded { slots, .. } = &state.connections else {
             return None;
         };
         let connections = state.connections.len();
@@ -264,7 +301,7 @@ impl Shutdown {
             return Ok(Admission::Stopping);
         }
         let next_id = state.next_id;
-        let id = match &mut state.connections {
+        let (id, status_only) = match &mut state.connections {
             Connections::Dynamic(connections) => {
                 let following_id = next_id
                     .checked_add(1)
@@ -277,9 +314,9 @@ impl Shutdown {
                     },
                 );
                 state.next_id = following_id;
-                ConnectionId::Dynamic(next_id)
+                (ConnectionId::Dynamic(next_id), false)
             }
-            Connections::Bounded(slots) => {
+            Connections::Bounded { slots, status_slot } => {
                 let Some(index) = slots.iter().position(Option::is_none) else {
                     return Ok(Admission::Full);
                 };
@@ -287,12 +324,13 @@ impl Shutdown {
                     socket: socket.try_clone()?,
                     active: false,
                 });
-                ConnectionId::Slot(index)
+                (ConnectionId::Slot(index), *status_slot == Some(index))
             }
         };
         Ok(Admission::Accepted(Lease {
             shutdown: self.clone(),
             id,
+            status_only,
         }))
     }
 
@@ -349,10 +387,37 @@ impl Drop for SignalMonitor {
 struct Lease {
     shutdown: Shutdown,
     id: ConnectionId,
+    status_only: bool,
+}
+
+pub(crate) fn status_slot_allows(phase: &RequestPhase<'_>) -> bool {
+    match phase {
+        RequestPhase::Headers {
+            method,
+            target,
+            accepts_html,
+            has_body,
+        } => {
+            let path = target.split('?').next().unwrap_or(target);
+            !has_body
+                && (crate::dashboard::wants(method, path, *accepts_html)
+                    || (matches!(*method, "GET" | "HEAD")
+                        && matches!(path, "/ready" | "/api/status" | "/metrics")))
+        }
+        // The reserve is returned after one response, even with HTTP keep-alive.
+        RequestPhase::Response => false,
+        RequestPhase::Begin | RequestPhase::Idle => true,
+    }
 }
 
 impl Lease {
-    fn transition(&self, phase: RequestPhase) -> bool {
+    fn transition(&self, phase: RequestPhase<'_>) -> bool {
+        if self.status_only && !status_slot_allows(&phase) {
+            return false;
+        }
+        if matches!(phase, RequestPhase::Headers { .. }) {
+            return true;
+        }
         let mut state = self.shutdown.state();
         if state.deadline.is_some() {
             return false;
@@ -389,16 +454,12 @@ impl Server {
     }
 
     pub fn with_connection_limit(listener: TcpListener, limit: NonZeroUsize) -> io::Result<Self> {
-        let limit = limit.get();
-        (size_of::<Option<Connection>>() + serve::HTTP_READ_BUFFER_BYTES)
-            .checked_mul(limit)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "HTTP retained bytes overflow")
-            })?;
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(limit).map_err(io::Error::other)?;
-        slots.resize_with(limit, || None);
-        Self::with_connections(listener, Connections::Bounded(slots.into_boxed_slice()))
+        Self::with_connections(listener, Connections::bounded(limit, false)?)
+    }
+
+    /// Bound the RPC connections and keep an additional connection for status requests.
+    pub fn with_status_reserve(listener: TcpListener, limit: NonZeroUsize) -> io::Result<Self> {
+        Self::with_connections(listener, Connections::bounded(limit, true)?)
     }
 
     fn with_connections(listener: TcpListener, connections: Connections) -> io::Result<Self> {
@@ -584,10 +645,71 @@ mod tests {
     #[test]
     fn connection_ceiling_overflow_refuses_before_allocating_slots() {
         let invalid = NonZeroUsize::new(usize::MAX).unwrap();
-        let error = Server::with_connection_limit(listener(), invalid)
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        for reserve_status in [false, true] {
+            let error = Connections::bounded(invalid, reserve_status).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!("0".parse::<NonZeroUsize>().is_err());
+        let Connections::Bounded { slots, status_slot } =
+            Connections::bounded(NonZeroUsize::MIN, false).unwrap()
+        else {
+            panic!("Engine listener must have a bounded registry");
+        };
+        assert_eq!(slots.len(), 1);
+        assert!(status_slot.is_none());
+    }
+
+    #[test]
+    fn default_rpc_load_leaves_status_responsive() {
+        // The comparison's loopback transport allowance bounds a prompt response.
+        const STATUS_DEADLINE: Duration = Duration::from_secs(1);
+        let cap = DEFAULT_HTTP_CONNECTIONS;
+        let server = Server::with_status_reserve(listener(), cap).unwrap();
+        let shutdown = server.shutdown_handle();
+        let address = server.local_addr();
+        let mut calls: Vec<_> = (0..cap.get()).map(|_| connect(&server)).collect();
+        let (entered, entered_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let worker = thread::spawn(move || {
+            server.serve(move |request| {
+                if request.method == "POST" {
+                    entered.send(())?;
+                    let (released, changed) = &*worker_gate;
+                    let _ = changed
+                        .wait_timeout_while(released.lock().unwrap(), SHUTDOWN_GRACE, |released| {
+                            !*released
+                        })
+                        .unwrap();
+                }
+                Ok(Response::json(b"{}".to_vec()))
+            })
+        });
+        for call in &mut calls {
+            call.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+        }
+        for _ in &calls {
+            entered_rx.recv_timeout(SHUTDOWN_GRACE).unwrap();
+        }
+        let full = shutdown.http_retention().unwrap();
+        assert_eq!(full.connections, cap.get());
+        assert_eq!(full.connection_cap, cap.get() + STATUS_CONNECTIONS);
+        let answers = ["/ready", "/api/status", "/metrics", "/dashboard"].map(|path| {
+            let mut client = TcpStream::connect_timeout(&address, STATUS_DEADLINE)?;
+            client.set_read_timeout(Some(STATUS_DEADLINE))?;
+            write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+            let mut answer = String::new();
+            client.read_to_string(&mut answer)?;
+            Ok::<_, io::Error>(answer)
+        });
+        let (released, changed) = &*gate;
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+        shutdown.stop();
+        assert_eq!(worker.join().unwrap().unwrap().timed_out_workers, 0);
+        for answer in answers {
+            assert!(answer.unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        }
     }
 
     #[test]

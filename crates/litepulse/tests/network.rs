@@ -214,3 +214,14 @@ fn answers_exactly_the_methods_the_readme_lists() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn zero_engine_connection_limit_is_refused_before_listening() {
+    let answer = Command::new(env!("CARGO_BIN_EXE_litepulse"))
+        .args(["--authrpc.max-connections", "0"])
+        .output()
+        .unwrap();
+    assert!(!answer.status.success());
+    let error = String::from_utf8(answer.stderr).unwrap();
+    assert!(error.contains("Zero"), "{error}");
+}
