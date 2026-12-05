@@ -48,13 +48,18 @@ install_from_empty() {
   local empty
   empty=$(mktemp -d)
   cd "$empty"
-  local start took
+  local start took output
+  output=$(mktemp)
   start=$(date +%s.%N)
-  "$@" "$installer" --archive "$archive" "${extra[@]}"
+  "$@" "$installer" --archive "$archive" "${extra[@]}" | tee "$output"
   took=$(since "$start")
   cd /
   rmdir "$empty" || fail "the installer left files in the folder it was run from"
   say "PASS one command from an empty folder to a verified read: $took s"
+  # The installer's own lines on the downloads, including any wait a server asked for.
+  { grep -E '^(Downloaded and checked|The server asks)' "$output" || true; } |
+    while read -r line; do say "NOTE $line"; done
+  rm "$output"
 }
 
 phase=${1:-}

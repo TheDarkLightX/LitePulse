@@ -20,7 +20,9 @@ The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
 and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
 release archive and checks it against the checksum file published with the
 release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
-written in the installer itself. Nothing needs editing.
+written in the installer itself. GitLab.com allows each address 60
+unauthenticated requests an hour; if it asks the installer to wait, the
+installer says for how long, waits, and tries once more. Nothing needs editing.
 
 To read the installer before running it, download it first:
 

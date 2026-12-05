@@ -69,13 +69,28 @@ esac
 for tool in tar sha256sum perl; do
   command -v "$tool" > /dev/null || fail "$tool is required"
 done
+# get URL FILE downloads once and leaves the response headers in $work/headers.
 if command -v curl > /dev/null; then
-  fetch() { curl -fsSL -o "$2" "$1"; }
+  get() { curl -fsSL -D "$work/headers" -o "$2" "$1"; }
 elif command -v wget > /dev/null; then
-  fetch() { wget -q -O "$2" "$1"; }
+  get() { wget -q -S -O "$2" "$1" 2> "$work/headers"; }
 else
   fail "curl or wget is required"
 fi
+
+# fetch URL FILE downloads, and waits once if the server asks. GitLab.com
+# answers 429 with a Retry-After header (seconds until the quota resets) once
+# an address has made 60 unauthenticated requests in an hour, as its
+# rate-limit documentation says; after that wait the quota is new, so one
+# more try follows.
+fetch() {
+  get "$1" "$2" && return 0
+  pause=$(tr -d '\r' < "$work/headers" | sed -n 's/^ *[Rr]etry-[Aa]fter: *\([0-9][0-9]*\)$/\1/p' | tail -n 1)
+  [ -n "$pause" ] || return 1
+  echo "The server asks this address to wait $pause s (a rate limit); waiting. Ctrl-C stops the install."
+  sleep "$pause"
+  get "$1" "$2"
+}
 
 started=$(date +%s)
 work=$(mktemp -d)
@@ -107,6 +122,7 @@ echo "$lighthouse_sha256  $lighthouse_archive" > "$work/lighthouse.sha256"
 (cd "$work" && sha256sum -c --quiet lighthouse.sha256) || fail "lighthouse-pulse archive checksum mismatch"
 mkdir "$work/lighthouse"
 tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse"
+echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
 
 "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@"
 
