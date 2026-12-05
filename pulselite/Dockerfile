@@ -3,7 +3,7 @@
 # sent, see /.dockerignore). All Go dependencies (including the go-pulse
 # packages used) are vendored in ./vendor, so the build downloads no Go
 # modules; GOPROXY=off makes any attempt fail instead of fetching.
-FROM golang:1.27-bookworm AS build
+FROM golang:1.27-trixie AS build
 ENV GOFLAGS=-mod=vendor GOPROXY=off
 WORKDIR /src/pulselite
 COPY pulselite/ .
@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags "-s -w -X github.com/pulsechainlite/pulselite/internal/engineapi.Version=$VERSION" \
       -o /out/ ./cmd/pulselite ./cmd/litecheck
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/pulselite /out/litecheck /usr/local/bin/
 EXPOSE 8545 8551 6060 30303 30303/udp
