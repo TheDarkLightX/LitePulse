@@ -1,0 +1,185 @@
+#!/bin/sh
+# Installs LitePulse and a local lighthouse-pulse consensus client as two
+# background services on Linux with systemd, then waits until LitePulse answers
+# a verified balance read.
+#
+#   curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
+#
+# Run as root, the services are system services that start at boot. Run as
+# another user, they are that user's services, which start at login, or at
+# boot once lingering is on (the install turns it on where it is allowed).
+#
+# Options:
+#   --archive FILE   install LitePulse from a release archive already on this
+#                    machine; FILE.sha256 must sit beside it
+#   --lighthouse-archive FILE
+#                    use a lighthouse-pulse portable archive already on this
+#                    machine; it must match the checksum below
+#   --no-wait        return once the services are started
+#   Other options go to `litepulse service install`, for example
+#   --network pulsechain-testnet-v4 or --listen 127.0.0.1:8546.
+#
+# Environment: LITEPULSE_VERSION selects the release to download.
+# LITEPULSE_WAIT=SECONDS bounds the wait for the verified read; without it the
+# installer waits until the read is verified or a service fails, and Ctrl-C
+# ends only the wait.
+set -eu
+
+LITEPULSE_VERSION=${LITEPULSE_VERSION:-v0.1.0}
+REPOSITORY=https://github.com/TheDarkLightX/LitePulse
+# lighthouse-pulse v2.5.1, the version the Compose stack runs. The release
+# publishes no checksums (its four asset links name only the programs), so
+# these are the SHA-256 of its portable archives as downloaded on 2026-12-05.
+LIGHTHOUSE_VERSION=v2.5.1
+LIGHTHOUSE_BASE=https://gitlab.com/pulsechaincom/lighthouse-pulse/-/jobs/13717573284/artifacts/raw/bin
+LIGHTHOUSE_SHA256_X86_64=687ac0ff9fa690bdea470693013d86855ccba96ad0fe71bde86730faa05afb9b
+LIGHTHOUSE_SHA256_AARCH64=22ebf9d90a7bee06aac4d0ee84dfb8ec5ee74ab4e5cf8c25a3155ef558251e94
+WAIT=${LITEPULSE_WAIT:-}
+# Download retries stop once their waits would pass an hour: GitLab.com counts
+# an address's unauthenticated requests per hour (60 each hour, its rate-limit
+# documentation), so after an hour the address has a new quota.
+RETRY_WINDOW=3600
+
+fail() {
+  echo "install: $*" >&2
+  exit 1
+}
+
+archive=""
+lighthouse_local=""
+wait=yes
+# The option whose value comes next, if any.
+want=""
+for arg in "$@"; do
+  shift
+  case $want in
+    --archive) archive=$arg want="" && continue ;;
+    --lighthouse-archive) lighthouse_local=$arg want="" && continue ;;
+  esac
+  case $arg in
+    --archive | --lighthouse-archive) want=$arg ;;
+    --archive=*) archive=${arg#--archive=} ;;
+    --lighthouse-archive=*) lighthouse_local=${arg#--lighthouse-archive=} ;;
+    --no-wait) wait=no ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+[ -z "$want" ] || fail "$want needs a file"
+case $WAIT in
+  *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds" ;;
+esac
+
+[ "$(uname -s)" = Linux ] || fail "this installer supports Linux with systemd; for other systems see $REPOSITORY/blob/main/crates/litepulse/QUICKSTART.md#other-systems"
+[ -d /run/systemd/system ] || fail "systemd is not running on this machine"
+case $(uname -m) in
+  x86_64 | amd64) arch=x86_64 lighthouse_sha256=$LIGHTHOUSE_SHA256_X86_64 ;;
+  aarch64 | arm64) arch=aarch64 lighthouse_sha256=$LIGHTHOUSE_SHA256_AARCH64 ;;
+  *) fail "no release for $(uname -m)" ;;
+esac
+for tool in tar sha256sum perl; do
+  command -v "$tool" > /dev/null || fail "$tool is required"
+done
+# get URL FILE downloads once and leaves the response headers in $work/headers.
+if command -v curl > /dev/null; then
+  get() { curl -fsSL -D "$work/headers" -o "$2" "$1"; }
+elif command -v wget > /dev/null; then
+  get() { wget -q -S -O "$2" "$1" 2> "$work/headers"; }
+else
+  fail "curl or wget is required"
+fi
+
+# The last HTTP status code and Retry-After seconds in $work/headers, if any.
+status() { tr -d '\r' < "$work/headers" | sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | tail -n 1; }
+retry_after() { tr -d '\r' < "$work/headers" | sed -n 's/^ *[Rr]etry-[Aa]fter: *\([0-9][0-9]*\)$/\1/p' | tail -n 1; }
+
+# fetch URL FILE downloads. After a transient answer (408, 429, 500, 502, 503
+# or 504, the codes curl's --retry treats as transient) it waits as long as
+# the server's Retry-After says, or else 1 s doubling each time (curl's own
+# retry backoff), and tries again, until the waits would pass RETRY_WINDOW.
+# Any other failure stops at once.
+fetch() {
+  waited=0
+  delay=1
+  while :; do
+    : > "$work/headers"
+    get "$1" "$2" && return 0
+    code=$(status)
+    case $code in
+      408 | 429 | 500 | 502 | 503 | 504) ;;
+      *) return 1 ;;
+    esac
+    pause=$(retry_after)
+    [ -n "$pause" ] || pause=$delay
+    if [ $((waited + pause)) -gt "$RETRY_WINDOW" ]; then
+      echo "The server answered $code and asks for $pause s more; the installer waits at most $RETRY_WINDOW s in all." >&2
+      return 1
+    fi
+    echo "The server answered $code; waiting $pause s before trying again. Ctrl-C stops the install."
+    sleep "$pause"
+    waited=$((waited + pause))
+    delay=$((delay * 2))
+  done
+}
+
+started=$(date +%s)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if [ -n "$archive" ]; then
+  [ -f "$archive" ] && [ -f "$archive.sha256" ] || fail "$archive and $archive.sha256 are required"
+  cp "$archive" "$archive.sha256" "$work/"
+  archive=$(basename "$archive")
+else
+  archive=litepulse-$LITEPULSE_VERSION-$arch-unknown-linux-musl.tar.gz
+  echo "Downloading LitePulse $LITEPULSE_VERSION"
+  release=$REPOSITORY/releases/download/$LITEPULSE_VERSION
+  fetch "$release/$archive" "$work/$archive" \
+    || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it), or build from source (QUICKSTART.md)"
+  fetch "$release/$archive.sha256" "$work/$archive.sha256" \
+    || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
+fi
+(cd "$work" && sha256sum -c --quiet "$archive.sha256") || fail "LitePulse archive checksum mismatch"
+mkdir "$work/litepulse"
+tar -xzf "$work/$archive" -C "$work/litepulse"
+litepulse=$(find "$work/litepulse" -type f -name litepulse | head -n 1)
+[ -n "$litepulse" ] || fail "no litepulse program in $archive"
+
+lighthouse_archive=lighthouse-$LIGHTHOUSE_VERSION-$arch-unknown-linux-gnu-portable.tar.gz
+if [ -n "$lighthouse_local" ]; then
+  [ -f "$lighthouse_local" ] || fail "$lighthouse_local is not a file"
+  cp "$lighthouse_local" "$work/$lighthouse_archive"
+else
+  echo "Downloading lighthouse-pulse $LIGHTHOUSE_VERSION"
+  fetch "$LIGHTHOUSE_BASE/$lighthouse_archive" "$work/$lighthouse_archive" \
+    || fail "could not download $LIGHTHOUSE_BASE/$lighthouse_archive. Run the installer again later, or pass --lighthouse-archive FILE with that file downloaded another way; it is checked against the same checksum"
+fi
+echo "$lighthouse_sha256  $lighthouse_archive" > "$work/lighthouse.sha256"
+(cd "$work" && sha256sum -c --quiet lighthouse.sha256) || fail "lighthouse-pulse archive checksum mismatch"
+mkdir "$work/lighthouse"
+tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse"
+echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
+
+"$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@"
+
+if [ "$(id -u)" = 0 ]; then
+  installed=/usr/local/bin/litepulse
+else
+  installed=$HOME/.local/bin/litepulse
+fi
+if [ "$wait" = no ]; then
+  echo "Started in $(($(date +%s) - started)) s. Check with: $installed service status"
+  exit 0
+fi
+if [ -n "$WAIT" ]; then
+  echo "Waiting up to $WAIT s for a verified answer"
+else
+  echo "Waiting for a verified answer; Ctrl-C ends the wait, and the services keep running"
+fi
+# $WAIT is empty or digits (checked above); unquoted, it adds nothing or one argument.
+# shellcheck disable=SC2086
+if "$installed" service status --wait $WAIT; then
+  echo "LitePulse answered a verified read $(($(date +%s) - started)) s after the install started."
+else
+  echo "Not verified yet after $(($(date +%s) - started)) s. The services keep trying; check with: $installed service status" >&2
+  exit 1
+fi

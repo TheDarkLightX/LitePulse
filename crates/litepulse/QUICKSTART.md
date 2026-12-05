@@ -3,6 +3,167 @@
 LitePulse needs a trusted PulseChain Beacon REST endpoint. It discovers execution
 peers and checks their state proofs against headers anchored to that Beacon node.
 
+## Install as a background service (Linux)
+
+One command installs LitePulse together with lighthouse-pulse, the PulseChain
+consensus client that LitePulse trusts. Both run as background services that
+start at boot and restart after a failure. The command waits until LitePulse
+answers a balance read it has verified, or until a service fails. Ctrl-C ends
+only the wait; the services keep running. Set `LITEPULSE_WAIT=SECONDS` to
+bound the wait.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
+```
+
+The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
+and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
+release archive and checks it against the checksum file published with the
+release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
+written in the installer itself. GitLab.com allows each address 60
+unauthenticated requests an hour. If a download server answers with a
+temporary error, the installer says so, waits as long as the server asks (or
+1 s, doubling), and tries again for up to an hour in all. With
+`--lighthouse-archive FILE` it uses a lighthouse-pulse archive you already
+have, after the same checksum check. Nothing needs editing.
+
+To read the installer before running it, download it first:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh
+less install.sh
+sh install.sh
+```
+
+Run as root (for example `curl ... | sudo sh`), the install creates system
+services that run as a `litepulse` account and start at boot. systemd
+sandboxes them: they can write only to `/var/lib/litepulse`, and they cannot
+see home directories or devices or change the kernel's settings. Run as another
+user, it creates that user's services. They start at login, and at boot once
+lingering is on. The install turns lingering on where the system allows it,
+and otherwise prints the one command that does (`sudo loginctl enable-linger
+USER`).
+
+| What | Root install | User install |
+| --- | --- | --- |
+| `litepulse` program | `/usr/local/bin/litepulse` | `~/.local/bin/litepulse` |
+| lighthouse and its launcher | `/usr/local/lib/litepulse/` | `~/.local/lib/litepulse/` |
+| Data: JWT secret, `litepulse/`, `lighthouse/`, `service.json` | `/var/lib/litepulse/` | `~/.local/share/litepulse/` |
+| Units `litepulse.service` and `litepulse-lighthouse.service` | `/etc/systemd/system/` | `~/.config/systemd/user/` |
+
+The services listen on loopback only:
+
+| Port | Service |
+| --- | --- |
+| `127.0.0.1:8545` | LitePulse JSON-RPC, dashboard, `/ready`, `/api/status`, `/metrics` |
+| `127.0.0.1:8551` | LitePulse's Engine API, for lighthouse only (JWT) |
+| `127.0.0.1:5052` | lighthouse REST, which LitePulse reads |
+| `9000` TCP and UDP, `9001` UDP | lighthouse peer-to-peer (outbound connections suffice) |
+
+Pass `--listen`, `--engine-port`, `--beacon-port` or `--p2p-port` to the
+installer to choose others, and `--network pulsechain-testnet-v4` for the
+testnet. The install checks that every port is free before it writes any file.
+
+### Manage the services
+
+```sh
+litepulse service status            # both services, lighthouse's sync, readiness, a verified read
+litepulse service status --wait     # wait until all of that is good, or a service fails
+litepulse service logs -f           # follow both services' logs
+litepulse service stop              # stop both; start starts both again
+litepulse service uninstall         # remove both services and programs, keep the data
+litepulse service uninstall --purge # also delete the data and the litepulse account
+```
+
+After a root install, any user can run `status`; `start`, `stop` and
+`uninstall` need `sudo`. `logs` runs `journalctl`, which shows the system
+services' lines only to root and to members of the `adm`, `systemd-journal`
+or `wheel` group. For a user install, run `~/.local/bin/litepulse` if
+`~/.local/bin` is not on your `PATH` yet; it is added at your next login on
+Debian and Ubuntu. A user install's `logs` needs persistent journal storage,
+which Ubuntu has by default: `journalctl --user` works only with it.
+
+`logs` shows lighthouse's lines as well as LitePulse's. lighthouse's lines
+hold network addresses and may include peer addresses. In run 47484421957,
+the lines from `service stop` to the check held 12 of this host's own
+addresses in the root install and 12 in the user install, and no other
+host's. The Install workflow fails if LitePulse's own lines hold another
+host's address; for lighthouse's lines it only reports what they hold, since
+they are lighthouse's own output. Look over the logs before you share them.
+
+`litepulse service status` exits 0 only when both services run, LitePulse is
+ready, and a balance read carries the block it was verified against. It exits
+1 otherwise, and 2 when it cannot run.
+
+Running the installer again upgrades in place: it stops both services,
+replaces the programs and units, keeps the data, the JWT secret and the
+choices recorded in `service.json`, and starts both again. lighthouse starts
+from a fresh checkpoint sync at every start and re-checkpoints when its
+database outgrows 2,000 MB, as in the Compose stack. LitePulse keeps its node
+key and remembered peers in `litepulse/`.
+
+### How long it takes
+
+The install is one command; the wallet needs one settings change. The
+repository's Install workflow (`.github/workflows/install.yml`) measures the
+rest on fresh GitHub-hosted Ubuntu 24.04 machines (4 CPUs, 16 GB of memory,
+systemd 255) against PulseChain mainnet. Four runs on 2026-12-05 gave:
+
+| From the command or event to the result | Run 47467068673 (commit bf3a0d2) | Run 47470902061 (commit 4fb8310) | Run 47476185118 (commit 9fc8a7b) | Run 47484421957 (commit 1b0c54d) |
+| --- | --- | --- | --- | --- |
+| Root install (the one command), until a verified balance read | 318.6 s | 247.7 s | 1,534.7 s | 202.1 s |
+| User install (the same command), until a verified balance read | not measured (a bug, fixed since, stopped it) | 1,776.4 s | 382.2 s | 677.7 s |
+| LitePulse killed with `kill -9`, until it runs again | 35.2 s | 35.3 s | 35.2 s | 35.2 s |
+| lighthouse killed with `kill -9`, until it runs again | 1.0 s | 1.0 s | 1.0 s | 1.0 s |
+| After both restarts, until a verified read | 25.1 s | 25.1 s | 15.1 s | 15.2 s |
+| Running the installer again (upgrade), until a verified read | 33.7 s | 28.6 s | 27.1 s | 27.1 s |
+| `litepulse service stop`, until both units are inactive: root / user | not measured | not measured | 0.6 s / 1.9 s | 0.6 s / 0.3 s |
+| `litepulse service start`, until a verified read: root / user | not measured | not measured | 60.2 s / 135.4 s | 60.2 s / 25.3 s |
+| Peak memory after the root install: LitePulse / lighthouse | 19.0 MB / 941.1 MB | 11.7 MB / 1,021.6 MB | 11.3 MB / 1,120.6 MB | 14.6 MB / 933.7 MB |
+
+The `service stop` and `service start` rows come from the third and fourth
+runs only: the first two had no step for those commands. All four runs
+installed LitePulse from an archive built in the run. The first downloaded
+lighthouse-pulse from GitLab inside each install; the second downloaded it
+once, in 1 s, and the third and fourth used the copy the second saved.
+
+Root installs took from 202.1 s to 1,534.7 s, and user installs from 382.2 s
+to 1,776.4 s. In the fresh installs of the second, third and fourth runs, most
+of that time went to finding the first execution peers that serve state. The
+status poll (every 5 s) first saw them at these points:
+
+| Run | Root install | User install |
+| --- | --- | --- |
+| 47470902061 | about 238 s | about 1,746 s |
+| 47476185118 | about 1,525 s | about 367 s |
+| 47484421957 | about 192 s | about 577 s |
+
+The time to the first verified read is therefore not bounded: a first start
+can take minutes or longer, and `litepulse service status` shows what is
+still pending. A restart, an upgrade, or a stop and start keeps LitePulse's
+node key and remembered peers; in every run those reads came back within
+136 s. The units set the restart delays: 35 s for LitePulse and systemd's
+default 100 ms for lighthouse; the check polls once a second. No run rebooted
+the machine: the boot start is read from the units, which are enabled and
+wanted by `multi-user.target` (root) or `default.target` (user, with
+lingering on).
+
+### Point your wallet at it
+
+Wait until `litepulse service status` exits 0. Then, in your wallet's network
+settings, open the PulseChain network (chain ID 369) and change its RPC URL to
+`http://127.0.0.1:8545`, or add that URL and select it. If the wallet has no
+PulseChain network, add one with chain ID `369`, currency symbol `PLS` and that
+RPC URL. A web page cannot do this step for you: under EIP-3085, wallets refuse
+a page's request to add an `http:` RPC URL or a chain ID they already have.
+
+### Other systems
+
+macOS (launchd) and Windows are not supported by the installer or by
+`litepulse service` yet: neither could be tested here. On those systems, run
+LitePulse from source or in Docker as described below, with your own
+lighthouse-pulse.
+
 ## Run from source
 
 Install Rust with `rustup` and run the commands from the repository root. Cargo

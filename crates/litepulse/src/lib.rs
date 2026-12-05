@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod call;
 pub mod dashboard;
 pub mod discover;
@@ -29,6 +30,8 @@ mod rpc;
 pub use retained_index::CacheUsage;
 mod schedule;
 
+/// How long the service may take to answer one chain RPC request.
+pub use per_head::RPC_DEADLINE;
 pub use rpc::{BATCH_LIMIT, CacheLimits, Rpc, reply, reply_with_head};
 
 #[cfg(test)]

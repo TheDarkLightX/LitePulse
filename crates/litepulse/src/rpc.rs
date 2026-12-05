@@ -647,6 +647,7 @@ mod tests {
                         {"jsonrpc":"2.0","id":2,"method":"net_version"}]"#,
             authorization: None,
             accepts_html: false,
+            access: Default::default(),
         })
         .unwrap();
         let counts = |name| {
@@ -695,6 +696,7 @@ mod tests {
                 .unwrap(),
                 authorization: None,
                 accepts_html: false,
+                access: Default::default(),
             })
             .unwrap();
             let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -733,6 +735,7 @@ mod tests {
                     body: &body,
                     authorization: None,
                     accepts_html: false,
+                    access: Default::default(),
                 },
                 Some(&window),
             )
@@ -772,6 +775,7 @@ mod tests {
                 body: &body,
                 authorization: None,
                 accepts_html: false,
+                access: Default::default(),
             })
             .unwrap();
             let response_body: Value = serde_json::from_slice(&response.body).unwrap();

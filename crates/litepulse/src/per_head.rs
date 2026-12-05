@@ -39,7 +39,7 @@ use crate::{
 
 // The incumbent adds five seconds to its 20-second RPC EVM deadline for
 // public requests (pulselite/cmd/pulselite/main.go:319–320).
-pub(crate) const RPC_DEADLINE: Duration = Duration::from_secs(25);
+pub const RPC_DEADLINE: Duration = Duration::from_secs(25);
 // Incumbent GetLogs response cap from internal/rpcapi/eth.go:1047.
 const LOG_LIMIT: usize = 10_000;
 // The incumbent's follower allows 64 body and receipt fetches per pass

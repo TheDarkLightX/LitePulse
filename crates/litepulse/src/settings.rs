@@ -50,6 +50,10 @@ pub(super) enum Flag {
     Network,
     Listen,
     HttpConnections,
+    HttpHosts,
+    HttpOrigins,
+    HttpJwt,
+    HttpUnauthenticated,
     Beacon,
     BeaconBytes,
     Peers,
@@ -124,6 +128,34 @@ fn rows() -> Vec<Row> {
             "connections",
             HTTP_CONNECTIONS.to_string(),
             "The measured wallet profile admits a driver, a readiness poll, a control call and a sampler.",
+        ),
+        row(
+            HttpHosts,
+            "--http.vhosts",
+            "names",
+            litepulse::access::DEFAULT_HOSTS.into(),
+            "Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name.",
+        ),
+        row(
+            HttpOrigins,
+            "--http.corsdomain",
+            "origins",
+            empty(),
+            "Send no CORS headers, so a web page cannot read the answers; `*` admits every origin.",
+        ),
+        row(
+            HttpJwt,
+            "--http.jwtsecret",
+            "file path",
+            none(),
+            "Require an HS256 bearer token on every request; a nonloopback listen address needs one.",
+        ),
+        row(
+            HttpUnauthenticated,
+            "--http.unauthenticated",
+            "switch",
+            "off".into(),
+            "Serve a nonloopback listen address without a token, only behind a port published on loopback.",
         ),
         row(
             Beacon,
@@ -305,7 +337,10 @@ impl Flags {
 }
 
 pub(super) fn help() -> String {
-    let mut help = String::from("Usage: litepulse [--beacon URL] [OPTIONS]\n\n");
+    let mut help = String::from(
+        "Usage: litepulse [--beacon URL] [OPTIONS]\n       \
+         litepulse service install|start|stop|status|logs|uninstall (see litepulse service --help)\n\n",
+    );
     for row in rows() {
         writeln!(
             help,

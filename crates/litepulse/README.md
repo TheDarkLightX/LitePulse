@@ -9,8 +9,11 @@ cargo build --locked --release -p litepulse
 ./target/release/litepulse --beacon http://127.0.0.1:3500
 ```
 
-See [Run LitePulse](QUICKSTART.md) for lighthouse-pulse, a balance check,
-Docker Compose, systemd, and troubleshooting. If the Go service occupies the
+On Linux with systemd, one command installs LitePulse and lighthouse-pulse as
+background services: see
+[Install as a background service](QUICKSTART.md#install-as-a-background-service-linux).
+See [Run LitePulse](QUICKSTART.md) also for a balance check, Docker Compose,
+a hand-made systemd unit, and troubleshooting. If the Go service occupies the
 wallet port, add `--listen 127.0.0.1:8546` to the Rust command.
 
 ## Trust
@@ -46,6 +49,10 @@ choose a free port.
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
 | `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
+| `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
+| `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
+| `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
+| `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
@@ -72,8 +79,34 @@ choose a free port.
 
 The Go RPC port, four block windows, and two disk limits come from
 [`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L97).
-Rust binds loopback by default. A nonloopback listen address exposes the public
-JSON-RPC listener to the network.
+Rust binds loopback by default. The public listener applies three access
+rules, in go-ethereum's order (`node/rpcstack.go`):
+
+1. **Host names.** A request whose `Host` names a host outside `--http.vhosts`
+   gets `403 Forbidden` with `invalid host specified`. This stops a web page
+   that re-points its own name at 127.0.0.1 (DNS rebinding) from reaching the
+   service. A `Host` that is an IP address, and a request without a `Host`, are
+   always served, since DNS cannot re-point them.
+2. **Browser origins.** With no `--http.corsdomain`, no response carries a CORS
+   header, so a web page cannot read the answers, and its JSON requests fail
+   their preflight. A listed origin gets `Access-Control-Allow-Origin` on every
+   answer, and its preflight gets `204 No Content` before any token check.
+   The rule does not change what the service sent before it existed: it never
+   sent CORS headers.
+3. **Token.** With `--http.jwtsecret`, every request on the public listener,
+   including `/ready`, `/metrics` and the dashboard, needs
+   `Authorization: Bearer` with an HS256 token whose `iat` is within 60 seconds
+   of the service's clock, as for the Engine API. Otherwise the answer is
+   `401 Unauthorized`.
+
+A nonloopback `--listen` address exposes the listener to the network, so the
+service refuses to start with one unless `--http.jwtsecret` is set. The
+container image listens on all of its own interfaces and passes
+`--http.unauthenticated`; publish its port on loopback only, as
+[`docker-compose.litepulse.yml`](../../deploy/docker-compose.litepulse.yml)
+does. Wallets cannot send a token. To use a wallet on another machine, keep
+LitePulse on loopback and forward the port over SSH
+(`ssh -N -L 8545:127.0.0.1:8545 HOST`).
 
 The measured wallet profile sizes the HTTP connection registry. Engine
 connections use a separate registry. For the Engine API, set both
@@ -278,6 +311,57 @@ The state, code and call read-set limits may cause subsequent requests to
 fetch verified data again. Session and input-buffer charges reserve upper
 bounds. Process RSS also includes allocator arenas, thread stacks, mapped
 code and active request scratch.
+
+## Refusals
+
+Every way the service refuses a request, by layer. A JSON-RPC error's
+`message` gives the particular reason; the [source](src/) has each message
+text beside the condition that produces it.
+
+**Connections.** A connection beyond `--http.max-connections` (or
+`--authrpc.max-connections`) is accepted and closed at once, with no answer.
+
+**HTTP**, on both listeners unless noted:
+
+| Status | Body | When |
+| --- | --- | --- |
+| `400 Bad Request` | `bad request` | The request line or a header is malformed, an HTTP/1.1 request has no `Host`, or `Host`, `Origin`, `Authorization` or a CORS preflight header appears twice. |
+| `401 Unauthorized` | `missing token`, `invalid token`, `missing issued-at`, `token is expired`, `stale token`, `future token` or `invalid local clock` | The Engine listener always, and the public listener with `--http.jwtsecret`: the bearer token is absent, badly signed, or its `iat` is more than 60 seconds from the service's clock. |
+| `403 Forbidden` | `invalid host specified` | Public listener: the `Host` names a host outside `--http.vhosts` (see [Flags](#flags)). |
+| `404 Not Found` | empty | A `GET`, `POST` or `OPTIONS` request to a path that is neither `/` nor one of the operations routes. |
+| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside `/ready`, `/api/status`, `/metrics` and `/dashboard`. |
+| `408 Request Timeout` | `request timeout` | The header did not arrive within 10 seconds, or the body within 25 seconds after it. |
+| `413 Request Entity Too Large` | `content length too large (N>5242880)` | The declared body exceeds 5 MiB. A chunked body that grows past it gets the JSON-RPC parse error below instead. |
+| `415 Unsupported Media Type` | `invalid content type, only application/json is supported` | A `POST`, or a `GET` with a body, whose `Content-Type` is not `application/json`, `application/json-rpc` or `application/jsonrequest`. |
+| `417 Expectation Failed` | `unsupported expectation` | An `Expect` other than `100-continue`, or one on HTTP/1.0. |
+| `431 Request Header Fields Too Large` | `request headers too large` | The header exceeds 1 MiB. |
+| `500 Internal Server Error` | `request buffer unavailable` | The service could not allocate the request buffer. |
+| `501 Not Implemented` | `unsupported transfer encoding` | A `Transfer-Encoding` other than one `chunked`, or one on HTTP/1.0. |
+| `503 Service Unavailable` | the readiness JSON | `GET /ready` while a check is not passing (see [Readiness](#readiness-and-failure-behavior)). |
+
+**JSON-RPC errors** on the public listener, and for the `eth_`, `net_` and
+`web3_` methods on the Engine listener:
+
+| Code | Message | When |
+| --- | --- | --- |
+| `-32700` | `parse error` | The body is not JSON. |
+| `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
+| `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
+| `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
+| `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
+| `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |
+
+**Engine API errors**, on the Engine listener only:
+
+| Code | Message | When |
+| --- | --- | --- |
+| `-32602` | `Invalid parameters` or `invalid params` | The parameters do not have the method's form. |
+| `-38001` | `Unknown payload` | `engine_getPayloadV1` or `V2`: the service builds no payloads. |
+| `-38003` | `Invalid payload attributes` | Withdrawals in V1 attributes, or a beacon root in V2 attributes. |
+| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for too many bodies. |
+| `-38005` | `Unsupported fork` | A V3 method (the service follows Shanghai's rules), or `engine_getPayload` with a payload ID of another version. |
 
 ## Metrics and response telemetry
 
