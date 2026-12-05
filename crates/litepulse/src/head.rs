@@ -226,8 +226,10 @@ impl Header {
     }
 }
 
+/// The process's one head authority, for tests. A test that moves it into a window returns it
+/// before releasing the guard.
 #[cfg(test)]
-fn fixture_authority() -> std::sync::MutexGuard<'static, Option<HeadAuthority<Keccak>>> {
+pub(crate) fn fixture_authority() -> std::sync::MutexGuard<'static, Option<HeadAuthority<Keccak>>> {
     static AUTHORITY: std::sync::Mutex<Option<HeadAuthority<Keccak>>> = std::sync::Mutex::new(None);
     let mut authority = AUTHORITY.lock().unwrap();
     authority.get_or_insert_with(|| HeadAuthority::take(Keccak).unwrap());
@@ -250,6 +252,25 @@ pub(crate) fn fixture_window() -> HeaderWindow {
     let mut window = HeaderWindow::new(WindowConfig::default()).unwrap();
     window.observe_head(&claim, &wire).unwrap();
     window
+}
+
+/// Publish the next head of a fixture chain, with STATE_ROOT, and return its claim. The window's
+/// authority checks it, so its state root can be read.
+#[cfg(test)]
+pub(crate) fn fixture_advance(window: &mut HeaderWindow, state_root: Digest) -> HeadClaim {
+    let (parent, number) = window
+        .resolve(BlockSelector::Latest)
+        .map_or(([0; 32], 1), |head| (head.hash(), head.number() + 1));
+    let (claim, wire) = tests::fixture_with_root(parent, number, state_root);
+    window.observe_head(&claim, &wire).unwrap();
+    claim
+}
+
+#[cfg(test)]
+impl HeaderWindow {
+    pub(crate) fn take_authority(&mut self) -> Option<HeadAuthority<Keccak>> {
+        self.authority.take()
+    }
 }
 
 #[cfg(test)]

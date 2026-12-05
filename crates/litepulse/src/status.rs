@@ -15,7 +15,7 @@ use crate::{
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, PoolError, Requester, WaveCounts},
+    peers::{PeerStatus, PoolError, Requester, VerifiedRead, WaveCounts},
     read::{self, Reader},
 };
 
@@ -221,12 +221,43 @@ impl StateProbe {
                 .is_ok_and(|header| header.hash() == self.hash)
     }
 
+    /// A caller's read that a peer answered and that verified is a successful state check.
+    fn read(read: VerifiedRead) -> Self {
+        Self {
+            block: read.block,
+            hash: read.hash,
+            at: read.at,
+            completed: read.completed,
+            latency: read.latency,
+            ok: true,
+        }
+    }
+
     fn json(self) -> Value {
         json!({
             "block": self.block, "ok": self.ok, "at": self.at,
             "latencyMs": self.latency.as_secs_f64() * 1000.0,
             "error": (!self.ok).then_some("verified account read failed"),
         })
+    }
+}
+
+/// The latest state check: the probe's last result, or the last verified read a caller's request
+/// got from a peer while the freshness rule still accepts it, whichever finished later. The later
+/// one decides: a probe that fails after a read clears readiness, and a read after a failed probe
+/// restores it.
+fn last_check(
+    probe: Option<StateProbe>,
+    read: Option<VerifiedRead>,
+    window: &HeaderWindow,
+) -> Option<StateProbe> {
+    let read = read
+        .map(StateProbe::read)
+        .filter(|read| read.is_current(window));
+    match (probe, read) {
+        (Some(probe), Some(read)) if read.completed > probe.completed => Some(read),
+        (None, read) => read,
+        (probe, _) => probe,
     }
 }
 
@@ -322,16 +353,18 @@ impl Status {
 
     /// Check one account through the proof reader on each observed head.
     pub fn poll_state(&self, follower: &Follower) {
-        let last = self.probe.lock().ok().and_then(|probe| *probe);
+        let probe = self.probe.lock().ok().and_then(|probe| *probe);
         let Ok(window) = follower.window().read() else {
             return;
         };
         let Ok((header, root)) = window.resolve_state(BlockSelector::Latest) else {
             return;
         };
+        let last = last_check(probe, follower.peers().last_verified_read(), &window);
         drop(window);
         // Recheck a quiet chain after one normal head poll interval so a
-        // half-open serving socket cannot mask a failed state check.
+        // half-open serving socket cannot mask a failed state check. A
+        // caller's read that a peer answered at this head is such a check.
         if last.is_some_and(|probe| {
             probe.ok
                 && probe.hash == header.hash()
@@ -353,8 +386,9 @@ impl Status {
         // Every serving peer answering another request, or a caller's read waiting for one, is
         // not a failed read.
         // The last result stands, and it still expires after MAX_PROBE_LAG
-        // blocks; a peer that cannot serve ends its session, which the next
-        // probe records as a failure.
+        // blocks unless callers' verified reads keep the check current; a
+        // peer that cannot serve ends its session, which the next probe
+        // records as a failure.
         if matches!(read, Err(read::Error::Peer(PoolError::InUse))) {
             return;
         }
@@ -396,15 +430,20 @@ impl Status {
             },
         );
         let probe = self.probe.lock().ok().and_then(|probe| *probe);
-        let (chain, current_probe) = follower
-            .and_then(|follower| follower.window().read().ok())
-            .map_or_else(Default::default, |window| {
-                let unix = unix.max(unix_now_since(window.acceptance()));
-                (
-                    ChainStatus::read(&window, unix, usage.head_transactions),
-                    probe.filter(|probe| probe.is_current(&window)),
-                )
-            });
+        let (chain, probe, current_probe) = follower
+            .and_then(|follower| Some((follower, follower.window().read().ok()?)))
+            .map_or_else(
+                || (ChainStatus::default(), probe, None),
+                |(follower, window)| {
+                    let unix = unix.max(unix_now_since(window.acceptance()));
+                    let last = last_check(probe, follower.peers().last_verified_read(), &window);
+                    (
+                        ChainStatus::read(&window, unix, usage.head_transactions),
+                        last,
+                        last.filter(|probe| probe.is_current(&window)),
+                    )
+                },
+            );
         let peers = follower.and_then(|follower| follower.peers().status().ok());
         let network_head = consensus
             .sample
@@ -1009,6 +1048,13 @@ const METRICS: &[(&str, &str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        head::{WindowConfig, fixture_advance, fixture_authority},
+        peers::loopback_pool,
+        read::Keccak,
+    };
+    use litepulse_verify::consensus::HeadAuthority;
+    use std::sync::Arc;
 
     fn block(age: i64) -> Block {
         Block {
@@ -1114,6 +1160,165 @@ mod tests {
                 .iter()
                 .all(|check| check.state == CheckState::Ok)
         );
+    }
+
+    /// A follower over a fixture chain of one head, with one loopback peer slot. The window holds
+    /// the test authority until the test returns it.
+    fn one_slot_follower(authority: &mut Option<HeadAuthority<Keccak>>) -> Follower {
+        let mut window =
+            HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap())
+                .unwrap();
+        let claim = fixture_advance(&mut window, [7; 32]);
+        Follower::new(
+            Beacon::new("http://127.0.0.1:1", NonZeroUsize::MIN).unwrap(),
+            loopback_pool(&claim, [1]),
+            window,
+        )
+    }
+
+    fn latest(follower: &Follower) -> Arc<Header> {
+        follower
+            .window()
+            .read()
+            .unwrap()
+            .resolve(BlockSelector::Latest)
+            .unwrap()
+    }
+
+    fn advance(follower: &Follower) -> Arc<Header> {
+        fixture_advance(&mut follower.window().write().unwrap(), [7; 32]);
+        latest(follower)
+    }
+
+    /// What poll_state records when the probe's read verifies at HEADER.
+    fn probe_result(status: &Status, header: &Header, ok: bool) {
+        *status.probe.lock().unwrap() = Some(StateProbe {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: Duration::ZERO,
+            ok,
+        });
+    }
+
+    /// What a caller's read records when a peer answers it and it verifies at HEADER.
+    fn verified_read(follower: &Follower, header: &Header) {
+        follower.peers().note_verified_read(VerifiedRead {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: Duration::ZERO,
+        });
+    }
+
+    fn state_check(status: &Status, follower: &Follower) -> CheckState {
+        let snapshot = status.snapshot(Some(follower), Usage::default());
+        let check = snapshot
+            .readiness
+            .checks
+            .iter()
+            .find(|check| check.id == "state");
+        check.unwrap().state
+    }
+
+    /// Callers' reads keep the only peer's slot busy for more than MAX_PROBE_LAG blocks, so every
+    /// probe gives way. Each read succeeds at the new head, and the state check stays current.
+    #[test]
+    fn verified_reads_keep_the_state_check_while_the_probe_gives_way() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        let first = latest(&follower);
+        probe_result(&status, &first, true);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        follower.peers().with_slots_held(|| {
+            for _ in 0..=MAX_PROBE_LAG {
+                let head = advance(&follower);
+                status.poll_state(&follower);
+                let probe = status.probe.lock().unwrap().map(|probe| probe.block);
+                assert_eq!(probe, Some(first.number()), "the probe gave way");
+                verified_read(&follower, &head);
+                assert_eq!(state_check(&status, &follower), CheckState::Ok);
+            }
+        });
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// Reads fail while every probe gives way, so nothing refreshes the last success, here a
+    /// caller's read after the probe's: the state check clears once the head is more than
+    /// MAX_PROBE_LAG blocks past it.
+    #[test]
+    fn the_state_check_expires_when_reads_fail_and_the_probe_gives_way() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        probe_result(&status, &latest(&follower), true);
+        let success = advance(&follower);
+        verified_read(&follower, &success);
+        follower.peers().with_slots_held(|| {
+            for lag in 1..=MAX_PROBE_LAG + 1 {
+                advance(&follower);
+                status.poll_state(&follower);
+                let expected = if lag > MAX_PROBE_LAG {
+                    CheckState::Fail
+                } else {
+                    CheckState::Ok
+                };
+                assert_eq!(state_check(&status, &follower), expected, "lag {lag}");
+            }
+        });
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// The later of the probe's result and a caller's verified read decides. A read too old for
+    /// the freshness rule, or at an older block than the last one recorded, changes nothing.
+    #[test]
+    fn the_later_state_check_decides() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        let oldest = latest(&follower);
+        for _ in 0..=MAX_PROBE_LAG {
+            advance(&follower);
+        }
+        let parent = latest(&follower);
+        let head = advance(&follower);
+        probe_result(&status, &head, true);
+        verified_read(&follower, &oldest);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        verified_read(&follower, &head);
+        probe_result(&status, &head, false);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        verified_read(&follower, &parent);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        verified_read(&follower, &head);
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        probe_result(&status, &head, false);
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        *authority = follower.window().write().unwrap().take_authority();
+    }
+
+    /// A caller's read verified at the current head within one head poll interval stands in for
+    /// the probe, which then does not ask the peers; at a new head the probe runs again.
+    #[test]
+    fn a_verified_read_at_the_head_stands_in_for_the_probe() {
+        let mut authority = fixture_authority();
+        let follower = one_slot_follower(&mut authority);
+        let status = Status::new();
+        // A probe that ran would find no peer to ask, and record a failure.
+        follower.peers().defer_redials();
+        verified_read(&follower, &latest(&follower));
+        status.poll_state(&follower);
+        assert!(status.probe.lock().unwrap().is_none());
+        assert_eq!(state_check(&status, &follower), CheckState::Ok);
+        advance(&follower);
+        status.poll_state(&follower);
+        let probe = status.probe.lock().unwrap().map(|probe| probe.ok);
+        assert_eq!(probe, Some(false));
+        assert_eq!(state_check(&status, &follower), CheckState::Fail);
+        *authority = follower.window().write().unwrap().take_authority();
     }
 
     #[test]

@@ -17,7 +17,11 @@ use std::{
 
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
-use litepulse_verify::{consensus::Verified, network::Network, trie::Hasher};
+use litepulse_verify::{
+    consensus::Verified,
+    network::Network,
+    trie::{Digest, Hasher},
+};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -541,6 +545,19 @@ pub struct PeerPool {
     bootstrapped: AtomicBool,
     remembered: Option<RememberedPeers>,
     releases: Releases,
+    verified: Mutex<Option<VerifiedRead>>,
+}
+
+/// A caller's state read that a peer answered during the read and that the reader verified
+/// against the state root of BLOCK. Readiness counts it as a state check (status.rs).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedRead {
+    pub(crate) block: u64,
+    pub(crate) hash: Digest,
+    /// Unix seconds when the read returned.
+    pub(crate) at: u64,
+    pub(crate) completed: Instant,
+    pub(crate) latency: Duration,
 }
 
 impl PeerPool {
@@ -618,6 +635,7 @@ impl PeerPool {
             bootstrapped: AtomicBool::new(false),
             remembered,
             releases: Releases::default(),
+            verified: Mutex::default(),
         })
     }
 
@@ -682,6 +700,7 @@ impl PeerPool {
                 bootstrapped: AtomicBool::new(false),
                 remembered: None,
                 releases: Releases::default(),
+                verified: Mutex::default(),
             },
             managed_peers::Config {
                 fixed: roster,
@@ -842,6 +861,20 @@ impl PeerPool {
         }
         control.head = Some(head);
         Ok(())
+    }
+
+    /// Keep the verified read at the highest block: a read at an older block, such as one a
+    /// caller names by number, never replaces a newer one.
+    pub(crate) fn note_verified_read(&self, read: VerifiedRead) {
+        if let Ok(mut last) = self.verified.lock()
+            && last.is_none_or(|last| read.block >= last.block)
+        {
+            *last = Some(read);
+        }
+    }
+
+    pub(crate) fn last_verified_read(&self) -> Option<VerifiedRead> {
+        self.verified.lock().ok().and_then(|read| *read)
     }
 
     pub fn status(&self) -> Result<PeerStatus, PoolError<Infallible>> {
@@ -1847,6 +1880,51 @@ fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
     Ok(published)
 }
 
+/// A pool with one loopback slot per port under a checked head, tried in the order given.
+#[cfg(test)]
+pub(crate) fn loopback_pool<const N: usize>(claim: &HeadClaim, ports: [u16; N]) -> PeerPool {
+    let peers = ports.map(|port| {
+        let key = u8::try_from(port).unwrap();
+        Arc::new(Peer {
+            address: Enode {
+                endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                key: SecretKey::from_slice(&[key; 32]).unwrap().public_key(),
+            },
+            slot: Mutex::default(),
+            connected: AtomicBool::new(false),
+        })
+    });
+    PeerPool {
+        secret: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+        peers: RwLock::new(peers.into()),
+        control: RwLock::new(Control {
+            head: Some(claim.wire_head()),
+            ..Control::default()
+        }),
+        bootstrapped: AtomicBool::new(true),
+        remembered: None,
+        releases: Releases::default(),
+        verified: Mutex::default(),
+    }
+}
+
+#[cfg(test)]
+impl PeerPool {
+    /// Run WORK with every slot held, as exchanges in progress hold them.
+    pub(crate) fn with_slots_held<R>(&self, work: impl FnOnce() -> R) -> R {
+        let peers = self.slots::<()>().unwrap();
+        let _held: Vec<_> = peers.iter().map(|peer| peer.slot.lock().unwrap()).collect();
+        work()
+    }
+
+    /// Make every slot wait to redial, so a request finds no peer to ask and no peer answering.
+    pub(crate) fn defer_redials(&self) {
+        for peer in self.slots::<()>().unwrap() {
+            peer.slot.lock().unwrap().defer_redial(Instant::now());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,30 +1941,7 @@ mod tests {
     /// A pool with two loopback slots under a checked head. The exchange
     /// loop tries them in order: port 1, then port 2.
     fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
-        let key = SecretKey::from_slice(&[1; 32]).unwrap();
-        let peers = [1, 2].map(|port| {
-            Arc::new(Peer {
-                address: Enode {
-                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
-                    key: SecretKey::from_slice(&[port as u8; 32])
-                        .unwrap()
-                        .public_key(),
-                },
-                slot: Mutex::default(),
-                connected: AtomicBool::new(false),
-            })
-        });
-        PeerPool {
-            secret: Some(key),
-            peers: RwLock::new(peers.into()),
-            control: RwLock::new(Control {
-                head: Some(claim.wire_head()),
-                ..Control::default()
-            }),
-            bootstrapped: AtomicBool::new(true),
-            remembered: None,
-            releases: Releases::default(),
-        }
+        loopback_pool(claim, [1, 2])
     }
 
     #[test]
