@@ -63,7 +63,7 @@ scripts' 10-second grace periods, and 55 s is their recovery limit: a
 
 | Fault | Behavior | Recovers within | Evidence |
 | --- | --- | --- | --- |
-| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. The pause lasts 5.6 s, across the moment the head ages out, and stays under 6 s: the fixture peers' 30-second frame timeout less their 15-second ping interval and the 9 s a running service can take to answer a ping, so the peers keep their sessions whatever the ping's phase. | 20 s after a fresh head (10.1 s measured; 30 of 30 runs passed, where 5 of 10 failed with the earlier pause of about 20 s, which could outlast the peers' frame timeout) | loopback: `pause-past-head-age` |
+| Pause until the head is stale, then resume | On resume, `latest` is refused as stale and readiness is false; a fresh head restores both on the same process. The pause lasts 5.6 s, across the moment the head ages out, and stays under 6 s: the fixture peers' 30-second frame timeout less their 15-second ping interval and the 9 s a running service can take to answer a ping, so the peers keep their sessions whatever the ping's phase. | 20 s after a fresh head (10.1 s measured; 62 of 62 runs passed on two builds, where 5 of 10 failed with the earlier pause of about 20 s, which could outlast the peers' frame timeout) | loopback: `pause-past-head-age` |
 | Wall clock steps forward by an hour, then is corrected | `latest` is refused as stale and readiness clears while the clock is ahead. | the first read after the correction (under 1 ms measured); if a head was accepted while the clock ran ahead, until the next head is accepted (at most 90.4 s in 100,000 seeded schedules) | unit: `status::tests::a_forward_step_refuses_until_the_clock_is_corrected`, `status::tests::a_head_accepted_while_the_clock_ran_ahead_looks_old_until_the_next_head`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-forward` |
 | Wall clock steps back by an hour while Beacon stalls | The stepped clock calls the held head new, but its age is read from its acceptance plus monotonic time: `latest` is refused and readiness clears once its true age passes 90 seconds (last answer at 90.6 s measured). A head accepted while the clock was already behind is refused once held for 90 seconds. | 20 s after the clock is corrected and a fresh head arrives (7.9 s measured) | unit: `status::tests::a_wall_clock_stepped_back_after_acceptance_cannot_make_the_head_younger`, `status::tests::no_head_looks_fresh_once_held_past_the_age_limit_whatever_the_wall_clock`; seeded: `status::tests::seeded_clock_step_schedules`; loopback: `clock-step-backward`; model: the age reading under one clock step and one stall |
 | Abrupt stop (idle, request in flight, seeded points during startup), then restart | The restart on the same data directory reaches readiness and a checked answer. | 55 s from restart (10.1 to 15.2 s measured) | loopback: `abrupt-stops` (cut points fixed by `--seed`) |
@@ -157,13 +157,18 @@ can be started on demand with a chosen seed count.
   | --- | --- | --- | --- | --- |
   | 0 | 2 (0) blocks | 0 of 595 samples | 0 | none sent |
   | 1 | 2 (0) blocks | 0 of 595 samples | 0 | 2.0 s, 60 of 60 served |
-  | 3 | 2 (0) blocks | 30 of 595 samples, for 5.8 s after the jump | 0 | 6.0 s, 62 of 62 served |
-  | 8 | 2 (0) blocks | 80 of 595 samples, for 15.9 s after the jump | 0 | 16.0 s, 67 of 67 served |
+  | 3 | 1 (1) blocks | 0 of 595 samples | 0 | 6.0 s, 62 of 62 served |
+  | 8 | 2 (0) blocks | 79 of 595 samples, for 15.7 s after the jump | 0 | 16.0 s, 67 of 67 served |
 
-  Each row had one jump, from the first head to the third, 10 s in; every
-  not-ready sample was the state check, in the seconds after it. The 8-reader
-  row ran with `--http.max-connections 16`: with the default 4, the status
-  requests themselves were turned away. Before the follower's head fetch went
+  The fixture's consensus client sends no head events, so the follower asks
+  it every 10 s, and when each ask falls against the new heads sets the lag.
+  In the 0, 1 and 8-reader rows the head jumped once, from the first head to
+  the third, 10 s in; every not-ready sample was the state check, in the
+  seconds after that jump. In the 3-reader row each ask came just before a new
+  head, so the service followed every head one ask later, one block behind for
+  about 10 s each time, and never jumped. Every row ran with
+  `--http.max-connections 16`: with the default 4, eight readers turned the
+  status requests themselves away. Before the follower's head fetch went
   ahead of callers, the head stayed at the first one under one or three
   readers, readiness cleared after 25 to 35 s, and `latest` was refused once
   the head was 90 s old.
