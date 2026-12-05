@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     exec::chain_id,
     fees::TxPrice,
-    peers::{BroadcastError, PeerPool, WaveCounts},
+    peers::{BroadcastError, PeerPool, Requester, WaveCounts},
     read::{self, Keccak, Reader},
     transaction::{Transaction, TxError},
 };
@@ -192,7 +192,14 @@ impl<'a> CheckedEnvelope<'a> {
         // Read the recovered sender here. A Verified account alone carries a
         // root but does not identify its key.
         let account = reader
-            .account(peers, root, self.sender, deadline, counts)
+            .account(
+                peers,
+                Requester::Caller,
+                root,
+                self.sender,
+                deadline,
+                counts,
+            )
             .map_err(Error::SenderState)?;
         if account.root() != root.digest() {
             return Err(Error::WrongRoot);

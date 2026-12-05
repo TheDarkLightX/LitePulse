@@ -16,7 +16,7 @@ use crate::{
     head::{BlockSelector, HeaderWindow, ResolveError},
     history::data,
     live_call::{Calls, Source},
-    peers::WaveCounts,
+    peers::{Requester, WaveCounts},
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
     read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
@@ -132,7 +132,10 @@ impl Rpc {
         request: Request<'_>,
         follower: Option<&Follower>,
     ) -> serde_json::Result<Response> {
-        self.respond(request, follower.map(Context::from_follower))
+        self.respond(
+            request,
+            follower.map(|follower| Context::from_follower(follower, Requester::Caller)),
+        )
     }
 
     pub(crate) fn dispatch(
@@ -142,7 +145,7 @@ impl Rpc {
         params: Option<&Value>,
     ) -> Result<Value, RpcError> {
         self.dispatch_in(
-            follower.map(Context::from_follower),
+            follower.map(|follower| Context::from_follower(follower, Requester::Caller)),
             method,
             params,
             &mut StateTrace::default(),
@@ -158,7 +161,10 @@ pub fn reply_with_head(
     request: Request<'_>,
     head: Option<&RwLock<HeaderWindow>>,
 ) -> serde_json::Result<Response> {
-    Rpc::default().respond(request, head.map(Context::from_window))
+    Rpc::default().respond(
+        request,
+        head.map(|window| Context::from_window(window, Requester::Caller)),
+    )
 }
 
 impl Rpc {
@@ -262,15 +268,27 @@ impl Rpc {
         let counts = &mut trace.counts;
         match slot {
             Some(slot) => reader
-                .storage(peers, &root, address, slot, deadline, counts)
+                .storage(
+                    peers,
+                    Requester::Caller,
+                    &root,
+                    address,
+                    slot,
+                    deadline,
+                    counts,
+                )
                 .map(|word| StateValue::Storage(&word).quantity_or_data()),
-            None if method == "eth_getCode" => {
-                reader.with_code(peers, &root, address, deadline, counts, |code| {
-                    StateValue::Code(code).quantity_or_data()
-                })
-            }
+            None if method == "eth_getCode" => reader.with_code(
+                peers,
+                Requester::Caller,
+                &root,
+                address,
+                deadline,
+                counts,
+                |code| StateValue::Code(code).quantity_or_data(),
+            ),
             None => reader
-                .account(peers, &root, address, deadline, counts)
+                .account(peers, Requester::Caller, &root, address, deadline, counts)
                 .map(|account| {
                     if method == "eth_getBalance" {
                         StateValue::Balance(&account)

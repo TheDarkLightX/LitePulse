@@ -15,7 +15,7 @@ use litepulse_wire::{
 
 use crate::{
     head::{BEACON_DEADLINE, Beacon, BlockSelector, HeadClaim, Header, HeaderError, HeaderWindow},
-    peers::PeerPool,
+    peers::{PeerPool, Requester},
     runtime::Shutdown,
     status::Acceptance,
 };
@@ -215,24 +215,28 @@ impl Follower {
             skip: 0,
             reverse: true,
         };
-        Ok(self.peers.eth(&request, until, |version, bytes| {
-            let Eth::BlockHeaders { headers, .. } =
-                Eth::decode(version.number(), BLOCK_HEADERS, bytes).map_err(FetchError::Codec)?
-            else {
-                return Err(FetchError::Count);
-            };
-            let count = u64::try_from(headers.len()).map_err(|_| FetchError::Count)?;
-            if count == 0 || count > amount {
-                return Err(FetchError::Count);
-            }
-            match accept(&headers) {
-                // A checked response can exceed the local retention budget.
-                // Keep the peer session available for other requests.
-                Err(error @ FetchError::Header(HeaderError::Capacity)) => Ok(Err(error)),
-                Ok(value) => Ok(Ok(value)),
-                Err(error) => Err(error),
-            }
-        })??)
+        // The follower gives way to callers' reads and tries again at its next poll.
+        Ok(self
+            .peers
+            .eth(&request, Requester::Background, until, |version, bytes| {
+                let Eth::BlockHeaders { headers, .. } =
+                    Eth::decode(version.number(), BLOCK_HEADERS, bytes)
+                        .map_err(FetchError::Codec)?
+                else {
+                    return Err(FetchError::Count);
+                };
+                let count = u64::try_from(headers.len()).map_err(|_| FetchError::Count)?;
+                if count == 0 || count > amount {
+                    return Err(FetchError::Count);
+                }
+                match accept(&headers) {
+                    // A checked response can exceed the local retention budget.
+                    // Keep the peer session available for other requests.
+                    Err(error @ FetchError::Header(HeaderError::Capacity)) => Ok(Err(error)),
+                    Ok(value) => Ok(Ok(value)),
+                    Err(error) => Err(error),
+                }
+            })??)
     }
 }
 
