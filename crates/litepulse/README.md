@@ -242,11 +242,18 @@ and `fail`.
 | `consensus` | Beacon is reachable, reports it is synced, and is at most two slots behind. |
 | `head` | The checked execution head is at most 90 seconds old and at most three blocks behind the observed network head. |
 | `peers` | At least one proof-admitted serving session is available. |
-| `state` | The recent WPLS probe succeeded on the current canonical chain and is within six blocks and the configured state window. |
+| `state` | The latest state check succeeded on the current canonical chain and is within six blocks and the configured state window. |
 
-A probe that finds every serving peer answering another request records
-nothing: the last result stands until it is six blocks old. A peer that cannot
-answer ends its session, and the next probe records the failure.
+The state check is the WPLS probe, or a caller's state read (a balance, nonce,
+code or storage read, or a call) that a peer answered and that verified, at a
+block within those limits, whichever finished later. A read served from the
+cache alone does not count, and a failed read changes nothing. A probe that
+finds every serving peer answering another request records nothing: the last
+result stands until it is six blocks old, so readiness holds while callers'
+reads keep verifying. A peer that cannot answer ends its session, and the next
+probe records the failure. The probe does not ask while a check at the
+current head succeeded less than one head poll interval (10 seconds) ago,
+whether that check was its own read or a caller's.
 
 The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
 Latest and pending RPC reads check freshness against the timestamp of the
@@ -265,7 +272,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
-| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks. The head follower, the history prefetch and the state probe give way at once while a caller's read waits. The state probe keeps its last result, so readiness holds while the peer serves. | Loopback held SNAP replies |
+| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks. The head follower, the history prefetch and the state probe give way at once while a caller's read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -288,7 +295,7 @@ omitted until they can be reported.
 | `p2p` | Live `eth` and serving `snap` session counts. |
 | `gas` | `baseFeeGwei` and local `gasPriceGwei` observations. |
 | `consensus` | Beacon `reachable`, `headSlot`, `syncDistance`, `isSyncing`, `isOptimistic`, `peers`, and optional `error`, `downSec` and `stalledSec`. |
-| `stateProbe` | Probe `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
+| `stateProbe` | The latest state check (see `/ready`): its `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
 | `cache` | Verified cache `bytes` and `cap`. |
 | `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |

@@ -13,13 +13,14 @@ use crate::{
     call::{self, DEFAULT_GAS_CAP},
     discover::{self, Stats},
     follow::Follower,
-    head::{BlockSelector, HeaderWindow, ResolveError},
+    head::{BlockSelector, Header, HeaderWindow, ResolveError},
     history::data,
     live_call::{Calls, Source},
-    peers::{Requester, WaveCounts},
+    peers::{PeerPool, Requester, VerifiedRead, WaveCounts},
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
     read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
+    status::unix_now,
     submit::{self, Relay},
 };
 use allocations::Counts;
@@ -264,9 +265,11 @@ impl Rpc {
             .ok_or(StateError::ReaderUnavailable)?
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
-        let deadline = Instant::now() + RPC_DEADLINE;
+        let exchanges = trace.counts.messages_completed;
+        let start = Instant::now();
+        let deadline = start + RPC_DEADLINE;
         let counts = &mut trace.counts;
-        match slot {
+        let value = match slot {
             Some(slot) => reader
                 .storage(
                     peers,
@@ -298,7 +301,9 @@ impl Rpc {
                     .quantity_or_data()
                 }),
         }
-        .map_err(StateError::Read)
+        .map_err(StateError::Read)?;
+        note_verified_read(peers, &header, start, exchanges, &trace.counts);
+        Ok(value)
     }
 
     fn call(
@@ -340,6 +345,8 @@ impl Rpc {
             root: &root,
         };
         let mut stats = Stats::default();
+        let exchanges = trace.counts.messages_completed;
+        let start = Instant::now();
         let answer = state.calls.answer(
             source,
             kind,
@@ -349,6 +356,9 @@ impl Rpc {
             &mut stats,
         );
         trace.add_discovery(stats);
+        if answer.is_ok() {
+            note_verified_read(peers, &header, start, exchanges, &trace.counts);
+        }
         answer
     }
 
@@ -412,6 +422,26 @@ enum TraceBlock {
     None,
     One(u64, Digest),
     Multiple,
+}
+
+/// A state read that succeeded after a peer answered during it is a verified read the status
+/// counts as a state check. One served from the cache alone shows nothing about the peers now.
+fn note_verified_read(
+    peers: &PeerPool,
+    header: &Header,
+    start: Instant,
+    exchanges: usize,
+    counts: &WaveCounts,
+) {
+    if counts.messages_completed > exchanges {
+        peers.note_verified_read(VerifiedRead {
+            block: header.number(),
+            hash: header.hash(),
+            at: unix_now(),
+            completed: Instant::now(),
+            latency: start.elapsed(),
+        });
+    }
 }
 
 impl StateTrace {
@@ -606,6 +636,24 @@ pub(crate) fn block_number(token: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A read counts as a state check only when a peer answered during it: one served from the
+    /// cache alone shows nothing about the peers now.
+    #[test]
+    fn only_a_read_a_peer_answered_counts_as_a_state_check() {
+        let (claim, _) = crate::head::fixture_state_root([7; 32]);
+        let pool = crate::peers::loopback_pool(&claim, [1]);
+        let body = crate::history::empty_body_fixture();
+        let counts = WaveCounts {
+            messages_completed: 2,
+            ..WaveCounts::default()
+        };
+        note_verified_read(&pool, body.header(), Instant::now(), 2, &counts);
+        assert!(pool.last_verified_read().is_none());
+        note_verified_read(&pool, body.header(), Instant::now(), 1, &counts);
+        let read = pool.last_verified_read().map(|read| read.hash);
+        assert_eq!(read, Some(body.header().hash()));
+    }
 
     #[test]
     fn state_headers_report_a_block_only_when_the_batch_shares_it() {
