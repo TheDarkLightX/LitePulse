@@ -14,7 +14,7 @@ from threading import Thread
 import time
 import unittest
 
-from compare import RPC_TIMEOUT_MS, POLL_SECONDS
+from compare import RPC_TIMEOUT_MS, POLL_SECONDS, RUST_RESERVED, extra_limits
 from scan_results import findings
 
 HERE = Path(__file__).resolve().parent
@@ -68,6 +68,11 @@ class OfflineBeacon(BaseHTTPRequestHandler):
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_measurement_arms_never_relay(self):
+        # The runner passes the switch itself; an arm cannot drop or repeat it.
+        with self.assertRaisesRegex(ValueError, "reserved by runner: no-transaction-relay"):
+            extra_limits(["--no-transaction-relay"], RUST_RESERVED)
+
     def test_limits_are_the_callers_to_state(self):
         cpu = str(min(os.sched_getaffinity(0)))
         base = ("attach", "--out", "unused", "--driver", "unused", "--driver-cpus", cpu, "--workload", "unused",
@@ -239,6 +244,8 @@ class ComparisonTest(unittest.TestCase):
             self.assertIn("head", (out / "head-feed.jsonl").read_text())
             self.assertEqual(manifest["cohorts"][0]["status"], "planned")
             exits = {item["step"]: item["exit"] for item in manifest["commands"]}
+            candidate = next(item["argv"] for item in manifest["commands"] if item["step"] == "candidate")
+            self.assertIn("--no-transaction-relay", candidate)
             self.assertEqual(exits["upstream"], 0)
             self.assertEqual(exits["candidate"], 0)
             self.assertIn("head-feed", exits)

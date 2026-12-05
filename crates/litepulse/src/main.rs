@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-use litepulse_verify::consensus::HeadAuthority;
+use litepulse_verify::{consensus::HeadAuthority, network::Network};
 use serde_json::{Value, json};
 
 use litepulse::{
@@ -30,6 +30,7 @@ use litepulse::{
     runtime::{Drain, Server, Shutdown},
     serve::{Request, Response},
     status::{STATUS_POLL_BUDGET, STATUS_POLL_INTERVAL, Status},
+    submit::Relay,
 };
 
 mod settings;
@@ -40,6 +41,7 @@ const USAGE: &str = "usage: litepulse [--beacon URL] [OPTIONS], see --help";
 
 struct Settings {
     address: SocketAddr,
+    relay: Relay,
     source: Option<(Source, managed_peers::Config)>,
     http_connections: NonZeroUsize,
     engine: Option<(SocketAddr, JwtSecret, NonZeroUsize)>,
@@ -56,6 +58,8 @@ struct Source {
 fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dyn Error>> {
     let flags = settings::Flags::new();
     let mut args = env::args_os().skip(1);
+    let mut network = Network::DEFAULT;
+    let mut relay = Relay::default();
     let mut address = settings::LISTEN;
     let mut beacon = None;
     let mut response_bytes = settings::BEACON_BYTES;
@@ -82,6 +86,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             discovery = false;
             continue;
         }
+        if matches!(flag, Flag::NoTransactionRelay) {
+            relay = Relay::Off;
+            continue;
+        }
         let value = args.next().ok_or(USAGE)?;
         match flag {
             Flag::Peers => peers = Some(value.into()),
@@ -90,6 +98,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             flag => {
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
+                    Flag::Network => {
+                        network = Network::from_name(value)
+                            .ok_or("--network: expected pulsechain or pulsechain-testnet-v4")?;
+                    }
                     Flag::Listen => address = value.parse()?,
                     Flag::HttpConnections => http_connections = value.parse()?,
                     Flag::AuthConnections => {
@@ -124,6 +136,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             }
         }
     }
+    // Fix the network before anything reads it.
+    network
+        .select()
+        .map_err(|current| format!("network {} already in force", current.params().name))?;
     let engine = match (auth_address, jwt_secret) {
         (None, None) if !has_engine_connections => None,
         (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?, engine_connections)),
@@ -160,6 +176,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .transpose()?;
     Ok(Some(Settings {
         address,
+        relay,
         source,
         engine,
         cache,
@@ -472,10 +489,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     let shutdown = server.shutdown_handle();
     let _signals = shutdown.install_signals()?;
-    let rpc = Arc::new(match settings.cache {
-        Some(cache) => Rpc::with_cache_limits(cache)?,
-        None => Rpc::default(),
-    });
+    let rpc = Arc::new(
+        match settings.cache {
+            Some(cache) => Rpc::with_cache_limits(cache)?,
+            None => Rpc::default(),
+        }
+        .with_relay(settings.relay),
+    );
     let (source, peer_config) = match settings.source {
         Some((source, config)) => (Some(Arc::new(source)), Some(config)),
         None => (None, None),
@@ -494,6 +514,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .map(|(server, _)| server.shutdown_handle()),
     )?;
+    let network = Network::selected().params();
+    eprintln!(
+        "LitePulse following {} (chain ID {})",
+        network.name, network.chain_id
+    );
     eprintln!(
         "LitePulse retained memory ceiling: {} bytes",
         retention.ceiling

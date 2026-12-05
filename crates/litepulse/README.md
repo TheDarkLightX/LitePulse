@@ -30,8 +30,9 @@ checked headers. Contract calls and gas estimates execute locally using
 verified reads.
 
 LitePulse validates the signature, chain ID, nonce, and maximum cost of a
-submitted transaction against verified state. Transaction relay is disabled.
-RPC-mode Engine payloads remain optimistic.
+submitted transaction against verified state, then sends it to peers; see
+[Transaction submission](#transaction-submission). RPC-mode Engine payloads
+remain optimistic.
 
 ## Flags
 
@@ -42,12 +43,14 @@ choose a free port.
 | Flag | Unit | Default | Reason |
 | --- | --- | --- | --- |
 | `--help, -h` | switch | `off` | Print this reference and exit. |
+| `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
 | `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
 | `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
+| `--no-transaction-relay` | switch | `off` | Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off. |
 | `--datadir` | directory path | `litepulse-data` | Keep node identity and remembered peers in a writable local directory. |
 | `--headers.window` | blocks | `8192` | Match the Go header window. |
 | `--logs.window` | blocks | `1024` | Match the Go body and receipt window. |
@@ -87,10 +90,48 @@ configured peers come first, followed by remembered hints and discovery.
 line of a journal is a positive decimal limit padded to 20 digits. Each `+`
 after the newline reserves an attempt before the socket is opened.
 
+## Networks
+
+`--network` selects the chain once, at start: `pulsechain` (the default) or
+`pulsechain-testnet-v4`. Every network constant follows from that one choice:
+the chain ID for `eth_chainId`, `net_version`, transaction checks and calls;
+the network ID, genesis hash and fork list for peer Status messages and fork
+identifiers; the header layout schedule; the Engine API Shanghai time; and the
+bootnode list.
+
+| Network | Chain ID | PrimordialPulse block | Shanghai time | Current fork ID |
+| --- | --- | --- | --- | --- |
+| `pulsechain` | 369 | 17,233,000 | 1,683,786,515 | `0x62ebcfaf` |
+| `pulsechain-testnet-v4` | 943 | 16,492,700 | 1,682,700,369 | `0x5682e287` |
+
+The values come from go-pulse v3.3.0 (`params/pulse.go`, `params/bootnodes.go`,
+`core/genesis.go`, `cmd/utils/flags.go`), the release vendored for the Go
+service, and agree with lighthouse-pulse v2.5.1's built-in network
+configuration. The [network table](../litepulse-verify/src/network.rs) names
+the source beside each value, and the fork identifiers are tested against
+go-pulse's own computation.
+
+Point `--beacon` at a consensus client following the same network. For the
+testnet, the published instructions run lighthouse-pulse with
+`--network=pulsechain_testnet_v4` and
+`--checkpoint-sync-url https://checkpoint.v4.testnet.pulsechain.com`. Peers
+remembered on the testnet are kept in `p2p/pulsechain-testnet-v4/` under the
+data directory, apart from mainnet's; the node key is shared.
+
+On 2026-12-04, discovery from go-pulse's testnet v4 bootnodes found no
+execution peer on chain 943. Give the testnet peers yourself: `--peers FILE`
+takes a file with one `enode://` URL per line, and the service tries those
+peers before discovered ones. A peer is admitted only after it proves state at
+the current head over the `snap` protocol, so at least one listed node must
+serve `snap` and follow the head. The service has such a peer when
+`/api/status` reports `p2p.snap` of 1 or more and the `peers` check is `ok`;
+the log line `LitePulse managed peer event=first_verified` marks the first one.
+
 ## Peer limits
 
-The service reads the PulseChain bootnodes from the
-[Go service's seed declaration](../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go).
+The service reads the selected network's bootnodes from go-pulse's
+[seed declarations](../../pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go),
+the same file the Go service reads for mainnet.
 A connected candidate must present a WPLS account proof for the root named by
 Beacon before it joins the serving roster. The service aims to hold two
 admitted peers so one can replace a failed peer.
@@ -116,6 +157,46 @@ age. It writes the book to `p2p/verified-peers.txt` under the data directory.
 The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 [Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
 
+## Transaction submission
+
+`eth_sendRawTransaction` takes one `0x`-prefixed transaction. The service
+checks it in the order below and returns the first refusal; every refusal
+except the first is application error `-32000`. A transaction that fails a
+check is never sent. If every check passes, the service writes one ETH
+`Transactions` message to open peer sessions, fastest first, and stops after
+eight complete writes, the Go service's cap
+([`BroadcastTx`](../../pulselite/internal/p2pnet/node.go#L1288)). One complete
+write is a success, and the reply is the transaction hash, as the Go service
+returns it. Admission and relay share the 25-second chain RPC budget.
+
+| Order | Refusal | Message |
+| --- | --- | --- |
+| 1 | Parameters are not one `0x` byte string (`-32602`) | `expected one 0x-prefixed transaction byte string` |
+| 2 | The bytes are not one canonical transaction | the decoder's reason |
+| 3 | A protected transaction names another chain | `invalid chain id N (want 369)` |
+| 4 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
+| 5 | The signature does not recover a sender | the signature's reason |
+| 6 | The head has no authenticated state root | `verified state root unavailable` |
+| 7 | The service runs without chain data | `verified state reader unavailable` |
+| 8 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
+| 9 | The verified account is for another root | `verified sender state is for a different root` |
+| 10 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
+| 11 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
+| 12 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
+| 13 | No peer session is open | `no p2p peers to broadcast to` |
+| 14 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
+| 15 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
+| 16 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
+| 17 | The service is shutting down | `peer pool closed` |
+| 18 | The peer pool's state cannot be read | `peer pool state unavailable` |
+| 19 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
+
+Rows 13 to 19 describe one broadcast that completed no write. A stop in rows
+16 to 19 is reported when one ended it; otherwise a failed write is reported
+before a busy session, and a busy session before no session. Rows 1 to 11
+follow the Go service's checks and messages; rows 12 and 13 use its wording.
+The chain ID in row 3 is the selected network's.
+
 ## Readiness and failure behavior
 
 `GET /ready` returns 200 when all checks pass and 503 otherwise. Its JSON fields
@@ -129,6 +210,10 @@ and `fail`.
 | `head` | The checked execution head is at most 90 seconds old and at most three blocks behind the observed network head. |
 | `peers` | At least one proof-admitted serving session is available. |
 | `state` | The recent WPLS probe succeeded on the current canonical chain and is within six blocks and the configured state window. |
+
+A probe that finds every serving peer answering another request records
+nothing: the last result stands until it is six blocks old. A peer that cannot
+answer ends its session, and the next probe records the failure.
 
 The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
 Latest and pending RPC reads check freshness against the timestamp of the
@@ -147,6 +232,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
+| Every serving peer is answering other requests | The state probe keeps its last result, so readiness holds while the peer serves. A read that finds no free peer returns application error `-32000` at once. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -163,6 +249,7 @@ omitted until they can be reported.
 | Field | Meaning |
 | --- | --- |
 | `version`, `mode`, `validation`, `chainId` | Build version, RPC mode, execution-validation setting, and chain identifier. |
+| `networkName`, `currencySymbol` | The wallet settings of the selected network. |
 | `uptimeSec`, `networkHead`, `finalized` | Seconds since startup, observed head number and finalized block number. |
 | `head`, `recentBlocks` | Checked blocks. Each has `number`, `hash`, Unix `time`, `ageSec`, `txs`, `gasUsed`, `gasLimit` and `baseFeeGwei`. An unknown transaction count is −1. |
 | `p2p` | Live `eth` and serving `snap` session counts. |
@@ -230,3 +317,15 @@ cargo build --locked -p litepulse
 python3 -B crates/litepulse/tests/loopback_faults.py --service target/debug/litepulse \
   --peer "$TMPDIR/litepulse-fixture" --tmpdir "$TMPDIR"
 ```
+
+The relay case signs two transactions with the fixture key. With
+`--no-transaction-relay` both are refused and nothing reaches the fixture.
+With relay on, an unfunded transaction is refused, and a zero-cost one
+returns its hash; the fixture records exactly one `Transactions` message,
+with the submitted bytes.
+
+The busy-peer case holds every `snap` reply for half the request timeout while
+reads of absent accounts keep the only peer answering. Readiness must stay
+true for two state-probe periods, at least one read must be served, and every
+other read must be refused as in use. Readiness must then clear once the peer
+stops.

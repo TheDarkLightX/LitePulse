@@ -7,6 +7,7 @@ use std::{
 };
 
 use litepulse::{CacheLimits, disk::DiskLimits, head::WindowConfig};
+use litepulse_verify::network::Network as Chain;
 
 // Match the PulseChain wallet port in pulselite/internal/config/config.go:101.
 // A local wallet can connect without exposing an unauthenticated listener.
@@ -46,12 +47,14 @@ pub(super) fn cache() -> CacheLimits {
 #[derive(Clone, Copy)]
 pub(super) enum Flag {
     Help,
+    Network,
     Listen,
     HttpConnections,
     Beacon,
     BeaconBytes,
     Peers,
     NoDiscovery,
+    NoTransactionRelay,
     DataDir,
     HeadersWindow,
     LogsWindow,
@@ -102,6 +105,13 @@ fn rows() -> Vec<Row> {
             "Print this reference and exit.",
         ),
         row(
+            Network,
+            "--network",
+            "name",
+            Chain::DEFAULT.params().name.into(),
+            "Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943).",
+        ),
+        row(
             Listen,
             "--listen",
             "IP:port",
@@ -142,6 +152,13 @@ fn rows() -> Vec<Row> {
             "switch",
             "off".into(),
             "Discover PulseChain peers by default.",
+        ),
+        row(
+            NoTransactionRelay,
+            "--no-transaction-relay",
+            "switch",
+            "off".into(),
+            "Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off.",
         ),
         row(
             DataDir,

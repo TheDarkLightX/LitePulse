@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod consensus;
 pub mod header;
 pub mod hex_prefix;
+pub mod network;
 pub mod ordered;
 pub mod rlp;
 pub mod state;

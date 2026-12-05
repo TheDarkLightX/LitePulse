@@ -3,6 +3,7 @@
 use std::{borrow::Cow, fmt};
 
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::elliptic_curve::scalar::IsHigh;
 use litepulse_verify::{
     state::{ADDRESS_BYTES, WORD_BYTES},
     trie::{Digest, Hasher},
@@ -294,7 +295,7 @@ impl<'a> Transaction<'a> {
         )
         .map_err(|_| TxError::Signature)?;
         // High-S signatures are invalid after Homestead (EIP-2).
-        if signature.normalize_s().is_some() {
+        if bool::from(signature.s().is_high()) {
             return Err(TxError::Signature);
         }
         let key = VerifyingKey::recover_from_prehash(
@@ -303,7 +304,7 @@ impl<'a> Transaction<'a> {
             RecoveryId::new(self.parity, false),
         )
         .map_err(|_| TxError::Signature)?;
-        let point = key.to_encoded_point(false);
+        let point = key.to_sec1_point(false);
         let coordinates = point.as_bytes().get(1..).ok_or(TxError::Signature)?;
         let hash = Keccak.hash(coordinates);
         hash.get(hash.len() - ADDRESS_BYTES..)
@@ -492,9 +493,7 @@ mod tests {
         let mut secret = [0; WORD_BYTES];
         secret[WORD_BYTES - 1] = 1;
         let signer = SigningKey::from_slice(&secret).unwrap();
-        let (signature, recovery) = signer
-            .sign_prehash_recoverable(&Keccak.hash(&message))
-            .unwrap();
+        let (signature, recovery) = signer.sign_prehash_recoverable(&Keccak.hash(&message));
         assert!(!recovery.is_x_reduced());
         let parity = parity_override.unwrap_or(u64::from(recovery.is_y_odd()));
         rlp::encode_uint(

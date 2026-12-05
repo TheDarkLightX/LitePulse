@@ -14,12 +14,13 @@ use crate::{
     discover::{self, Stats},
     follow::Follower,
     head::{BlockSelector, HeaderWindow, ResolveError},
+    history::data,
     live_call::{Calls, Source},
     peers::WaveCounts,
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
     read::{self, Keccak, Reader, StateValue},
     serve::{Request, Response},
-    submit,
+    submit::{self, Relay},
 };
 use allocations::Counts;
 pub use envelope::BATCH_LIMIT;
@@ -30,6 +31,7 @@ use envelope::RpcError;
 pub struct Rpc {
     history: History,
     state: Option<StateRpc>,
+    relay: Relay,
 }
 
 /// Positive caller budgets for the service's verified caches.
@@ -73,7 +75,13 @@ impl Rpc {
                 ),
                 calls: Calls::new(limits.read_set_bytes)?,
             }),
+            relay: Relay::default(),
         })
+    }
+
+    /// Whether `eth_sendRawTransaction` sends admitted transactions to peers.
+    pub fn with_relay(self, relay: Relay) -> Self {
+        Self { relay, ..self }
     }
 
     pub fn retention_usage(&self) -> impl Iterator<Item = (&'static str, crate::retention::Usage)> {
@@ -357,16 +365,18 @@ impl Rpc {
         let peers = ctx
             .peers
             .ok_or_else(|| state_error(StateError::ReaderUnavailable))?;
-        checked
-            .admit(
+        // Admission and relay share one request budget.
+        let hash = checked
+            .publish(
                 &state.reader,
                 peers,
                 &root,
                 Instant::now() + RPC_DEADLINE,
                 &mut trace.counts,
+                self.relay,
             )
             .map_err(refusal)?;
-        Err(refusal(submit::Error::PropagationDisabled))
+        Ok(data(hash))
     }
 }
 
@@ -698,7 +708,7 @@ mod tests {
         use revm::primitives::U256;
 
         use crate::{
-            exec::PULSE_CHAIN_ID,
+            exec::chain_id,
             head::fixture_window,
             submit::fixtures::{FixtureDomain, signed_fixture},
         };
@@ -706,7 +716,7 @@ mod tests {
         let window = RwLock::new(fixture_window());
         for (domain, chain) in [
             (FixtureDomain::Legacy(None), true),
-            (FixtureDomain::AccessList(PULSE_CHAIN_ID), true),
+            (FixtureDomain::AccessList(chain_id()), true),
             (FixtureDomain::Dynamic(1), false),
         ] {
             let raw = signed_fixture(domain, true, 0, 21_000, U256::ONE, U256::ZERO);

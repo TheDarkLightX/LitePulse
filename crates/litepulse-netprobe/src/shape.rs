@@ -10,13 +10,12 @@ use std::{
 
 use crate::probe::{CLIENT, Result, Target, load_peers, ns};
 use crate::shape_proof::{self, Lookup, VerifiedAccount, hp_prefix, keccak};
-use k256::SecretKey;
+use k256::{SecretKey, elliptic_curve::Generate};
 use litepulse_wire::{
     MessageSize,
     messages::{Hash, Snap},
     session::{Error, Exchange, NODE_TIMEOUT, RANGE_TIMEOUT, Session, SnapExchange},
 };
-use rand_core::OsRng;
 use serde_json::{Value, json};
 
 // Incumbent's hedge time and the registered workload pace.
@@ -63,7 +62,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let started = Instant::now();
     let result = Session::connect(
         peer.endpoint.tcp_addr(),
-        &SecretKey::random(&mut OsRng),
+        &SecretKey::try_generate()?,
         &peer.key,
         CLIENT,
         target.head,

@@ -114,7 +114,7 @@ fn generated_auth_recovers_ephemeral_signer() {
     let signature = fields.required().unwrap().fixed::<65>().unwrap();
     assert_eq!(
         fields.required().unwrap().bytes().unwrap(),
-        &local.public_key().to_encoded_point(false).as_bytes()[1..]
+        &local.public_key().to_sec1_point(false).as_bytes()[1..]
     );
     assert_eq!(fields.required().unwrap().fixed::<32>().unwrap(), nonce);
     assert_eq!(

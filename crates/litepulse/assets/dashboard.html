@@ -105,9 +105,9 @@ tr.new td { animation: arrive 1.8s ease-out; }
     <h2 id="h-wallet">Connect a wallet</h2>
     <div class="row"><span id="rpcUrl" class="url"></span><button id="copy" type="button">Copy</button></div>
     <dl style="margin-top:12px">
-      <dt>Network name</dt><dd>PulseChain</dd>
+      <dt>Network name</dt><dd id="networkName">PulseChain</dd>
       <dt>Chain ID</dt><dd id="chainId">369</dd>
-      <dt>Currency symbol</dt><dd>PLS</dd>
+      <dt>Currency symbol</dt><dd id="currencySymbol">PLS</dd>
     </dl>
     <div class="row" style="margin-top:12px"><button id="addChain" type="button">Add to browser wallet</button><span id="walletMsg" class="sub" role="status"></span></div>
     <p id="hostNote" class="note" hidden>This address works from this computer only. From another device, use this computer's network address and make sure the service listens on it.</p>
@@ -228,6 +228,8 @@ function render(s) {
   set("version", [s.version ? "version " + s.version : "", s.mode ? s.mode + " mode" : ""].filter(Boolean).join(" · "));
   set("uptime", num(s.uptimeSec) ? "up " + age(s.uptimeSec) : "");
   if (num(s.chainId)) set("chainId", String(s.chainId));
+  if (typeof s.networkName === "string") set("networkName", s.networkName);
+  if (typeof s.currencySymbol === "string") set("currencySymbol", s.currencySymbol);
 
   const checks = $("checks"); checks.replaceChildren();
   for (const c of Array.isArray(s.checks) ? s.checks : []) {
@@ -334,8 +336,8 @@ $("addChain").addEventListener("click", async () => {
   if (!window.ethereum || !window.ethereum.request) { set("walletMsg", "No browser wallet found. Enter the values above in your wallet by hand."); return; }
   try {
     await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
-      chainId: "0x" + Number($("chainId").textContent).toString(16), chainName: "PulseChain (LitePulse)",
-      nativeCurrency: { name: "Pulse", symbol: "PLS", decimals: 18 }, rpcUrls: [rpcUrl] }] });
+      chainId: "0x" + Number($("chainId").textContent).toString(16), chainName: $("networkName").textContent + " (LitePulse)",
+      nativeCurrency: { name: "Pulse", symbol: $("currencySymbol").textContent, decimals: 18 }, rpcUrls: [rpcUrl] }] });
     set("walletMsg", "Sent to your wallet.");
   } catch (error) { set("walletMsg", "The wallet declined: " + (error && error.message ? error.message : "no reason given")); }
 });

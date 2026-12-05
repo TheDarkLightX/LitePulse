@@ -7,16 +7,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use litepulse_verify::{state::Address, trie::Digest};
+use litepulse_verify::{network::Network, state::Address, trie::Digest};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, WaveCounts},
-    read::Reader,
+    peers::{PeerStatus, PoolError, WaveCounts},
+    read::{self, Reader},
 };
 
 // Incumbent readiness cadence and thresholds, pulselite/internal/status/status.go:34–46,187–212.
@@ -343,15 +343,21 @@ impl Status {
         }
         let start = Instant::now();
         // A one-entry fresh reader exercises the peer for the single probe key.
-        let ok = Reader::new(NonZeroUsize::MIN)
-            .account(
-                follower.peers(),
-                &root,
-                STATE_PROBE_ACCOUNT,
-                start + STATUS_POLL_BUDGET,
-                &mut WaveCounts::default(),
-            )
-            .is_ok();
+        let read = Reader::new(NonZeroUsize::MIN).account(
+            follower.peers(),
+            &root,
+            STATE_PROBE_ACCOUNT,
+            start + STATUS_POLL_BUDGET,
+            &mut WaveCounts::default(),
+        );
+        // Every serving peer answering another request is not a failed read.
+        // The last result stands, and it still expires after MAX_PROBE_LAG
+        // blocks; a peer that cannot serve ends its session, which the next
+        // probe records as a failure.
+        if matches!(read, Err(read::Error::Peer(PoolError::InUse))) {
+            return;
+        }
+        let ok = read.is_ok();
         if let Ok(mut probe) = self.probe.lock() {
             *probe = Some(StateProbe {
                 block: header.number(),
@@ -804,7 +810,9 @@ impl Snapshot {
             ("version".into(), json!(env!("CARGO_PKG_VERSION"))),
             ("mode".into(), json!("rpc")),
             ("validation".into(), json!(false)),
-            ("chainId".into(), json!(PULSE_CHAIN_ID)),
+            ("chainId".into(), json!(chain_id())),
+            ("networkName".into(), json!(Network::selected().params().wallet_name)),
+            ("currencySymbol".into(), json!(Network::selected().params().currency_symbol)),
             ("uptimeSec".into(), json!(self.uptime.as_secs())),
             ("networkHead".into(), json!(self.network_head)),
             ("recentBlocks".into(), json!(self.chain.recent.iter().map(Block::json).collect::<Vec<_>>())),

@@ -36,8 +36,8 @@ Two things live in this repository:
    The Rust service follows the head named by the consensus client, finds and checks its own peers, and answers
    from data it has checked: balances, nonces, storage, code, contract calls and gas estimates at recent
    blocks, and block, transaction, receipt, log and fee queries. It checks a transaction you submit against the
-   sender's verified account but does not relay it yet, so it cannot replace the Go service for sending
-   transactions yet. What is here so far:
+   sender's verified account and then sends it to its peers, as the Go service does
+   (`--no-transaction-relay` turns sending off). What is here so far:
 
 | Crate | What it is |
 |---|---|

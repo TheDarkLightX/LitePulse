@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use k256::SecretKey;
+use k256::{SecretKey, elliptic_curve::Generate};
 use litepulse_peers::{
     Attempt, AttemptOutcome, DialPolicy, Limits, Order, PeerId, PeerPool, Probe, ProbeError,
     Remembered, RememberedFile, Widen,
@@ -26,7 +26,6 @@ use litepulse_peers::{
     enode, parse_enode,
 };
 use litepulse_wire::{chain::Head, discovery::Neighbor, session};
-use rand_core::OsRng;
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -86,7 +85,7 @@ fn load_key(path: &Path) -> Result<SecretKey> {
     }
     match options.open(path) {
         Ok(mut file) => {
-            let key = SecretKey::random(&mut OsRng);
+            let key = SecretKey::try_generate()?;
             file.write_all(&key.to_bytes())?;
             file.sync_all()?;
             Ok(key)

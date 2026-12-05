@@ -1,4 +1,5 @@
-//! Pre-check transaction publication against the recovered sender's verified state.
+//! Check a submitted transaction against the recovered sender's verified
+//! state, then relay it to peers unless relay is switched off.
 
 use std::{fmt, time::Instant};
 
@@ -7,7 +8,7 @@ use revm::primitives::U256;
 use serde_json::Value;
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     fees::TxPrice,
     peers::{BroadcastError, PeerPool, WaveCounts},
     read::{self, Keccak, Reader},
@@ -32,8 +33,18 @@ pub enum Error {
         balance: U256,
         cost: Option<U256>,
     },
-    PropagationDisabled,
+    RelayOff,
     Broadcast(BroadcastError),
+}
+
+/// Whether admitted transactions go to peers. Relay is on unless the
+/// operator turns it off; the speed comparison's measurement arms turn it
+/// off so no run sends anything to the network.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Relay {
+    #[default]
+    On,
+    Off,
 }
 
 impl Error {
@@ -54,7 +65,7 @@ impl fmt::Display for Error {
             }
             Self::Allocation => formatter.write_str("transaction input allocation failed"),
             Self::Decode(error) | Self::Signature(error) => error.fmt(formatter),
-            Self::ChainId(id) => write!(formatter, "invalid chain id {id} (want {PULSE_CHAIN_ID})"),
+            Self::ChainId(id) => write!(formatter, "invalid chain id {id} (want {})", chain_id()),
             Self::RootUnavailable => formatter.write_str("verified state root unavailable"),
             Self::WrongRoot => formatter.write_str("verified sender state is for a different root"),
             Self::SenderState(error) => {
@@ -81,9 +92,9 @@ impl fmt::Display for Error {
                 formatter,
                 "insufficient funds for gas * price + value: balance {balance}, tx cost exceeds 256 bits",
             ),
-            Self::PropagationDisabled => {
-                formatter.write_str("transaction propagation not available")
-            }
+            // The Go service's wording when it has no way to send
+            // (pulselite/internal/rpcapi/eth.go SendRawTransaction).
+            Self::RelayOff => formatter.write_str("transaction propagation not available"),
             Self::Broadcast(error) => error.fmt(formatter),
         }
     }
@@ -123,7 +134,7 @@ impl<'a> Envelope<'a> {
         let transaction = Transaction::decode(raw).map_err(Error::Decode)?;
         // Preserve the incumbent's acceptance of unprotected legacy transactions.
         if let Some(id) = transaction.chain_id()
-            && id != U256::from(PULSE_CHAIN_ID)
+            && id != U256::from(chain_id())
         {
             return Err(Error::ChainId(id));
         }
@@ -198,6 +209,8 @@ impl<'a> CheckedEnvelope<'a> {
         })
     }
 
+    /// Admit the transaction under `root`, then relay it within the same
+    /// deadline. Returns the transaction hash once a peer took it.
     pub fn publish(
         self,
         reader: &Reader,
@@ -205,12 +218,10 @@ impl<'a> CheckedEnvelope<'a> {
         root: &TrustedRoot<Keccak>,
         deadline: Instant,
         counts: &mut WaveCounts,
+        relay: Relay,
     ) -> Result<Digest, Error> {
-        let admitted = self.admit(reader, peers, root, deadline, counts)?;
-        peers
-            .broadcast(&admitted, deadline)
-            .map_err(Error::Broadcast)?;
-        Ok(admitted.hash())
+        self.admit(reader, peers, root, deadline, counts)?
+            .relay(relay, |admitted| peers.broadcast(admitted, deadline))
     }
 }
 
@@ -243,6 +254,20 @@ impl<'a> AdmittedTransaction<'a> {
 
     pub fn root(&self) -> Digest {
         self.root
+    }
+
+    /// Hand the transaction to `broadcast` unless relay is off. It succeeds
+    /// once at least one peer took a complete frame.
+    pub fn relay(
+        self,
+        relay: Relay,
+        broadcast: impl FnOnce(&Self) -> Result<usize, BroadcastError>,
+    ) -> Result<Digest, Error> {
+        if relay == Relay::Off {
+            return Err(Error::RelayOff);
+        }
+        broadcast(&self).map_err(Error::Broadcast)?;
+        Ok(self.hash)
     }
 }
 
@@ -317,9 +342,7 @@ pub(crate) mod fixtures {
         rlp::encode_list(&mut signing, &unsigned);
         // The scalar one is the public deterministic fixture key.
         let key = SigningKey::from_slice(&U256::ONE.to_be_bytes::<WORD_BYTES>()).unwrap();
-        let (signature, recovery) = key
-            .sign_prehash_recoverable(&Keccak.hash(&signing))
-            .unwrap();
+        let (signature, recovery) = key.sign_prehash_recoverable(&Keccak.hash(&signing));
         assert!(!recovery.is_x_reduced());
         let parity = u64::from(recovery.is_y_odd());
         let v = match domain {
@@ -343,6 +366,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use litepulse_verify::trie::Hasher;
     use serde_json::json;
 
     use super::*;
@@ -359,14 +383,14 @@ mod tests {
 
     #[test]
     fn submission_decisions_match_the_exhaustive_fixture_table() {
-        let other = PULSE_CHAIN_ID + 1;
+        let other = chain_id() + 1;
         let domains = [
             (FixtureDomain::Legacy(None), true),
-            (FixtureDomain::Legacy(Some(PULSE_CHAIN_ID)), true),
+            (FixtureDomain::Legacy(Some(chain_id())), true),
             (FixtureDomain::Legacy(Some(other)), false),
-            (FixtureDomain::AccessList(PULSE_CHAIN_ID), true),
+            (FixtureDomain::AccessList(chain_id()), true),
             (FixtureDomain::AccessList(other), false),
-            (FixtureDomain::Dynamic(PULSE_CHAIN_ID), true),
+            (FixtureDomain::Dynamic(chain_id()), true),
             (FixtureDomain::Dynamic(other), false),
         ];
         // Independently declared costs test zero, exact bounds, and both overflow steps.
@@ -470,5 +494,101 @@ mod tests {
         let error = Envelope::decode(&bytes).unwrap_err();
         assert!(matches!(error, Error::Decode(_)));
         assert_eq!(error.code(), -32000);
+    }
+
+    fn admitted(raw: &[u8]) -> AdmittedTransaction<'_> {
+        AdmittedTransaction {
+            raw,
+            hash: Keccak.hash(raw),
+            sender: [0x11; 20],
+            root: [0x22; 32],
+        }
+    }
+
+    /// With relay off the broadcast is never called, and the refusal uses
+    /// the Go service's wording for a service that cannot send.
+    #[test]
+    fn relay_off_refuses_without_offering_the_transaction() {
+        let raw = signed_fixture(
+            FixtureDomain::Dynamic(chain_id()),
+            true,
+            0,
+            21_000,
+            U256::ZERO,
+            U256::ZERO,
+        );
+        let mut offered = 0;
+        let error = admitted(&raw)
+            .relay(Relay::Off, |_| {
+                offered += 1;
+                Ok(1)
+            })
+            .unwrap_err();
+        assert_eq!(offered, 0);
+        assert!(matches!(error, Error::RelayOff));
+        assert_eq!(error.code(), -32000);
+        assert_eq!(error.to_string(), "transaction propagation not available");
+        assert_eq!(Relay::default(), Relay::On);
+    }
+
+    /// Relay on offers exactly the admitted bytes once; any write returns the
+    /// transaction hash, and every broadcast failure keeps its own refusal.
+    #[test]
+    fn relay_on_returns_the_hash_or_the_broadcast_refusal() {
+        use litepulse_wire::{messages, session};
+
+        let raw = signed_fixture(
+            FixtureDomain::Dynamic(chain_id()),
+            true,
+            0,
+            21_000,
+            U256::ZERO,
+            U256::ZERO,
+        );
+        let expected_hash = Keccak.hash(&raw);
+        for written in [1, crate::peers::MAX_TRANSACTION_RECIPIENTS] {
+            let mut offered = Vec::new();
+            let hash = admitted(&raw)
+                .relay(Relay::On, |transaction| {
+                    offered.push(transaction.raw().to_vec());
+                    Ok(written)
+                })
+                .unwrap();
+            assert_eq!(hash, expected_hash);
+            assert_eq!(offered, std::slice::from_ref(&raw));
+        }
+        type Refusal = (fn() -> BroadcastError, &'static str);
+        let refusals: [Refusal; 7] = [
+            (|| BroadcastError::NoPeers, "no p2p peers to broadcast to"),
+            (
+                || BroadcastError::Busy,
+                "every p2p peer is busy; transaction not sent",
+            ),
+            (
+                || BroadcastError::WriteFailed,
+                "transaction write failed on every p2p peer",
+            ),
+            (
+                || BroadcastError::Deadline,
+                "transaction broadcast deadline elapsed",
+            ),
+            (|| BroadcastError::Closed, "peer pool closed"),
+            (
+                || BroadcastError::Unavailable,
+                "peer pool state unavailable",
+            ),
+            (
+                || BroadcastError::Packet(session::Error::from(messages::Error::MessageTooLarge)),
+                "transaction does not fit one ETH message: ",
+            ),
+        ];
+        for (refusal, message) in refusals {
+            let error = admitted(&raw)
+                .relay(Relay::On, |_| Err(refusal()))
+                .unwrap_err();
+            assert!(matches!(error, Error::Broadcast(_)));
+            assert_eq!(error.code(), -32000);
+            assert!(error.to_string().starts_with(message), "{error}");
+        }
     }
 }

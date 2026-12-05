@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 hex = "0.4"
-k256 = "0.13"
+k256 = "0.14"
 litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }
 rand_core = { version = "0.6", features = ["getrandom"] }

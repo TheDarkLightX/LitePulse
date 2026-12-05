@@ -14,9 +14,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use litepulse_peers::{AdmittedSession, ConfiguredPeer, DialGuard, Order, PeerId, Probe};
-use litepulse_verify::{consensus::Verified, trie::Hasher};
+use litepulse_verify::{consensus::Verified, network::Network, trie::Hasher};
 use litepulse_wire::{
     chain::Head,
     discovery::{node_id, public_key},
@@ -45,8 +45,9 @@ pub(crate) const PEER_REDIAL_DELAY: Duration = Duration::from_secs(35);
 // client separately checks the negotiated 10 MiB message ceiling.
 const SNAP_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const SNAP_CODE_LOOKUP_LIMIT: usize = 1024;
-// pulselite/internal/p2pnet/node.go:1243–1255 caps successful writes at eight.
-const MAX_TRANSACTION_RECIPIENTS: usize = 8;
+// The Go service's BroadcastTx stops after eight successful writes
+// (pulselite/internal/p2pnet/node.go:1288–1302).
+pub(crate) const MAX_TRANSACTION_RECIPIENTS: usize = 8;
 // Incumbent pulselite/internal/p2pnet/goodpeers.go:14,67–79.
 pub(crate) const MAX_REMEMBERED_PEERS: usize = 16;
 // An enode has 64 uncompressed coordinate bytes in hex, an IP socket
@@ -105,7 +106,12 @@ impl From<disk::Error> for ConfigError {
 pub enum PoolError<E> {
     NoHead,
     Closed,
+    /// No peer slot could take the request, and none was held by another
+    /// exchange: every slot lacks a session or waits to redial.
     Busy,
+    /// No peer slot could take the request because another exchange holds
+    /// it. A held slot has a session that is answering a request now.
+    InUse,
     NoServingPeers,
     Poisoned,
     InvalidRequest,
@@ -121,6 +127,7 @@ impl<E> fmt::Display for PoolError<E> {
             Self::NoHead => f.write_str("no consensus head for the peer handshake"),
             Self::Closed => f.write_str("peer pool closed"),
             Self::Busy => f.write_str("no eligible idle peer slots"),
+            Self::InUse => f.write_str("every serving peer is answering another request"),
             Self::NoServingPeers => f.write_str("no verified serving peers"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
@@ -159,13 +166,23 @@ impl fmt::Display for PersistenceError {
 
 impl std::error::Error for PersistenceError {}
 
+/// Why no peer took a complete Transactions frame.
 #[derive(Debug)]
 pub enum BroadcastError {
+    /// The service is shutting down.
     Closed,
+    /// The request budget ended before any complete write.
     Deadline,
+    /// The peer pool's state could not be read.
     Unavailable,
+    /// No peer session was open.
     NoPeers,
-    Wire(session::Error),
+    /// Every open session was serving another exchange.
+    Busy,
+    /// Every attempted write failed; those sessions were retired.
+    WriteFailed,
+    /// The transaction does not fit one ETH Transactions message.
+    Packet(session::Error),
 }
 
 impl fmt::Display for BroadcastError {
@@ -174,8 +191,11 @@ impl fmt::Display for BroadcastError {
             Self::Closed => f.write_str("peer pool closed"),
             Self::Deadline => f.write_str("transaction broadcast deadline elapsed"),
             Self::Unavailable => f.write_str("peer pool state unavailable"),
+            // The Go service's wording (pulselite/cmd/pulselite/main.go).
             Self::NoPeers => f.write_str("no p2p peers to broadcast to"),
-            Self::Wire(error) => error.fmt(f),
+            Self::Busy => f.write_str("every p2p peer is busy; transaction not sent"),
+            Self::WriteFailed => f.write_str("transaction write failed on every p2p peer"),
+            Self::Packet(error) => write!(f, "transaction does not fit one ETH message: {error}"),
         }
     }
 }
@@ -183,10 +203,23 @@ impl fmt::Display for BroadcastError {
 impl std::error::Error for BroadcastError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Wire(error) => Some(error),
+            Self::Packet(error) => Some(error),
             _ => None,
         }
     }
+}
+
+/// What one peer did with the transaction frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    /// The complete frame was written.
+    Written,
+    /// Another exchange held the session.
+    Busy,
+    /// The session ended before the write.
+    Gone,
+    /// The write failed and the session was retired.
+    Failed,
 }
 
 impl From<io::Error> for PersistenceError {
@@ -371,6 +404,19 @@ struct Control {
     shutdown: Option<Instant>,
 }
 
+/// Peers remembered for one network never seed another: the default
+/// network keeps the original location and every other network has its own
+/// directory. The node key identifies this node on every network.
+fn remembered_path(datadir: &Path, network: Network) -> PathBuf {
+    let p2p = datadir.join("p2p");
+    let directory = if network == Network::DEFAULT {
+        p2p
+    } else {
+        p2p.join(network.params().name)
+    };
+    directory.join("verified-peers.txt")
+}
+
 /// Each admitted node identity owns one session slot. Independent callers
 /// can use independent peers, with a busy slot skipped without a lock wait.
 pub struct PeerPool {
@@ -491,7 +537,7 @@ impl PeerPool {
             return Err(ConfigError::NoPeers);
         }
         let key_path = datadir.join("nodekey");
-        let remembered = datadir.join("p2p/verified-peers.txt");
+        let remembered = remembered_path(&datadir, Network::selected());
         disk.check()?;
         disk.owns(&key_path)?;
         disk.owns(&remembered)?;
@@ -755,28 +801,35 @@ impl PeerPool {
         if Instant::now() >= deadline {
             return Err(BroadcastError::Deadline);
         }
+        let packet =
+            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Packet)?;
         let peers = self
             .slots::<Infallible>()
             .map_err(|_| BroadcastError::Unavailable)?;
-        let mut eligible = Vec::with_capacity(peers.len());
+        // Idle sessions go first, fastest first. A slot held by another
+        // exchange is offered last: it may be free by the time it is reached.
+        let mut idle = Vec::with_capacity(peers.len());
+        let mut held = Vec::new();
         for peer in &peers {
-            if let Ok(slot) = peer.slot.try_lock()
-                && slot.session.is_some()
-            {
-                eligible.push((slot.eth_delays.preference(), peer));
+            match peer.slot.try_lock() {
+                Ok(slot) if slot.session.is_some() => {
+                    idle.push((slot.eth_delays.preference(), peer));
+                }
+                Ok(_) => {}
+                Err(TryLockError::WouldBlock) => held.push(peer),
+                Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
             }
         }
         drop(open);
-        if eligible.is_empty() {
+        if idle.is_empty() && held.is_empty() {
             return Err(BroadcastError::NoPeers);
         }
-        eligible.sort_by_key(|(delay, _)| *delay);
-        let count = u32::try_from(eligible.len()).map_err(|_| BroadcastError::Unavailable)?;
-        let packet =
-            TransactionPacket::from_envelope(transaction.raw()).map_err(BroadcastError::Wire)?;
+        idle.sort_by_key(|(delay, _)| *delay);
+        let order: Vec<_> = idle.into_iter().map(|(_, peer)| peer).chain(held).collect();
+        let count = u32::try_from(order.len()).map_err(|_| BroadcastError::Unavailable)?;
         relay_transaction(
-            eligible.into_iter().zip((1..=count).rev()),
-            |((_, peer), remaining)| self.write_transaction(peer, &packet, deadline, remaining),
+            order.into_iter().zip((1..=count).rev()),
+            |(peer, remaining)| self.write_transaction(peer, &packet, deadline, remaining),
         )
     }
 
@@ -786,7 +839,7 @@ impl PeerPool {
         packet: &TransactionPacket,
         deadline: Instant,
         remaining: u32,
-    ) -> Result<bool, BroadcastError> {
+    ) -> Result<Delivery, BroadcastError> {
         let now = Instant::now();
         if now >= deadline {
             return Err(BroadcastError::Deadline);
@@ -798,16 +851,18 @@ impl PeerPool {
         if control.shutdown.is_some() {
             return Err(BroadcastError::Closed);
         }
-        let Ok(mut slot) = peer.slot.try_lock() else {
-            return Ok(false);
+        let mut slot = match peer.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return Ok(Delivery::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
         };
         drop(control);
         let Some(session) = slot.session.as_mut() else {
-            return Ok(false);
+            return Ok(Delivery::Gone);
         };
         let until = attempt_deadline(now, deadline, remaining);
         let sent = match session.send_transaction(packet, until) {
-            Ok(_) => true,
+            Ok(_) => Delivery::Written,
             Err(error) => {
                 // A partial frame leaves the encrypted egress unusable.
                 drop(peer.take_session(&mut slot));
@@ -816,7 +871,7 @@ impl PeerPool {
                     "end",
                     format_args!("reason=transaction_write error={error:?}"),
                 );
-                false
+                Delivery::Failed
             }
         };
         if let Ok(control) = self.control.read() {
@@ -980,6 +1035,9 @@ impl PeerPool {
             return Err(PoolError::NoServingPeers);
         }
         let mut eligible = Vec::with_capacity(peers.len());
+        // A slot held by another exchange belongs to a peer answering now;
+        // a free slot without a session, or waiting to redial, does not.
+        let mut held = false;
         for peer in peers {
             match peer.slot.try_lock() {
                 Ok(slot)
@@ -988,7 +1046,8 @@ impl PeerPool {
                 {
                     eligible.push((protocol.score(&slot), Arc::clone(&peer)));
                 }
-                Ok(_) | Err(TryLockError::WouldBlock) => {}
+                Ok(_) => {}
+                Err(TryLockError::WouldBlock) => held = true,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
@@ -996,7 +1055,7 @@ impl PeerPool {
         eligible.sort_by_key(|(preference, _)| *preference);
         eligible.truncate(max_attempts);
         if eligible.is_empty() {
-            return Err(PoolError::Busy);
+            return Err(unavailable(held));
         }
         let bootstrap = !self.is_managed()
             && matches!(protocol, Protocol::Eth)
@@ -1012,7 +1071,10 @@ impl PeerPool {
             let head = control.head::<E>()?;
             let mut slot = match peer.slot.try_lock() {
                 Ok(slot) => slot,
-                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::WouldBlock) => {
+                    held = true;
+                    continue;
+                }
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
@@ -1052,7 +1114,7 @@ impl PeerPool {
         } else if now() >= deadline {
             Err(PoolError::Deadline(failures))
         } else if failures.is_empty() {
-            Err(PoolError::Busy)
+            Err(unavailable(held))
         } else {
             Err(PoolError::Exhausted(failures))
         }
@@ -1158,25 +1220,34 @@ impl PeerPool {
     }
 }
 
+/// Offer the frame to peers in order until `MAX_TRANSACTION_RECIPIENTS` took
+/// it. Any complete write makes the broadcast a success, even if a later
+/// attempt stops early. With none, the first stopping error is returned;
+/// otherwise a failed write outranks a busy session, which outranks a session
+/// that ended, because each names a later point the transaction reached.
 fn relay_transaction<T>(
     peers: impl IntoIterator<Item = T>,
-    mut publish: impl FnMut(T) -> Result<bool, BroadcastError>,
+    mut publish: impl FnMut(T) -> Result<Delivery, BroadcastError>,
 ) -> Result<usize, BroadcastError> {
     let mut sent = 0;
+    let mut unsent = Delivery::Gone;
     for peer in peers {
         match publish(peer) {
-            Ok(true) => sent += 1,
-            Ok(false) => {}
+            Ok(Delivery::Written) => sent += 1,
+            Ok(Delivery::Failed) => unsent = Delivery::Failed,
+            Ok(Delivery::Busy) if unsent == Delivery::Gone => unsent = Delivery::Busy,
+            Ok(_) => {}
             Err(error) => return if sent == 0 { Err(error) } else { Ok(sent) },
         }
         if sent == MAX_TRANSACTION_RECIPIENTS {
             return Ok(sent);
         }
     }
-    if sent == 0 {
-        Err(BroadcastError::NoPeers)
-    } else {
-        Ok(sent)
+    match (sent, unsent) {
+        (0, Delivery::Failed) => Err(BroadcastError::WriteFailed),
+        (0, Delivery::Busy) => Err(BroadcastError::Busy),
+        (0, _) => Err(BroadcastError::NoPeers),
+        _ => Ok(sent),
     }
 }
 
@@ -1254,6 +1325,16 @@ fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>,
                 .map_err(|error| AttemptError::Wire(error.into()))
         })
         .collect()
+}
+
+/// The refusal when no slot took the request: in use if another exchange
+/// held a slot, otherwise busy.
+fn unavailable<E>(held: bool) -> PoolError<E> {
+    if held {
+        PoolError::InUse
+    } else {
+        PoolError::Busy
+    }
 }
 
 fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
@@ -1365,7 +1446,7 @@ impl RememberedPeers {
 fn encode_peers(peers: &[Enode]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for peer in peers {
-        let public = peer.key.to_encoded_point(false);
+        let public = peer.key.to_sec1_point(false);
         let coordinates = public
             .as_bytes()
             .get(1..)
@@ -1550,7 +1631,7 @@ mod tests {
         head::fixture_state_root,
         per_head::RPC_DEADLINE,
     };
-    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use k256::elliptic_curve::sec1::ToSec1Point;
     use litepulse_verify::trie::EMPTY_TRIE;
     use litepulse_wire::{MessageSize, session::Response};
     use std::{cell::Cell, path::PathBuf, sync::atomic::AtomicUsize};
@@ -1889,6 +1970,60 @@ mod tests {
         });
     }
 
+    /// A request that finds a slot held by another exchange says so: that
+    /// peer is answering now. Slots that only wait to redial are busy, so a
+    /// caller can tell a working peer from an unavailable one.
+    #[test]
+    fn a_held_slot_is_in_use_and_a_waiting_slot_is_busy() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let peers = [1, 2].map(|port| {
+            Arc::new(Peer {
+                address: Enode {
+                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                    key: SecretKey::from_slice(&[port as u8; 32])
+                        .unwrap()
+                        .public_key(),
+                },
+                slot: Mutex::default(),
+                connected: AtomicBool::new(false),
+            })
+        });
+        let pool = PeerPool {
+            secret: Some(SecretKey::from_slice(&[3; 32]).unwrap()),
+            peers: RwLock::new(peers.to_vec()),
+            control: RwLock::new(Control {
+                head: Some(claim.wire_head()),
+                ..Control::default()
+            }),
+            bootstrapped: AtomicBool::new(true),
+            remembered: None,
+        };
+        let request = || {
+            pool.exchange_with(
+                Protocol::Snap {
+                    timeout: NODE_TIMEOUT,
+                },
+                Instant::now() + RPC_DEADLINE,
+                peers.len(),
+                Instant::now,
+                |_, _, _, _| -> Result<(), AttemptError<()>> {
+                    panic!("an attempt started without a free slot")
+                },
+            )
+        };
+        let now = Instant::now();
+        for peer in &peers {
+            peer.slot.lock().unwrap().defer_redial(now);
+        }
+        assert!(matches!(request(), Err(PoolError::Busy)));
+        let first = peers[0].slot.lock().unwrap();
+        assert!(matches!(request(), Err(PoolError::InUse)));
+        let second = peers[1].slot.lock().unwrap();
+        assert!(matches!(request(), Err(PoolError::InUse)));
+        drop((first, second));
+        assert!(matches!(request(), Err(PoolError::Busy)));
+    }
+
     #[test]
     fn peer_redial_cooldown_expires_at_thirty_five_seconds() {
         let start = Instant::now();
@@ -1913,7 +2048,11 @@ mod tests {
         let candidates = 0..=(2 * MAX_TRANSACTION_RECIPIENTS);
         let sent = relay_transaction(candidates, |peer| {
             attempted.push(peer);
-            Ok(peer % 2 == 1)
+            Ok(if peer % 2 == 1 {
+                Delivery::Written
+            } else {
+                Delivery::Failed
+            })
         })
         .unwrap();
         assert_eq!(sent, MAX_TRANSACTION_RECIPIENTS);
@@ -1921,16 +2060,116 @@ mod tests {
             attempted,
             (0..2 * MAX_TRANSACTION_RECIPIENTS).collect::<Vec<_>>()
         );
-        assert!(matches!(
-            relay_transaction([0, 1], |_| Ok(false)),
-            Err(BroadcastError::NoPeers)
-        ));
+    }
+
+    #[test]
+    fn transaction_broadcast_names_why_nothing_was_sent() {
+        use Delivery::{Busy, Failed, Gone};
+        let outcome = |deliveries: &[Delivery]| {
+            relay_transaction(deliveries.iter().copied(), Ok).map_err(|error| error.to_string())
+        };
+        let no_peers = BroadcastError::NoPeers.to_string();
+        let busy = BroadcastError::Busy.to_string();
+        let failed = BroadcastError::WriteFailed.to_string();
+        assert_eq!(outcome(&[]), Err(no_peers.clone()));
+        assert_eq!(outcome(&[Gone, Gone]), Err(no_peers));
+        assert_eq!(outcome(&[Gone, Busy]), Err(busy.clone()));
+        assert_eq!(outcome(&[Busy, Busy]), Err(busy));
+        assert_eq!(outcome(&[Busy, Failed, Gone]), Err(failed.clone()));
+        assert_eq!(outcome(&[Failed, Busy]), Err(failed));
+    }
+
+    /// Every sequence of per-peer results up to one past the recipient cap,
+    /// against the rule the refusal table states: success with the number of
+    /// writes, capped, if any write completed before an error; otherwise the
+    /// first error, else a failed write, else a busy session, else no peers.
+    #[test]
+    fn transaction_broadcast_outcome_over_every_short_sequence() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Deliver(Delivery),
+            Stop(fn() -> BroadcastError),
+        }
+        let steps = [
+            Step::Deliver(Delivery::Written),
+            Step::Deliver(Delivery::Busy),
+            Step::Deliver(Delivery::Gone),
+            Step::Deliver(Delivery::Failed),
+            Step::Stop(|| BroadcastError::Deadline),
+            Step::Stop(|| BroadcastError::Closed),
+        ];
+        let expected = |sequence: &[Step]| -> (Result<usize, String>, usize) {
+            let mut sent = 0;
+            for (index, step) in sequence.iter().enumerate() {
+                match step {
+                    Step::Deliver(Delivery::Written) => sent += 1,
+                    Step::Deliver(_) => {}
+                    Step::Stop(error) if sent == 0 => return (Err(error().to_string()), index + 1),
+                    Step::Stop(_) => return (Ok(sent), index + 1),
+                }
+                if sent == MAX_TRANSACTION_RECIPIENTS {
+                    return (Ok(sent), index + 1);
+                }
+            }
+            let seen = |wanted| {
+                sequence
+                    .iter()
+                    .any(|step| matches!(step, Step::Deliver(found) if *found == wanted))
+            };
+            let result = if sent > 0 {
+                Ok(sent)
+            } else if seen(Delivery::Failed) {
+                Err(BroadcastError::WriteFailed.to_string())
+            } else if seen(Delivery::Busy) {
+                Err(BroadcastError::Busy.to_string())
+            } else {
+                Err(BroadcastError::NoPeers.to_string())
+            };
+            (result, sequence.len())
+        };
+        let mut sequences = vec![Vec::new()];
+        let mut checked = 0;
+        while let Some(sequence) = sequences.pop() {
+            let mut offered = 0;
+            let actual = relay_transaction(sequence.iter().copied(), |step| {
+                offered += 1;
+                match step {
+                    Step::Deliver(delivery) => Ok(delivery),
+                    Step::Stop(error) => Err(error()),
+                }
+            })
+            .map_err(|error| error.to_string());
+            assert_eq!((actual, offered), expected(&sequence), "{sequence:?}");
+            checked += 1;
+            // A stop or the cap ends the offers, so longer sequences add nothing.
+            let open = !matches!(sequence.last(), Some(Step::Stop(_)));
+            if open && sequence.len() <= MAX_TRANSACTION_RECIPIENTS && sent_before_cap(&sequence) {
+                for step in steps {
+                    let mut longer = sequence.clone();
+                    longer.push(step);
+                    sequences.push(longer);
+                }
+            }
+        }
+        assert!(checked > MAX_TRANSACTION_RECIPIENTS);
+
+        fn sent_before_cap(sequence: &[Step]) -> bool {
+            sequence
+                .iter()
+                .filter(|step| matches!(step, Step::Deliver(Delivery::Written)))
+                .count()
+                < MAX_TRANSACTION_RECIPIENTS
+        }
     }
 
     #[test]
     fn transaction_broadcast_preserves_partial_success_on_shutdown() {
         let sent = relay_transaction(
-            [Ok(false), Ok(true), Err(BroadcastError::Closed)],
+            [
+                Ok(Delivery::Busy),
+                Ok(Delivery::Written),
+                Err(BroadcastError::Closed),
+            ],
             |outcome| outcome,
         )
         .unwrap();
@@ -1962,7 +2201,7 @@ mod tests {
 
     fn fixture_enode() -> String {
         let key = SecretKey::from_slice(&[1; 32]).unwrap().public_key();
-        let point = key.to_encoded_point(false);
+        let point = key.to_sec1_point(false);
         hex::encode(&point.as_bytes()[1..])
     }
 
@@ -2029,7 +2268,7 @@ mod tests {
         pool.set_head(Head {
             number: 0,
             timestamp: 0,
-            hash: litepulse_wire::chain::GENESIS,
+            hash: litepulse_wire::chain::genesis(),
         })
         .unwrap();
         assert!(matches!(
@@ -2247,6 +2486,22 @@ mod tests {
         assert_eq!(
             snap_replies::<Infallible>(&entries).unwrap(),
             vec![account, storage]
+        );
+    }
+
+    #[test]
+    fn each_network_remembers_its_peers_apart() {
+        let datadir = Path::new("data");
+        assert_eq!(
+            remembered_path(datadir, Network::PulseChain),
+            datadir.join("p2p").join("verified-peers.txt")
+        );
+        assert_eq!(
+            remembered_path(datadir, Network::PulseChainTestnetV4),
+            datadir
+                .join("p2p")
+                .join("pulsechain-testnet-v4")
+                .join("verified-peers.txt")
         );
     }
 }

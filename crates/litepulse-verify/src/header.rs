@@ -1,6 +1,7 @@
 //! Execution-header hashing, parent links and index-keyed body commitments.
 
 use crate::{
+    network::{ETHEREUM_SHANGHAI_TIME, Network, Params},
     ordered,
     rlp::{self, Item, Items},
     state,
@@ -11,12 +12,6 @@ use crate::{
 const BLOOM_BYTES: usize = 2048 / u8::BITS as usize;
 const NONCE_BYTES: usize = size_of::<u64>();
 const QUANTITY_BYTES: usize = size_of::<u64>();
-
-// PulseChain mainnet schedule, including the inherited Ethereum history.
-const LONDON_BLOCK: u64 = 12_965_000;
-const PRIMORDIAL_PULSE_BLOCK: u64 = 17_233_000;
-const ETHEREUM_SHANGHAI_TIMESTAMP: u64 = 1_681_338_455;
-const PULSECHAIN_SHANGHAI_TIMESTAMP: u64 = 1_683_786_515;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -52,11 +47,16 @@ pub struct Header<'a> {
 }
 
 impl<'a> Header<'a> {
-    /// Decode a PulseChain mainnet execution header, including its inherited history.
-    /// The block number and timestamp select the field count: 15 before London, 16
-    /// from London, and 17 from Shanghai. The mainnet schedule ends at Shanghai.
-    /// This checks the wire layout. Consensus determines the authoritative block hash.
+    /// Decode an execution header of the selected network, including its
+    /// inherited Ethereum history. The block number and timestamp select the
+    /// field count: 15 before London, 16 from London, and 17 from Shanghai.
+    /// Both networks' schedules end at Shanghai. This checks the wire layout.
+    /// Consensus determines the authoritative block hash.
     pub fn decode(wire: &'a [u8]) -> Result<Self, Error> {
+        Self::decode_on(wire, Network::selected().params())
+    }
+
+    fn decode_on(wire: &'a [u8], network: &Params) -> Result<Self, Error> {
         let mut fields = rlp::decode(wire)
             .map_err(Error::Rlp)?
             .items()
@@ -76,7 +76,7 @@ impl<'a> Header<'a> {
         next(&mut fields)?; // Extra data. Consensus applies its fork-specific limit.
         width(next(&mut fields)?, size_of::<Digest>())?; // Mix hash or prevRandao.
         width(next(&mut fields)?, NONCE_BYTES)?;
-        let withdrawals_root = decode_suffix(&mut fields, number, timestamp)?;
+        let withdrawals_root = decode_suffix(&mut fields, network, number, timestamp)?;
         if fields.next().is_some() {
             return Err(Error::FieldCount);
         }
@@ -197,17 +197,18 @@ fn quantity(field: &[u8]) -> Result<u64, Error> {
 
 fn decode_suffix(
     fields: &mut Items<'_>,
+    network: &Params,
     number: u64,
     timestamp: u64,
 ) -> Result<Option<Digest>, Error> {
-    if number < LONDON_BLOCK {
+    if number < network.london_block {
         return Ok(None);
     }
     integer(next(fields)?, state::WORD_BYTES)?; // EIP-1559 base fee.
-    let shanghai_timestamp = if number < PRIMORDIAL_PULSE_BLOCK {
-        ETHEREUM_SHANGHAI_TIMESTAMP
+    let shanghai_timestamp = if number < network.primordial_pulse_block {
+        ETHEREUM_SHANGHAI_TIME
     } else {
-        PULSECHAIN_SHANGHAI_TIMESTAMP
+        network.shanghai_time
     };
     if timestamp < shanghai_timestamp {
         return Ok(None);

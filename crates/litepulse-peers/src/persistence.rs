@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use litepulse_wire::discovery::{self, Endpoint, Neighbor};
 
 use crate::{PeerId, btree_backing, discovery::is_public};
@@ -61,7 +61,7 @@ pub fn parse_enode(value: &str) -> Result<Neighbor, EnodeError> {
 }
 
 pub fn enode(peer: &Neighbor) -> String {
-    let sec1 = peer.key.to_encoded_point(false);
+    let sec1 = peer.key.to_sec1_point(false);
     let coordinates = sec1.as_bytes().get(1..).unwrap_or_default();
     let mut url = format!(
         "enode://{}@{}",

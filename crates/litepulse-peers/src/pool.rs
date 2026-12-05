@@ -9,7 +9,7 @@ use std::{
 
 use k256::{PublicKey, SecretKey};
 use litepulse_wire::{
-    chain::{GENESIS, Head},
+    chain::{Head, genesis},
     discovery::{Endpoint, Neighbor},
     messages::{Eth, Snap},
     session::{
@@ -27,11 +27,13 @@ use crate::{
 const CLIENT: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // The Go discovery filter uses NewStaticFilter at (block 0, time 0).
 // ETH Status still validates against the active head when the session opens.
-const STATIC_DISCOVERY_HEAD: Head = Head {
-    number: 0,
-    timestamp: 0,
-    hash: GENESIS,
-};
+fn static_discovery_head() -> Head {
+    Head {
+        number: 0,
+        timestamp: 0,
+        hash: genesis(),
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Order {
@@ -456,7 +458,7 @@ impl PeerPool {
             .enr
             .as_ref()
             .and_then(|record| record.fork_id())
-            .is_some_and(|fork| STATIC_DISCOVERY_HEAD.accepts_fork(fork));
+            .is_some_and(|fork| static_discovery_head().accepts_fork(fork));
         let signed = candidate.signed_peer();
         self.offer(Address {
             peer: candidate.learned.neighbor.clone(),
@@ -879,14 +881,14 @@ mod tests {
         let current = Head {
             number: 17_233_000,
             timestamp: 1_683_786_515,
-            hash: GENESIS,
+            hash: genesis(),
         };
         let mut fork = current.fork_id();
         fork.next = 1;
-        assert!(STATIC_DISCOVERY_HEAD.accepts_fork(fork));
+        assert!(static_discovery_head().accepts_fork(fork));
         assert!(!current.accepts_fork(fork));
         assert!(
-            !STATIC_DISCOVERY_HEAD.accepts_fork(litepulse_wire::messages::ForkId {
+            !static_discovery_head().accepts_fork(litepulse_wire::messages::ForkId {
                 hash: [0; 4],
                 next: 0,
             })

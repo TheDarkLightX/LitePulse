@@ -20,7 +20,7 @@ use revm::primitives::U256;
 use serde_json::{Value, json};
 
 use crate::{
-    exec::PULSE_CHAIN_ID,
+    exec::chain_id,
     fees::{self, FeeBlock, FeeHeader, FeeHistoryBlock, RewardCurve, TxPrice},
     follow::{Follower, POLL_INTERVAL},
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
@@ -549,7 +549,10 @@ impl History {
                 }
                 let body = match self.body(ctx, &header, deadline) {
                     Ok(body) => body,
-                    Err(Error::Capacity | Error::Body(PoolError::Busy | PoolError::Closed)) => {
+                    Err(
+                        Error::Capacity
+                        | Error::Body(PoolError::Busy | PoolError::InUse | PoolError::Closed),
+                    ) => {
                         break;
                     }
                     Err(_) => continue,
@@ -559,7 +562,8 @@ impl History {
                 }
                 if matches!(
                     self.receipts(ctx, &body, deadline),
-                    Err(Error::Capacity | Error::Receipt(PoolError::Busy | PoolError::Closed))
+                    Err(Error::Capacity
+                        | Error::Receipt(PoolError::Busy | PoolError::InUse | PoolError::Closed))
                 ) {
                     break;
                 }
@@ -622,8 +626,8 @@ impl History {
     ) -> Result<Value, Error> {
         require_empty(params)?;
         Ok(match method {
-            "eth_chainId" => json!(format!("0x{PULSE_CHAIN_ID:x}")),
-            "net_version" => json!(PULSE_CHAIN_ID.to_string()),
+            "eth_chainId" => json!(format!("0x{:x}", chain_id())),
+            "net_version" => json!(chain_id().to_string()),
             "net_listening" | "eth_mining" => json!(false),
             "net_peerCount" => {
                 let peers = ctx

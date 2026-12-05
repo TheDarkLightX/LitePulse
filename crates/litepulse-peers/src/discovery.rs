@@ -757,7 +757,7 @@ fn expiration() -> Result<u64, DiscoveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k256::{ecdsa::SigningKey, elliptic_curve::sec1::ToEncodedPoint};
+    use k256::{ecdsa::SigningKey, elliptic_curve::sec1::ToSec1Point};
     use litepulse_wire::rlp::{encode_bytes, encode_list, encode_uint};
     use sha3::{Digest, Keccak256};
 
@@ -816,10 +816,7 @@ mod tests {
             }
         }
         encode_bytes(&mut body, b"secp256k1");
-        encode_bytes(
-            &mut body,
-            key.public_key().to_encoded_point(true).as_bytes(),
-        );
+        encode_bytes(&mut body, key.public_key().to_sec1_point(true).as_bytes());
         if snap {
             encode_bytes(&mut body, b"snap");
             encode_list(&mut body, &[]);
@@ -830,9 +827,8 @@ mod tests {
         encode_uint(&mut body, u64::from(peer.endpoint.udp));
         let mut signed = Vec::new();
         encode_list(&mut signed, &body);
-        let (signature, _) = SigningKey::from(key)
-            .sign_prehash_recoverable(&Keccak256::digest(signed))
-            .unwrap();
+        let (signature, _) =
+            SigningKey::from(key).sign_prehash_recoverable(&Keccak256::digest(signed));
         let mut envelope = Vec::new();
         encode_bytes(&mut envelope, &signature.to_bytes());
         envelope.extend_from_slice(&body);

@@ -12,7 +12,7 @@ use crate::{
 use k256::{
     PublicKey, SecretKey,
     ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey, signature::hazmat::PrehashVerifier},
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::sec1::ToSec1Point,
 };
 use sha3::{Digest, Keccak256};
 
@@ -207,9 +207,7 @@ fn sign_datagram(code: u8, body: &[u8], secret: &SecretKey) -> Result<Vec<u8>, E
     }
     let signing = SigningKey::from(secret);
     let hash = Keccak256::digest(&signed);
-    let (signature, recovery) = signing
-        .sign_prehash_recoverable(&hash)
-        .map_err(|_| Error::Signature)?;
+    let (signature, recovery) = signing.sign_prehash_recoverable(&hash);
     let mut packet = vec![0; HASH_LEN];
     packet.extend_from_slice(&signature.to_bytes());
     packet.push(recovery.to_byte());
@@ -459,7 +457,7 @@ impl<'a> Record<'a> {
 }
 
 pub fn node_id(key: &PublicKey) -> Hash {
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     // SEC1 uncompressed point: 0x04 followed by the two 32-byte coordinates.
     let mut bytes = point.as_bytes().iter();
     bytes.next();
@@ -512,7 +510,7 @@ fn decode_endpoint_fields(fields: &mut List<'_>) -> Result<Endpoint, Error> {
 }
 
 fn encode_key(out: &mut Vec<u8>, key: &PublicKey) -> Result<(), Error> {
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     encode_bytes(out, point.as_bytes().get(1..).ok_or(Error::PublicKey)?);
     Ok(())
 }
@@ -631,19 +629,15 @@ mod tests {
         encode_bytes(&mut values, b"id");
         encode_bytes(&mut values, b"v4");
         encode_bytes(&mut values, b"secp256k1");
-        encode_bytes(
-            &mut values,
-            key.public_key().to_encoded_point(true).as_bytes(),
-        );
+        encode_bytes(&mut values, key.public_key().to_sec1_point(true).as_bytes());
         encode_bytes(&mut values, b"snap");
         encode_list(&mut values, &[]);
         encode_bytes(&mut values, b"test-field");
         encode_bytes(&mut values, b"extension");
         let mut signed = Vec::new();
         encode_list(&mut signed, &values);
-        let (signature, _) = SigningKey::from(key)
-            .sign_prehash_recoverable(&Keccak256::digest(signed))
-            .unwrap();
+        let (signature, _) =
+            SigningKey::from(key).sign_prehash_recoverable(&Keccak256::digest(signed));
         let mut body = Vec::new();
         encode_bytes(&mut body, &signature.to_bytes());
         body.extend(values);
