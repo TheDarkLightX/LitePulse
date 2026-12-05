@@ -91,6 +91,7 @@ impl Follower {
             .spawn(move || watch_events(&beacon, &wake, event_shutdown.as_ref()))?;
         while !stopping(shutdown) {
             if let Err(error) = self.tick() {
+                // Pool attempts format their peer ID without the transport endpoint.
                 eprintln!("LitePulse head update: {error:?}");
             }
             if stopping(shutdown) {
@@ -416,6 +417,29 @@ mod tests {
                 seen
             })
         })
+    }
+
+    #[test]
+    fn head_update_log_identifies_peers_without_addresses() {
+        use crate::peers::{Attempt, AttemptError, PoolError};
+
+        let peer_id = [0x7e; 32];
+        // The documentation ranges cover both formats of transport endpoint.
+        for address in ["192.0.2.18:30303", "[2001:db8::18]:30303"] {
+            let endpoint: std::net::SocketAddr = address.parse().unwrap();
+            for error in [PoolError::Exhausted, PoolError::Deadline] {
+                let error: Box<dyn Error> = Box::new(error(vec![Attempt::<FetchError> {
+                    endpoint,
+                    peer_id,
+                    failure: AttemptError::Empty,
+                }]));
+                let line = format!("LitePulse head update: {error:?}");
+                assert!(line.contains(&format!("peer_id: \"{}\"", hex::encode(peer_id))));
+                assert!(line.contains("failure: Empty"));
+                assert!(!line.contains(&endpoint.ip().to_string()));
+                assert!(!line.contains(&endpoint.port().to_string()));
+            }
+        }
     }
 
     #[test]

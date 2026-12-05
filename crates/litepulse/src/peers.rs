@@ -252,10 +252,20 @@ impl From<disk::Error> for PersistenceError {
     }
 }
 
-#[derive(Debug)]
 pub struct Attempt<E> {
     pub endpoint: SocketAddr,
+    pub peer_id: PeerId,
     pub failure: AttemptError<E>,
+}
+
+impl<E: fmt::Debug> fmt::Debug for Attempt<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Pool errors can reach service logs through a boxed error's Debug formatter.
+        f.debug_struct("Attempt")
+            .field("peer_id", &hex::encode(self.peer_id))
+            .field("failure", &self.failure)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -590,8 +600,12 @@ impl Peer {
         self.observe(event, at, detail);
     }
 
+    fn id(&self) -> PeerId {
+        node_id(&self.address.key)
+    }
+
     fn observe(&self, event: &str, at: u128, detail: fmt::Arguments<'_>) {
-        let id = hex::encode(node_id(&self.address.key));
+        let id = hex::encode(self.id());
         let _ = writeln!(
             io::stderr().lock(),
             "LitePulse peer event={event} peer_id={id} unix_ms={at} {detail}"
@@ -1476,6 +1490,7 @@ impl PeerPool {
                 }
                 Err(failure) => failures.push(Attempt {
                     endpoint: peer.address.endpoint,
+                    peer_id: peer.id(),
                     failure,
                 }),
             }
