@@ -279,7 +279,7 @@ go mod tidy && go mod vendor && go mod verify   # verify checks every module aga
 or without a local Go install:
 
 ```bash
-docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.24-bookworm sh -c "go mod vendor && go mod verify"
+docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.27-bookworm sh -c "go mod vendor && go mod verify"
 ```
 
 ## How to know it is ready
@@ -326,7 +326,7 @@ checkpoint.
 | Verified state cache | grows with use | ~1.1–1.6 GB on disk | `CACHE_MAX_BYTES` (rpc default 1 GiB, two generations evicted wholesale) |
 | Recent blocks, receipts, peers | ~0.1 GB | ~0.1 GB | fixed windows (8192 headers, 1024 blocks) |
 | **Chain data total** | **~0.25 GB** | **~3.5–4 GB** | hard stop at `TOTAL_DISK_LIMIT` (rpc default 8 GB); the execution folder alone is capped at 3 GiB |
-| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB and its cache (`docker builder prune -af` and `docker image rm golang:1.24-bookworm` free ~1.5–2 GB after the first build) |
+| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB and its cache (`docker builder prune -af` and `docker image rm golang:1.27-bookworm` free ~1.5–2 GB after the first build) |
 
 **Restarts:** in RPC mode lighthouse starts from a **fresh checkpoint sync
 every time** (`LH_FRESH_START=true`): it downloads the current finalized
@@ -575,7 +575,7 @@ Run from `deploy/` while the stack is up (`.sh` and `.ps1` versions):
 | `bloat-test` | query load → restart cycles; fails if the cache exceeds its cap or the datadir grows unboundedly |
 | `soak` | multi-hour disk + health + comparison loop; **resumable** (progress in `data/soak-state.json`, downtime not counted); `soak-autoresume.ps1` installs a logon task that resumes it after a reboot |
 
-Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.24-bookworm go test ./...`):
+Unit/integration tests, offline from the vendor folder (`docker run --rm -v "$PWD/pulselite:/src" -w /src golang:1.27-bookworm go test ./...`):
 
 * `internal/proof` — mainnet `eth_getProof` fixtures against a real state
   root; every tamper case (balance, nonce, code hash, storage root, values,

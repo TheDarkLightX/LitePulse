@@ -3,7 +3,7 @@
 # sent, see /.dockerignore). All Go dependencies (including the go-pulse
 # packages used) are vendored in ./vendor, so the build downloads no Go
 # modules; GOPROXY=off makes any attempt fail instead of fetching.
-FROM golang:1.24-bookworm AS build
+FROM golang:1.27-bookworm AS build
 ENV GOFLAGS=-mod=vendor GOPROXY=off
 WORKDIR /src/pulselite
 COPY pulselite/ .
