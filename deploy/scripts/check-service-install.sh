@@ -67,7 +67,9 @@ install_from_empty() {
 # Runs `litepulse service stop`, `start` and `logs` for SCOPE (root or user) and checks
 # each: both units inactive after stop; active after start, then a verified read; and logs
 # exits 0 with lines from both units and no address of another host. The logs are kept in
-# files and never printed, since lighthouse logs its own addresses; only counts are reported.
+# files and never printed, since lighthouse logs its own addresses. Only counts are
+# reported, and each line holding another host's address with every address, ID and
+# long hex string replaced (count-foreign-addresses.py --context).
 exercise_commands() {
   local scope=$1 program record_file started start state wait port counts rc=0
   local -a as=() ctl=(systemctl)
@@ -101,8 +103,8 @@ exercise_commands() {
   "$program" service status --wait "$wait"
   say "PASS service start: both units active, and a verified read $(since "$start") s after the start"
 
-  local recent window entries identity
-  recent=$(mktemp) window=$(mktemp) entries=$(mktemp) identity=$(mktemp)
+  local recent window entries identity context
+  recent=$(mktemp) window=$(mktemp) entries=$(mktemp) identity=$(mktemp) context=$(mktemp)
   "${as[@]}" "$program" service logs > "$recent" || fail "service logs exited with $?"
   # journalctl prints "-- No entries --" when there is nothing to show.
   local shown
@@ -122,8 +124,13 @@ exercise_commands() {
   port=$("${as[@]}" cat "$record_file" | jq -r .beaconPort)
   curl -fsS -o "$identity" "http://127.0.0.1:$port/eth/v1/node/identity" \
     || fail "lighthouse did not answer its identity on port $port"
-  counts=$(python3 -I "$here/count-foreign-addresses.py" --identity "$identity" "$recent" "$window") || rc=$?
-  rm -f "$recent" "$window" "$entries" "$identity"
+  # This host's interface addresses are its own too (hostname -I lists them).
+  local -a own=()
+  for item in $(hostname -I); do own+=(--own "$item"); done
+  counts=$(python3 -I "$here/count-foreign-addresses.py" --identity "$identity" "${own[@]}" \
+    --context "$context" "$recent" "$window") || rc=$?
+  while read -r line; do say "NOTE a log line with another host's address, redacted: $line"; done < "$context"
+  rm -f "$recent" "$window" "$entries" "$identity" "$context"
   [ "$rc" = 0 ] || fail "service logs shows addresses of other hosts, or the scan failed (exit $rc): $counts"
   say "PASS service logs: exit 0, $shown recent lines; since the stop, $per_unit;" \
     "addresses of other hosts: $counts"

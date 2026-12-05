@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """Counts the network addresses in some text that are not this host's own.
 
-    count-foreign-addresses.py --identity IDENTITY TEXT...
+    count-foreign-addresses.py --identity IDENTITY [--own ADDRESS]... [--context FILE] TEXT...
 
-TEXT is any text, such as the output of `litepulse service logs`. IDENTITY is
-lighthouse's answer to GET /eth/v1/node/identity on this host. The forms
-counted are the ones the Install workflow checks its public log for: IPv4
-addresses, /ip4/ and /ip6/ multiaddresses, enode URLs and ENR records. This
-host's own are 0.0.0.0, 127.0.0.1, :: and ::1, the addresses that IDENTITY
-lists or its ENR carries, and every ENR with IDENTITY's ENR key. An ENR that
-does not decode counts as another host's.
+TEXT is any text, such as the output of `litepulse service logs`; a line that
+appears in more than one TEXT counts once. IDENTITY is lighthouse's answer to
+GET /eth/v1/node/identity on this host. The forms counted are the ones the
+Install workflow checks its public log for: IPv4 addresses, /ip4/ and /ip6/
+multiaddresses, enode URLs and ENR records. This host's own are 0.0.0.0,
+127.0.0.1, :: and ::1, each --own ADDRESS (such as the output of
+`hostname -I`), the addresses that IDENTITY lists or its ENR carries, and every
+ENR with IDENTITY's ENR key. An ENR that does not decode counts as another
+host's.
 
 Prints one line of counts, such as `ipv4=0 multiaddr=0 enode=0 enr=0`, and
-never an address. Exits 0 when every count is zero, 1 when one is not, and 2
-when it cannot read its input.
+never an address. With --context, it also writes to FILE each line that holds
+another host's address, with every address, ENR, enode, peer ID and long hex
+string replaced by a placeholder and the journal's date and host name removed,
+so that the line says which program logged what without saying where. Exits 0
+when every count is zero, 1 when one is not, and 2 when it cannot read its
+input.
 """
 
+import argparse
 import base64
 import ipaddress
 import json
@@ -115,22 +122,63 @@ def foreign(text, addresses, key):
     return counts
 
 
+# journalctl's short output starts with the date and the host name.
+JOURNAL_PREFIX = re.compile(r"^[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \S+ ")
+# A token of hex digits and colons; it is redacted when it parses as IPv6.
+IPV6_CANDIDATE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
+REDACTIONS = (
+    (ENR, lambda match: "<ENR>"),
+    (re.compile(r"enode://\S+"), lambda match: "<enode>"),
+    (re.compile(r"/ip([46])/[^/\s,;)\]]+"), lambda match: f"/ip{match.group(1)}/<address>"),
+    # libp2p peer IDs: base58 multihashes of secp256k1 and ed25519 keys.
+    (re.compile(r"\b(?:16Uiu2|12D3Koo)[1-9A-HJ-NP-Za-km-z]+"), lambda match: "<peer-id>"),
+    (re.compile(r"\b0x[0-9A-Fa-f]{16,}\b|\b[0-9A-Fa-f]{32,}\b"), lambda match: "<hex>"),
+    (IPV6_CANDIDATE, lambda match: "<IPv6>" if address(match.group(0)) else match.group(0)),
+    (re.compile(r"\d{1,3}(?:\.\d{1,3}){3}"), lambda match: "<IPv4>"),
+)
+
+
+def redact(line):
+    """LINE without the journal prefix and with every address replaced."""
+    line = JOURNAL_PREFIX.sub("", line)
+    for pattern, replace in REDACTIONS:
+        line = pattern.sub(replace, line)
+    return line
+
+
 def main(argv):
-    if len(argv) < 3 or argv[0] != "--identity":
-        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--identity", required=True)
+    parser.add_argument("--own", action="append", default=[])
+    parser.add_argument("--context")
+    parser.add_argument("text", nargs="+")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
         return 2
     try:
-        with open(argv[1], encoding="utf-8") as file:
+        with open(args.identity, encoding="utf-8") as file:
             addresses, key = own(json.load(file))
-        text = ""
-        for path in argv[2:]:
+        addresses |= {address(item) or item for item in args.own}
+        lines = {}
+        for path in args.text:
             with open(path, encoding="utf-8", errors="replace") as file:
-                text += file.read() + "\n"
+                lines.update(dict.fromkeys(file.read().splitlines()))
     except (OSError, ValueError, KeyError, TypeError) as error:
         # The error's type only: its text could quote an address.
         print(f"cannot read the input ({type(error).__name__})", file=sys.stderr)
         return 2
-    counts = foreign(text, addresses, key)
+    counts = {"ipv4": 0, "multiaddr": 0, "enode": 0, "enr": 0}
+    context = []
+    for line in lines:
+        found = foreign(line, addresses, key)
+        if any(found.values()):
+            context.append(redact(line))
+        for kind, count in found.items():
+            counts[kind] += count
+    if args.context:
+        with open(args.context, "w", encoding="utf-8") as file:
+            file.writelines(line + "\n" for line in context)
     print(" ".join(f"{kind}={count}" for kind, count in counts.items()))
     return 1 if any(counts.values()) else 0
 
