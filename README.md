@@ -270,8 +270,13 @@ changes to it show up in diffs like any other source.
 The go-pulse packages come from go-pulse commit
 `60db0c8ad721b778c4ddfd0d72c0e675f1bb472a` (the head of
 [go-pulse](https://gitlab.com/pulsechaincom/go-pulse)'s master: release
-v3.3.0 plus two CI-only commits). Each vendored go-pulse file equals that
-commit's file byte for byte.
+v3.3.0 plus two CI-only commits) with one patch applied,
+`pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch`. The patch moves
+go-pulse's STUN client (`p2p/nat/stun.go`) from `github.com/pion/stun/v2` to
+`v3`, as go-ethereum did in commit 45698e9 (PR #34980): stun v2 pulls in
+`github.com/pion/dtls/v2`, which has security advisories that no v2 release
+fixes. Apart from the files the patch changes, each vendored go-pulse file
+equals that commit's file byte for byte.
 
 To change dependencies (or to move to a newer go-pulse), refresh the folder
 on a machine with network access and commit the result. From the repository
@@ -280,11 +285,16 @@ root:
 ```bash
 git clone https://gitlab.com/pulsechaincom/go-pulse.git   # beside pulselite/; not committed
 git -C go-pulse checkout 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
+git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch
 cd pulselite
 go mod tidy && go mod vendor && go mod verify   # verify checks every module against go.sum
 ```
 
-or without a local Go install:
+When moving to a newer go-pulse, check the patch with
+`git -C go-pulse apply --check ...` first, and drop it once go-pulse itself
+imports `github.com/pion/stun/v3`.
+
+or without a local Go install (after the clone, checkout and patch above):
 
 ```bash
 docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.27-bookworm sh -c "go mod vendor && go mod verify"
@@ -661,5 +671,5 @@ pulselite/              Go module (imports ../go-pulse via replace; all deps ven
   internal/follow       beacon API follower, header/body/receipt backfill
   internal/upstream     opt-in RPC upstream pool
 deploy/                 docker compose, .env, proxy, scripts
-go-pulse/ prysm-pulse/  upstream clients (unmodified)
+go-pulse/ prysm-pulse/  upstream clients (not committed; go-pulse carries pulselite/patches/)
 ```
