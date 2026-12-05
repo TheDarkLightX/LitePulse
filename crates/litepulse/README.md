@@ -190,6 +190,33 @@ age. It writes the book to `p2p/verified-peers.txt` under the data directory.
 The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 [Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
 
+## Block reads
+
+- **A block read without full transactions.** `eth_getBlockByNumber` and
+  `eth_getBlockByHash` with `false` wait for no peer. When the service holds
+  no body for the block and no peer can send it within the request, the answer
+  has the header's fields and an empty `uncles`, without `transactions`,
+  `size` and `withdrawals`. The Go service answers the same way for a body it
+  lacks: its `GetBlockByNumber` fetches a body only for full transactions
+  ([eth.go line 514](../../pulselite/internal/rpcapi/eth.go#L514)), and
+  `marshalBlock` returns the header's fields for a missing body
+  ([marshal.go lines 54 to 59](../../pulselite/internal/rpcapi/marshal.go#L54)).
+  With `true`, the read waits for the body and refuses with `-32000` when no
+  peer sends it.
+- **Block numbers.** The service keeps the latest `--headers.window` headers
+  (8,192 by default). A number above the head, or below those headers,
+  answers null. At a start or after
+  the head jumps ahead, the head is linked to the headers below it only once
+  the follower has fetched the headers between. Until then, a number inside
+  the window that is not linked to the head yet is refused with `-32000`
+  `block not linked to the head yet: older headers are still being fetched`,
+  because a block may exist there. The same refusal applies to every method
+  that takes a block number (blocks, transaction counts, a transaction by
+  block and index, receipts, logs, state reads and calls), and to
+  `eth_getTransactionByHash` and `eth_getTransactionReceipt` while one of the
+  latest `--logs.window` blocks, which they search, is not linked yet. A block named by its
+  hash answers if the service holds its header, linked or not.
+
 ## Transaction submission
 
 `eth_sendRawTransaction` takes one `0x`-prefixed transaction. The service
@@ -272,7 +299,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
-| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. Waiting reads take freed peers in the order they arrived. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks. The head follower's fetch of a new head's header waits too, ahead of every waiting read: it takes the first peer freed, so it waits for one exchange in progress at most, then takes its own 4-second header exchange. The follower's fetch of older headers, the history prefetch and the state probe give way at once while any read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
+| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. Waiting reads take freed peers in the order they arrived. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks (see [Block reads](#block-reads)). The head follower's fetch of a new head's header waits too, ahead of every waiting read: it takes the first peer freed, so it waits for one exchange in progress at most, then takes its own 4-second header exchange. The follower's fetch of older headers, the history prefetch and the state probe give way at once while any read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -355,7 +382,7 @@ text beside the condition that produces it.
 | `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
 | `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
 | `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
-| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
 | `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
 | `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
 | `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |

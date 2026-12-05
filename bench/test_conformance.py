@@ -186,7 +186,8 @@ class DefinitionTest(unittest.TestCase):
         sources = "".join((HERE.parent / "crates/litepulse/src" / name).read_text() for name in ("peers.rs", "head.rs"))
         for message in conformance.AVAILABILITY_REFUSALS:
             self.assertIn(f"`{message}`", row)
-            self.assertIn(f'write_str("{message}")', sources)
+            # rustfmt may put the argument on a line of its own, with a trailing comma.
+            self.assertRegex(sources, r'write_str\(\s*"' + re.escape(message) + r'",?\s*\)')
 
     def test_a_family_is_a_case_without_its_phase(self):
         self.assertEqual({conformance.family(name) for name in ("cold/0/balance", "warm/0/balance",

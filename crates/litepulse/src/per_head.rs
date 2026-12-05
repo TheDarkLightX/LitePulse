@@ -1088,6 +1088,10 @@ impl History {
                 return Ok(Some((Arc::clone(block), index)));
             }
         }
+        // A block between the floor and the head that is not linked yet may hold it.
+        if !window.linked_from(floor) {
+            return Err(Error::Header(ResolveError::NotLinked));
+        }
         if cache.body_pressure_through.is_some_and(|number| {
             window
                 .canonical_hashes_through(floor, number)
@@ -1158,6 +1162,8 @@ fn index_param(value: &Value) -> Result<usize, Error> {
     usize::try_from(index).map_err(|_| Error::Parameters)
 }
 
+/// The header SELECTOR names, or None beyond the head or below the header window, where no block
+/// is kept. A number inside the window that is not linked yet is refused, not None.
 fn nullable_lookup(
     ctx: Context<'_>,
     selector: BlockSelector,
@@ -1509,6 +1515,77 @@ mod tests {
             let ctx = Context::from_window(window, requester);
             assert!(history.receipts(ctx, block, deadline).is_ok());
         }
+    }
+
+    /// After a head jump, every method that reads a block by number refuses a number inside the
+    /// header window that is not linked yet, instead of answering null; a transaction searched
+    /// by hash is refused too, since the unlinked blocks may hold it. Beyond the head and below
+    /// the window the answer stays null, and once backfill links a number its block answers.
+    #[test]
+    fn a_number_in_a_header_gap_is_refused_until_backfill_links_it() {
+        let history = History::default();
+        let config = crate::head::WindowConfig::default();
+        // Far enough from block 0 that the window has a floor above it.
+        let first = config.headers * 2;
+        let mut parent = [0; 32];
+        let chain: Vec<_> = (first..first + 10)
+            .map(|number| {
+                let (claim, wire) = crate::head::fixture_claim(parent, number, [7; 32]);
+                parent = claim.hash();
+                (claim, wire)
+            })
+            .collect();
+        let window = RwLock::new(HeaderWindow::new(config).unwrap());
+        for (claim, wire) in chain[..3].iter().chain(&chain[9..]) {
+            window.write().unwrap().observe_head(claim, wire).unwrap();
+        }
+        let ctx = Context::from_window(&window, Requester::Caller);
+        let answer = |method: &str, params: Value| {
+            history
+                .answer(Some(ctx), method, Some(&params))
+                .unwrap()
+                .map_err(|error| (error.code(), error.to_string()))
+        };
+        let by_number = |method: &str, number: u64| {
+            let number = json!(format!("0x{number:x}"));
+            let params = match method {
+                "eth_getBlockByNumber" => json!([number, false]),
+                "eth_getTransactionByBlockNumberAndIndex" => json!([number, "0x0"]),
+                _ => json!([number]),
+            };
+            answer(method, params)
+        };
+        let head = first + 9;
+        let not_linked = Err((-32000, ResolveError::NotLinked.to_string()));
+        for method in [
+            "eth_getBlockByNumber",
+            "eth_getBlockTransactionCountByNumber",
+            "eth_getTransactionByBlockNumberAndIndex",
+        ] {
+            // Held below the gap, inside it, and at the window floor.
+            for number in [first + 1, first + 5, head - config.headers] {
+                assert_eq!(by_number(method, number), not_linked, "{method} {number}");
+            }
+            for number in [head + 1, head - config.headers - 1] {
+                assert_eq!(
+                    by_number(method, number),
+                    Ok(Value::Null),
+                    "{method} {number}"
+                );
+            }
+        }
+        let unknown = json!([format!("0x{}", "ab".repeat(32))]);
+        assert_eq!(answer("eth_getTransactionByHash", unknown), not_linked);
+        let tip = window.read().unwrap().backfill_tip().unwrap();
+        let wires: Vec<&[u8]> = chain[3..9]
+            .iter()
+            .rev()
+            .map(|(_, wire)| &wire[..])
+            .collect();
+        window.write().unwrap().backfill_from(&tip, &wires).unwrap();
+        let block = by_number("eth_getBlockByNumber", first + 5).unwrap();
+        assert_eq!(block["number"], json!(format!("0x{:x}", first + 5)));
+        assert_eq!(by_number("eth_getBlockByNumber", first + 1), not_linked);
     }
 
     #[test]

@@ -81,10 +81,10 @@ NOT_CHECKED = {
                       "and answers true, LitePulse only dials out and answers false"),
     "eth_syncing": "this node's progress", "eth_blockNumber": "this node's head, which moves",
 }
-# The Rust service's refusals that say no peer or head could serve a request now: application
-# error -32000 with one of these messages, exactly as crates/litepulse/README.md's refusal table
-# lists them, each with its class. A pair with one on either side is not judged; its inputs are
-# sent again in the next cohort.
+# The Rust service's refusals that say no peer, head or linked header could serve a request now:
+# application error -32000 with one of these messages, exactly as crates/litepulse/README.md's
+# refusal table lists them, each with its class. A pair with one on either side is not judged;
+# its inputs are sent again in the next cohort.
 AVAILABILITY_CODE = -32000
 AVAILABILITY_REFUSALS = {
     "every serving peer is answering another request": "in use",
@@ -92,6 +92,7 @@ AVAILABILITY_REFUSALS = {
     "no verified serving peers": "no serving peers",
     "no head yet: waiting for the consensus client": "no head",
     "latest verified head is stale": "stale head",
+    "block not linked to the head yet: older headers are still being fetched": "not linked",
 }
 # compare.py attach reads each service's version and readiness, and the anchor block before and
 # after the driver: four reads per service besides the driver's.
