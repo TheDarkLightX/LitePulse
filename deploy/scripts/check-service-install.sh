@@ -3,6 +3,7 @@
 #
 #   check-service-install.sh root ARCHIVE [INSTALL OPTIONS]   install as root from an empty folder
 #   check-service-install.sh restart                          kill each service; it must come back
+#   check-service-install.sh upgrade ARCHIVE                  install again; the state must stay
 #   check-service-install.sh boot                             both services are enabled at boot
 #   check-service-install.sh uninstall                        uninstall --purge leaves nothing
 #   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on
@@ -82,6 +83,17 @@ case $phase in
     /usr/local/bin/litepulse service status --wait "$wait"
     echo "PASS verified read again: $(since "$start") s after both restarts"
     ;;
+  upgrade)
+    archive=$(realpath "${1:?archive}")
+    extra=()
+    # The JWT secret, LitePulse's node key and the recorded install choices.
+    kept=(/var/lib/litepulse/jwt.hex /var/lib/litepulse/litepulse/nodekey /var/lib/litepulse/service.json)
+    before=$(sudo sha256sum "${kept[@]}")
+    wait=$(remaining)
+    install_from_empty "$archive" sudo env LITEPULSE_WAIT="$wait" sh
+    [ "$(sudo sha256sum "${kept[@]}")" = "$before" ] || fail "the upgrade changed a kept file"
+    echo "PASS the upgrade kept the JWT secret, the node key and the recorded choices"
+    ;;
   boot)
     wants=$(systemctl show -p Wants --value multi-user.target)
     for unit in "${units[@]}"; do
@@ -129,7 +141,8 @@ case $phase in
     echo "PASS user uninstall --purge left no program, unit or data"
     ;;
   *)
-    sed -n '2,13p' "$0" >&2
+    # The comment block at the top of this file.
+    awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" >&2
     exit 2
     ;;
 esac

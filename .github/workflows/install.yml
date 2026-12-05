@@ -1,10 +1,11 @@
 # Measures the one-command install (deploy/install.sh) on a fresh GitHub-hosted
 # Ubuntu machine, which runs systemd: from an empty folder to a verified read,
-# restart after a failure, the boot start, uninstall, and a user install. A
-# maintainer starts it from the Actions tab. It reads the chosen network
-# through a local lighthouse-pulse and sends no transaction. The steps print
-# no service logs, so no peer address appears in the public log. Each
-# third-party action is pinned to the commit of the release named beside it.
+# the boot start, restart after a failure, an upgrade in place, uninstall, and
+# a user install. A maintainer starts it from the Actions tab. It reads the
+# chosen network through a local lighthouse-pulse and sends no transaction.
+# The steps print no service logs, so no peer address appears in the public
+# log. Each third-party action is pinned to the commit of the release named
+# beside it.
 name: Install
 
 on:
@@ -72,6 +73,8 @@ jobs:
         run: deploy/scripts/check-service-install.sh boot
       - name: Restart after each service's main process is killed
         run: deploy/scripts/check-service-install.sh restart
+      - name: Upgrade in place by running the installer again, with no options
+        run: deploy/scripts/check-service-install.sh upgrade "$ARCHIVE"
       - name: Uninstall with --purge
         run: deploy/scripts/check-service-install.sh uninstall
       - name: Install as the runner user with lingering on, then uninstall
