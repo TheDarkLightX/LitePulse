@@ -1,0 +1,196 @@
+# Compares the answers of LitePulse and the Go service built from the same commit, on one
+# fresh GitHub-hosted Ubuntu machine. LitePulse and lighthouse-pulse are installed with the
+# one-command installer (deploy/install.sh --archive); the Go service runs in its default
+# discovery mode against the same lighthouse Beacon, on its own loopback ports. Once both
+# are ready, both get the same block-pinned requests at one block, and every pair must be
+# identical (bench/COMPARE.md, "Release-candidate conformance"). It reads PulseChain mainnet
+# and sends no transaction. A maintainer starts it from the Actions tab, or by pushing a
+# branch named conformance-check/... (which runs it with the default inputs).
+#
+# The steps print no service log; LitePulse's logs are checked for other hosts' addresses as
+# the Install workflow checks them, and the results folder is scanned for addresses before it
+# is kept, so no peer or node address appears in the public log or the results. Each
+# third-party action is pinned to the commit of the release named beside it.
+name: Conformance
+
+on:
+  push:
+    branches: ["conformance-check/**"]
+  workflow_dispatch:
+    inputs:
+      job_minutes:
+        description: Minutes the job may run (default GitHub's limit for one job)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  GOFLAGS: -mod=vendor
+  GOPROXY: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  conformance:
+    name: Release-candidate conformance
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # One value, so that the job limit is written once and both timeout-minutes and the
+        # deadline below read it. By default it is GitHub's limit for one job on a
+        # GitHub-hosted runner, 360 minutes. The time to the first verified read has no
+        # measured upper bound (some starts found no serving peer in 420 s), so the
+        # readiness waits use what the job has left, less the comparison's own bound.
+        job_minutes: ["${{ inputs.job_minutes || 360 }}"]
+    timeout-minutes: ${{ fromJSON(matrix.job_minutes) }}
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      JOB_MINUTES: ${{ matrix.job_minutes }}
+    steps:
+      - name: Note the start of the job and the result folders
+        run: |
+          {
+            echo "JOB_START=$(date +%s)"
+            echo "CONFORMANCE_OUT=$RUNNER_TEMP/conformance-results"
+            echo "CONFORMANCE_PRIVATE=$RUNNER_TEMP/conformance-private"
+            echo "CHECK_RESULTS=$RUNNER_TEMP/conformance-results/results.txt"
+          } >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/conformance-results"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Set the deadline for every wait
+        env:
+          # What the steps after the comparison may take, besides the three stops of the
+          # finish step (head feed, memory sampler, Go service), each within STOP_SECONDS
+          # of bench/compare.py. Measured on the Install workflow's runs of 2026-12-05: its
+          # step that stops, starts and reads the logs, which includes the logs check the
+          # finish step runs, took 61 s; keeping its results took 1 s.
+          LOGS_SECONDS: 61
+          UPLOAD_SECONDS: 1
+        run: |
+          stop=$(cd bench && python3.12 -B -c 'import compare; print(compare.STOP_SECONDS)')
+          echo "CHECK_DEADLINE=$((JOB_START + JOB_MINUTES * 60 - 3 * stop - LOGS_SECONDS - UPLOAD_SECONDS))" \
+            >> "$GITHUB_ENV"
+      - name: Record the machine and the inputs
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "network: pulsechain"
+            echo "job minutes: $JOB_MINUTES"
+            echo "image: $ImageOS $ImageVersion, $(uname -srm)"
+            echo "systemd: $(systemctl --version | head -n 1)"
+            echo "CPUs: $(nproc), memory: $(awk '/^MemTotal/ { print $2, $3 }' /proc/meminfo)"
+          } | tee -a "$CHECK_RESULTS"
+      - name: Install the toolchain pinned in rust-toolchain.toml and the static target
+        run: |
+          rustup toolchain install || rustup show
+          rustup target add "$TARGET"
+      - name: Build and package the archive as the release workflow does
+        run: |
+          cargo build --locked --release -p litepulse --target "$TARGET"
+          strip "target/$TARGET/release/litepulse"
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "litepulse") | .version')
+          name="litepulse-v$version-$TARGET"
+          mkdir -p "$RUNNER_TEMP/release/$name"
+          cp "target/$TARGET/release/litepulse" LICENSE.txt "$RUNNER_TEMP/release/$name/"
+          cd "$RUNNER_TEMP/release"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          rm -r "$name"
+          echo "ARCHIVE=$RUNNER_TEMP/release/$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Build the paired driver
+        run: cargo build --locked --release -p litepulse-bench
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The Go release line of pulselite/Dockerfile.
+          go-version: "1.27"
+          cache: false
+      - name: Build the Go service from the vendored modules
+        working-directory: pulselite
+        run: go build -trimpath -o "$RUNNER_TEMP/pulselite-go" ./cmd/pulselite
+      - name: Name the lighthouse-pulse archive the installer pins
+        id: lighthouse
+        run: |
+          value() { sed -n "s/^$1=//p" deploy/install.sh; }
+          echo "file=lighthouse-$(value LIGHTHOUSE_VERSION)-x86_64-unknown-linux-gnu-portable.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "base=$(value LIGHTHOUSE_BASE)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(value LIGHTHOUSE_SHA256_X86_64)" >> "$GITHUB_OUTPUT"
+          echo "window=$(value RETRY_WINDOW)" >> "$GITHUB_OUTPUT"
+      # The same saved copy as the Install workflow's (same key): GitLab.com allows an address
+      # 60 unauthenticated requests an hour, and runners share addresses.
+      - name: Restore the lighthouse-pulse archive
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: ${{ steps.lighthouse.outputs.file }}-${{ steps.lighthouse.outputs.sha256 }}
+      - name: Download the lighthouse-pulse archive once
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          FILE: ${{ steps.lighthouse.outputs.file }}
+          BASE: ${{ steps.lighthouse.outputs.base }}
+          WINDOW: ${{ steps.lighthouse.outputs.window }}
+        # curl honours Retry-After and otherwise waits 1 s, doubling. The retry count is the
+        # least whose backoff alone fills the installer's RETRY_WINDOW, so --retry-max-time
+        # (that window) is what ends them.
+        run: |
+          retries=0
+          while [ $(((1 << retries) - 1)) -lt "$WINDOW" ]; do retries=$((retries + 1)); done
+          mkdir -p "$RUNNER_TEMP/lighthouse"
+          start=$(date +%s)
+          curl -fsSL --retry "$retries" --retry-max-time "$WINDOW" -o "$RUNNER_TEMP/lighthouse/$FILE" "$BASE/$FILE"
+          echo "download: NOTE lighthouse-pulse archive downloaded in $(($(date +%s) - start)) s" | tee -a "$CHECK_RESULTS"
+      - name: Check the lighthouse-pulse archive
+        env:
+          FILE: ${{ steps.lighthouse.outputs.file }}
+          SHA256: ${{ steps.lighthouse.outputs.sha256 }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          (cd "$RUNNER_TEMP/lighthouse" && echo "$SHA256  $FILE" | sha256sum -c --quiet)
+          echo "LIGHTHOUSE_ARCHIVE=$RUNNER_TEMP/lighthouse/$FILE" >> "$GITHUB_ENV"
+          if [ "$HIT" = true ]; then from="a saved copy"; else from="this run's download"; fi
+          echo "download: NOTE the install uses the lighthouse-pulse archive from $from," \
+            "so the time to a verified read leaves out its download" | tee -a "$CHECK_RESULTS"
+      - name: Save the lighthouse-pulse archive for later runs
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: ${{ steps.lighthouse.outputs.file }}-${{ steps.lighthouse.outputs.sha256 }}
+      - name: Install LitePulse with one command, then start the Go service beside it
+        run: >-
+          deploy/scripts/check-conformance.sh start "$ARCHIVE" "$RUNNER_TEMP/pulselite-go"
+          --lighthouse-archive "$LIGHTHOUSE_ARCHIVE" --network pulsechain
+      - name: Send both the same block-pinned requests and compare the answers
+        run: deploy/scripts/check-conformance.sh compare target/release/litepulse-bench
+      - name: Stop the Go service; record LitePulse's memory and check its logs
+        if: always()
+        run: deploy/scripts/check-conformance.sh finish
+      - name: Check the results folder for addresses
+        id: scan
+        if: always()
+        run: deploy/scripts/check-conformance.sh scan
+      - name: Keep the results
+        # Only a folder the scan passed is kept.
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/conformance-results
+          if-no-files-found: error
+      - name: Unit states after a failure
+        if: failure()
+        # Properties only: `systemctl status` would list the processes' command lines, and
+        # the lighthouse launcher passes remembered peers' addresses on lighthouse's command
+        # line.
+        run: |
+          properties=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts
+          systemctl show -p "$properties" litepulse.service litepulse-lighthouse.service || true
