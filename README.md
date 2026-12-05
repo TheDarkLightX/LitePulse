@@ -272,13 +272,49 @@ changes to it show up in diffs like any other source.
 The go-pulse packages come from go-pulse commit
 `60db0c8ad721b778c4ddfd0d72c0e675f1bb472a` (the head of
 [go-pulse](https://gitlab.com/pulsechaincom/go-pulse)'s master: release
-v3.3.0 plus two CI-only commits) with one patch applied,
-`pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch`. The patch moves
-go-pulse's STUN client (`p2p/nat/stun.go`) from `github.com/pion/stun/v2` to
-`v3`, as go-ethereum did in commit 45698e9 (PR #34980): stun v2 pulls in
-`github.com/pion/dtls/v2`, which has security advisories that no v2 release
-fixes. Apart from the files the patch changes, each vendored go-pulse file
-equals that commit's file byte for byte.
+v3.3.0 plus two CI-only commits) with two patches from `pulselite/patches/`
+applied, in this order:
+
+1. `go-pulse-60db0c8ad-pion-stun-v3.patch` moves go-pulse's STUN client
+   (`p2p/nat/stun.go`) from `github.com/pion/stun/v2` to `v3`, as go-ethereum
+   did in commit 45698e9 (PR #34980). stun v2 pulls in
+   `github.com/pion/dtls/v2`, which has security advisories that no v2 release
+   fixes.
+2. `go-pulse-60db0c8ad-geth-security.patch` carries go-ethereum's p2p
+   security fixes from v1.16.8 and v1.16.9. go-pulse is based on go-ethereum
+   v1.16.3 and doesn't have them yet:
+   - GO-2026-4314 (GHSA-mq3p-rrmp-79jg, CVE-2026-22868) and GO-2026-4315
+     (GHSA-mr7q-c9w9-wh4h, CVE-2026-22862): the `crypto/ecies` and
+     `core/txpool` parts of go-ethereum commit abeb78c6 (v1.16.8), which come
+     from commits 638741b0 and fdfd1235. That commit's `eth/fetcher` change is
+     left out: the service doesn't vendor or compile `eth/fetcher`.
+   - GO-2026-4511 (GHSA-m6j8-rg6r-7mv8, CVE-2026-26315): commit 46bee92f
+     (v1.16.9), with its test.
+   - GO-2026-4507 (GHSA-2gjw-fg97-vg3r, CVE-2026-26314): commit 895a8597
+     (v1.16.9).
+
+The two patches change different files. Apart from the files they change,
+each vendored go-pulse file equals that commit's file byte for byte.
+
+govulncheck can't check the go-pulse code: go.mod replaces go-ethereum with
+the go-pulse folder, which has no version to match advisories against. Read
+go-ethereum's security advisories when moving go-pulse. One is still open:
+GO-2026-4508 (GHSA-689v-6xwf-5jf3, CVE-2026-26313, high memory use from a
+crafted p2p message) is fixed in go-ethereum v1.17.0, and neither the advisory
+nor the release notes name the commit that fixes it.
+
+Until go-pulse has that fix, `--p2p.fixed-peers` limits who can send
+pulselite p2p messages to the peers listed in its file. In that mode pulselite
+opens no p2p listening port and no discovery socket, and it dials only the
+listed peers. By default it listens on `--p2p.port` and runs discovery, so any
+peer can connect and send eth and snap messages. This limits exposure to the
+listed peers; it doesn't fix the advisory.
+
+Without the GO-2026-4511 fix, an attacker may be able to extract bits of the
+p2p node key, and go-ethereum advises a new node key after the update. For
+pulselite, delete `nodekey` in the data folder (`--datadir`) before the first
+start with this build. pulselite then makes a new key, and the node's ID
+changes.
 
 To change dependencies (or to move to a newer go-pulse), refresh the folder
 on a machine with network access and commit the result. From the repository
@@ -288,15 +324,17 @@ root:
 git clone https://gitlab.com/pulsechaincom/go-pulse.git   # beside pulselite/; not committed
 git -C go-pulse checkout 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
 git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch
+git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-geth-security.patch
 cd pulselite
 go mod tidy && go mod vendor && go mod verify   # verify checks every module against go.sum
 ```
 
-When moving to a newer go-pulse, check the patch with
-`git -C go-pulse apply --check ...` first, and drop it once go-pulse itself
-imports `github.com/pion/stun/v3`.
+When moving to a newer go-pulse, check each patch with
+`git -C go-pulse apply --check ...` first. Drop the pion patch once go-pulse
+itself imports `github.com/pion/stun/v3`, and the security patch once
+go-pulse is based on go-ethereum v1.16.9 or later.
 
-or without a local Go install (after the clone, checkout and patch above):
+or without a local Go install (after the clone, checkout and patches above):
 
 ```bash
 docker run --rm -v "$PWD/..:/src" -w /src/pulselite golang:1.27-trixie sh -c "go mod vendor && go mod verify"

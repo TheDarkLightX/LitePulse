@@ -1,0 +1,214 @@
+Carry go-ethereum's p2p security fixes from v1.16.8 and v1.16.9 to go-pulse.
+
+Applies to go-pulse commit 60db0c8ad721b778c4ddfd0d72c0e675f1bb472a
+(https://gitlab.com/pulsechaincom/go-pulse), which is based on go-ethereum
+v1.16.3. Apply it after go-pulse-60db0c8ad-pion-stun-v3.patch. The two
+patches change different files, so either order gives the same tree; the
+README applies them in this order. From the repository root:
+
+    git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-pion-stun-v3.patch
+    git -C go-pulse apply ../pulselite/patches/go-pulse-60db0c8ad-geth-security.patch
+
+Upstream sources, all in https://github.com/ethereum/go-ethereum:
+- abeb78c647e3, "Merge branch 'dos-fixes' into release/1.16", the fix that
+  GO-2026-4314 / GHSA-mq3p-rrmp-79jg (CVE-2026-22868) and GO-2026-4315 /
+  GHSA-mr7q-c9w9-wh4h (CVE-2026-22862) name; released in v1.16.8. Only the
+  parts the Go service compiles are carried:
+  - crypto/ecies/ecies.go, from 638741b082be "crypto/ecies: use aes
+    blocksize";
+  - core/txpool/errors.go and core/txpool/validation.go, from fdfd1235acc4
+    "core/txpool: drop peers on invalid KZG proofs".
+  Left out: eth/fetcher/tx_fetcher.go and its test (the other half of
+  fdfd1235), because the service neither vendors nor compiles eth/fetcher,
+  and version/version.go, which sets go-ethereum's release number.
+- 46bee92f9e64, "crypto/ecies: fix ECIES invalid-curve handling (#33669)",
+  released in v1.16.9: GO-2026-4511 / GHSA-m6j8-rg6r-7mv8 (CVE-2026-26315).
+  Its test, p2p/rlpx/rlpx_oracle_poc_test.go, is carried too. It fails on
+  60db0c8ad without this patch and passes with it.
+- 895a8597cb16, "crypto/secp256k1: fix coordinate check", released in
+  v1.16.9: GO-2026-4507 / GHSA-2gjw-fg97-vg3r (CVE-2026-26314). It came with
+  no test.
+
+With this patch, crypto/ecies/ecies.go, crypto/secp256k1/curve.go,
+crypto/secp256k1/ext.h, crypto/signature_nocgo.go, core/txpool/errors.go and
+p2p/rlpx/rlpx_oracle_poc_test.go equal go-ethereum's files at v1.16.9. In
+go-pulse, core/txpool/validation.go differs from upstream, and the hunks
+apply to it unchanged.
+
+Not carried: GO-2026-4508 / GHSA-689v-6xwf-5jf3 (CVE-2026-26313). It is fixed
+in go-ethereum v1.17.0, and neither the advisory nor the v1.17.0 release
+notes name the commit that fixes it.
+
+diff --git a/core/txpool/errors.go b/core/txpool/errors.go
+index 9bc435d67..8285cbf10 100644
+--- a/core/txpool/errors.go
++++ b/core/txpool/errors.go
+@@ -71,4 +71,7 @@ var (
+ 	// ErrInflightTxLimitReached is returned when the maximum number of in-flight
+ 	// transactions is reached for specific accounts.
+ 	ErrInflightTxLimitReached = errors.New("in-flight transaction limit reached for delegated accounts")
++
++	// ErrKZGVerificationError is returned when a KZG proof was not verified correctly.
++	ErrKZGVerificationError = errors.New("KZG verification error")
+ )
+diff --git a/core/txpool/validation.go b/core/txpool/validation.go
+index 46974fad3..96c846366 100644
+--- a/core/txpool/validation.go
++++ b/core/txpool/validation.go
+@@ -191,7 +191,7 @@ func validateBlobSidecarLegacy(sidecar *types.BlobTxSidecar, hashes []common.Has
+ 	}
+ 	for i := range sidecar.Blobs {
+ 		if err := kzg4844.VerifyBlobProof(&sidecar.Blobs[i], sidecar.Commitments[i], sidecar.Proofs[i]); err != nil {
+-			return fmt.Errorf("invalid blob %d: %v", i, err)
++			return fmt.Errorf("%w: invalid blob proof: %v", ErrKZGVerificationError, err)
+ 		}
+ 	}
+ 	return nil
+@@ -204,7 +204,10 @@ func validateBlobSidecarOsaka(sidecar *types.BlobTxSidecar, hashes []common.Hash
+ 	if len(sidecar.Proofs) != len(hashes)*kzg4844.CellProofsPerBlob {
+ 		return fmt.Errorf("invalid number of %d blob proofs expected %d", len(sidecar.Proofs), len(hashes)*kzg4844.CellProofsPerBlob)
+ 	}
+-	return kzg4844.VerifyCellProofs(sidecar.Blobs, sidecar.Commitments, sidecar.Proofs)
++	if err := kzg4844.VerifyCellProofs(sidecar.Blobs, sidecar.Commitments, sidecar.Proofs); err != nil {
++		return fmt.Errorf("%w: %v", ErrKZGVerificationError, err)
++	}
++	return nil
+ }
+ 
+ // ValidationOptionsWithState define certain differences between stateful transaction
+diff --git a/crypto/ecies/ecies.go b/crypto/ecies/ecies.go
+index 76f934c72..378d764a1 100644
+--- a/crypto/ecies/ecies.go
++++ b/crypto/ecies/ecies.go
+@@ -124,6 +124,9 @@ func (prv *PrivateKey) GenerateShared(pub *PublicKey, skLen, macLen int) (sk []b
+ 	if prv.PublicKey.Curve != pub.Curve {
+ 		return nil, ErrInvalidCurve
+ 	}
++	if pub.X == nil || pub.Y == nil || !pub.Curve.IsOnCurve(pub.X, pub.Y) {
++		return nil, ErrInvalidPublicKey
++	}
+ 	if skLen+macLen > MaxSharedKeyLength(pub) {
+ 		return nil, ErrSharedKeyTooBig
+ 	}
+@@ -290,7 +293,7 @@ func (prv *PrivateKey) Decrypt(c, s1, s2 []byte) (m []byte, err error) {
+ 	switch c[0] {
+ 	case 2, 3, 4:
+ 		rLen = (prv.PublicKey.Curve.Params().BitSize + 7) / 4
+-		if len(c) < (rLen + hLen + 1) {
++		if len(c) < (rLen + hLen + params.BlockSize) {
+ 			return nil, ErrInvalidMessage
+ 		}
+ 	default:
+diff --git a/crypto/secp256k1/curve.go b/crypto/secp256k1/curve.go
+index b82b147e3..504602f5b 100644
+--- a/crypto/secp256k1/curve.go
++++ b/crypto/secp256k1/curve.go
+@@ -73,6 +73,10 @@ func (bitCurve *BitCurve) Params() *elliptic.CurveParams {
+ 
+ // IsOnCurve returns true if the given (x,y) lies on the BitCurve.
+ func (bitCurve *BitCurve) IsOnCurve(x, y *big.Int) bool {
++	if x.Cmp(bitCurve.P) >= 0 || y.Cmp(bitCurve.P) >= 0 {
++		return false
++	}
++
+ 	// y² = x³ + b
+ 	y2 := new(big.Int).Mul(y, y) //y²
+ 	y2.Mod(y2, bitCurve.P)       //y²%P
+diff --git a/crypto/secp256k1/ext.h b/crypto/secp256k1/ext.h
+index 1c485e260..baafb4404 100644
+--- a/crypto/secp256k1/ext.h
++++ b/crypto/secp256k1/ext.h
+@@ -109,8 +109,10 @@ int secp256k1_ext_scalar_mul(const secp256k1_context* ctx, unsigned char *point,
+ 	ARG_CHECK(scalar != NULL);
+ 	(void)ctx;
+ 
+-	secp256k1_fe_set_b32_limit(&feX, point);
+-	secp256k1_fe_set_b32_limit(&feY, point+32);
++	if (!secp256k1_fe_set_b32_limit(&feX, point) ||
++		!secp256k1_fe_set_b32_limit(&feY, point+32)) {
++		return 0;
++	}
+ 	secp256k1_ge_set_xy(&ge, &feX, &feY);
+ 	secp256k1_scalar_set_b32(&s, scalar, &overflow);
+ 	if (overflow || secp256k1_scalar_is_zero(&s)) {
+diff --git a/crypto/signature_nocgo.go b/crypto/signature_nocgo.go
+index d76127c25..2fd830ffc 100644
+--- a/crypto/signature_nocgo.go
++++ b/crypto/signature_nocgo.go
+@@ -164,6 +164,13 @@ type btCurve struct {
+ 	*secp256k1.KoblitzCurve
+ }
+ 
++func (curve btCurve) IsOnCurve(x, y *big.Int) bool {
++	if x.Cmp(secp256k1.Params().P) >= 0 || y.Cmp(secp256k1.Params().P) >= 0 {
++		return false
++	}
++	return curve.KoblitzCurve.IsOnCurve(x, y)
++}
++
+ // Marshal converts a point given as (x, y) into a byte slice.
+ func (curve btCurve) Marshal(x, y *big.Int) []byte {
+ 	byteLen := (curve.Params().BitSize + 7) / 8
+diff --git a/p2p/rlpx/rlpx_oracle_poc_test.go b/p2p/rlpx/rlpx_oracle_poc_test.go
+new file mode 100644
+index 000000000..3497f0026
+--- /dev/null
++++ b/p2p/rlpx/rlpx_oracle_poc_test.go
+@@ -0,0 +1,57 @@
++package rlpx
++
++import (
++	"bytes"
++	"errors"
++	"testing"
++
++	"github.com/ethereum/go-ethereum/crypto"
++	"github.com/ethereum/go-ethereum/crypto/ecies"
++)
++
++func TestHandshakeECIESInvalidCurveOracle(t *testing.T) {
++	initKey, err := crypto.GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	respKey, err := crypto.GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	init := handshakeState{
++		initiator: true,
++		remote:    ecies.ImportECDSAPublic(&respKey.PublicKey),
++	}
++	authMsg, err := init.makeAuthMsg(initKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	packet, err := init.sealEIP8(authMsg)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	var recv handshakeState
++	if _, err := recv.readMsg(new(authMsgV4), respKey, bytes.NewReader(packet)); err != nil {
++		t.Fatalf("expected valid packet to decrypt: %v", err)
++	}
++
++	tampered := append([]byte(nil), packet...)
++	if len(tampered) < 2+65 {
++		t.Fatalf("unexpected packet length %d", len(tampered))
++	}
++	tampered[2] = 0x04
++	for i := 1; i < 65; i++ {
++		tampered[2+i] = 0x00
++	}
++
++	var recv2 handshakeState
++	_, err = recv2.readMsg(new(authMsgV4), respKey, bytes.NewReader(tampered))
++	if err == nil {
++		t.Fatal("expected decryption failure for invalid curve point")
++	}
++	if !errors.Is(err, ecies.ErrInvalidPublicKey) {
++		t.Fatalf("unexpected error: %v", err)
++	}
++}
