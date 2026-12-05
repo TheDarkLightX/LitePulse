@@ -528,7 +528,7 @@ pub enum Requester {
     /// The head follower's fetch of the header the consensus client names as head. Every answer
     /// at `latest` depends on it, so it waits as a caller does, within its own pass budget, and
     /// takes the first slot released ahead of every waiting caller. Its wait is therefore at most
-    /// one slot hold in progress, [`SLOT_HOLD`].
+    /// one slot hold in progress (`SLOT_HOLD`, 5 s).
     Follower,
     /// No caller waits on it, or the caller can be answered without it: the follower's backfill
     /// of older headers, the history prefetch, the state probe, the engine API's body lookups
