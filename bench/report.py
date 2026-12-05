@@ -27,6 +27,13 @@ REPORT_NAMES = ("summary.json", "RESULTS.md")
 NS_PER_MS = 1_000_000  # SI conversion.
 HEAD_METHOD = "eth_getBlockByNumber"
 UNPINNED_METHODS = {"eth_gasPrice", "eth_maxPriorityFeePerGas"}
+# Block methods outside the paired workload, which conformance.py adds to it: those that
+# select a block by number, by hash, and those that answer with a transaction.
+HISTORY_NUMBER_METHODS = {"eth_getBlockTransactionCountByNumber", "eth_getUncleCountByBlockNumber"}
+HISTORY_HASH_METHODS = {"eth_getBlockTransactionCountByHash", "eth_getUncleCountByBlockHash",
+                        "eth_getBlockReceipts"}
+TRANSACTION_METHODS = {"eth_getTransactionByHash", "eth_getTransactionByBlockHashAndIndex",
+                       "eth_getTransactionByBlockNumberAndIndex"}
 # Zero-based block selector positions in the wallet JSON-RPC methods.
 STATE_BLOCK_PARAM = {method: 1 for method in analyze.STATE_METHODS} | {"eth_getStorageAt": 2}
 RESOURCE_FIELDS = {
@@ -176,6 +183,9 @@ class BlockEvidence:
                     return "history_hash"
             if method == HEAD_METHOD and self.bound and identity == self.anchor and block_number(first) == number:
                 return "frozen_anchor"
+            if (method == HEAD_METHOD and self.bound and block_number(first) == number
+                    and self.blocks.get(number) == digest):
+                return "frozen_history_number"
         elif method == "eth_getTransactionReceipt":
             identities = [block_identity(result, number="blockNumber", digest="blockHash") for result in (a, b)]
             if (identities[0] is not None and identities[0] == identities[1] and block_hash(first) is not None
@@ -198,6 +208,47 @@ class BlockEvidence:
                     and all(isinstance(result, dict) and block_number(result.get("oldestBlock")) == number
                             for result in (a, b))):
                 return "frozen_fee_history"
+        return self.more_block_evidence(method, first, second, a, b)
+
+    def more_block_evidence(self, method, first, second, a, b):
+        """The rules for the block methods that conformance.py adds to a workload."""
+        if method in HISTORY_NUMBER_METHODS:
+            # A number names the same block on both services when both confirmed the anchor
+            # before and after, and the snapshot links that block to the anchor.
+            number = block_number(first)
+            if self.bound and number is not None and number in self.blocks:
+                return "frozen_history_number"
+        elif method in HISTORY_HASH_METHODS:
+            digest = block_hash(first)
+            if digest is None or (self.snapshot and digest not in self.blocks.values()):
+                return None
+            if method != "eth_getBlockReceipts":
+                return "history_hash"
+            # Every receipt names the requested block. A block without transactions has none.
+            names = [block_identity(item, number="blockNumber", digest="blockHash")
+                     for result in (a, b) if isinstance(result, list) for item in result]
+            if (isinstance(a, list) and isinstance(b, list) and len(set(names)) <= 1
+                    and all(name is not None and name[1] == digest
+                            and (not self.snapshot or self.blocks.get(name[0]) == digest) for name in names)):
+                return "receipt_block"
+        elif method in TRANSACTION_METHODS:
+            identities = [block_identity(result, number="blockNumber", digest="blockHash") for result in (a, b)]
+            identity = identities[0]
+            if identity is None or identity != identities[1]:
+                return None
+            number, digest = identity
+            if method == "eth_getTransactionByHash":
+                named = (block_hash(first) is not None and all(result.get("hash") == first for result in (a, b))
+                         and (not self.snapshot or self.transactions.get(first) == identity))
+            else:
+                # A number selects the same block on both services only with the anchor confirmed.
+                selected = (block_hash(first) == digest if method.endswith("HashAndIndex")
+                            else self.bound and block_number(first) == number)
+                named = (selected and block_number(second) is not None
+                         and all(result.get("transactionIndex") == second for result in (a, b))
+                         and (not self.snapshot or self.blocks.get(number) == digest))
+            if named:
+                return "transaction_block"
         return None
 
 

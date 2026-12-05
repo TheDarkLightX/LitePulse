@@ -1,0 +1,477 @@
+"""Check the conformance request set, the block evidence, the pair verdict and an offline run."""
+
+from contextlib import contextmanager
+from functools import partial
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+
+import compare
+import conformance
+import freeze_workload as workload
+import report
+from scan_results import findings
+from test_freeze_workload import Fixture, TEST_PACE_MS, TEST_TIMEOUT_MS, block_hash
+
+HERE = Path(__file__).resolve().parent
+RUST_SOURCES = [HERE.parent / "crates/litepulse/src" / name for name in ("rpc.rs", "per_head.rs")]
+ANCHOR = {"number": "0x2a", "hash": f"0x{42:064x}"}
+PARENT = f"0x{41:064x}"
+TX = f"0x{1041:064x}"
+
+
+def snapshot_blocks():
+    """The anchor and its parent; the parent holds one transaction."""
+    parent = {"number": "0x29", "hash": PARENT, "parentHash": f"0x{40:064x}",
+              "transactions": [{"hash": TX, "transactionIndex": "0x0", "blockHash": PARENT, "blockNumber": "0x29"}]}
+    anchor = {**ANCHOR, "parentHash": PARENT, "transactions": []}
+    return {"head_anchor": ANCHOR, "blocks": [{"block": anchor, "transfer_logs": []},
+                                              {"block": parent, "transfer_logs": []}]}
+
+
+def case(case_id, method, params, *, phase="cold", scenario=None, compare=True):
+    return {"case_id": case_id, "phase": phase, "scenario": scenario or case_id, "method": method,
+            "params": params, "compare": compare}
+
+
+def rows_for(item, upstream, candidate):
+    """The driver's two request rows; each outcome is a result or an (error class, error) pair."""
+    rows = []
+    for index, (role, answer) in enumerate(zip(report.ROLES, (upstream, candidate))):
+        row = {key: item[key] for key in ("case_id", "phase", "scenario", "method", "params", "compare")}
+        row.update(row_type="request", endpoint=role, order=index, rpc_id=f"{item['case_id']}/{index}",
+                   params_sha256=sha256(json.dumps(item["params"]).encode()).hexdigest(),
+                   start_ns=0, end_ns=1, comparison={})
+        if isinstance(answer, tuple):
+            row.update(outcome="rpc_error", error_class=answer[0], error=answer[1])
+        elif answer is None:
+            row.update(outcome="timeout")
+        else:
+            row.update(outcome="ok", result=answer)
+        rows.append(row)
+    left, right = rows
+    if "result" in left and "result" in right:
+        right["comparison"] = {"upstream": "equal" if report.json_equal(left["result"], right["result"])
+                               else "different"}
+    elif left["outcome"] == "rpc_error" and right["outcome"] == "rpc_error":
+        right["comparison"] = {"upstream": "equal" if left["error_class"] == right["error_class"] else "different"}
+    elif {left["outcome"], right["outcome"]} == {"ok", "rpc_error"}:
+        right["comparison"] = {"upstream": "different"}
+    else:
+        right["comparison"] = {"upstream": "unavailable"}
+    return rows
+
+
+def write_run(root, pairs, *, bound=True, status="complete", snapshot=True, raw=None):
+    """A sealed attach run of one cohort. PAIRS is a list of (case, upstream answer, candidate answer)."""
+    cohort = root / "cohort-0001"
+    cohort.mkdir(parents=True)
+    manifest = {"schema": report.RUN_SCHEMA, "mode": "attach", "traced": False, "status": status,
+                "stop_reason": None if status == "complete" else "readiness lost during the comparison",
+                "cohorts": [{"directory": cohort.name, "status": status,
+                             "anchor_before": bound, "anchor_after": bound}]}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    blocks = snapshot_blocks()
+    snapshot_bytes = json.dumps(blocks).encode()
+    plan = {"version": 1, "head_anchor": ANCHOR, "requests": [item for item, _, _ in pairs], "unavailable": []}
+    if snapshot:
+        (cohort / "snapshot.json").write_bytes(snapshot_bytes)
+        plan["snapshot_sha256"] = sha256(snapshot_bytes).hexdigest()
+    (cohort / "workload.json").write_text(json.dumps(plan))
+    rows = [{"case_id": "_workload_anchor", "row_type": "preflight", "endpoint": role,
+             "method": report.HEAD_METHOD, "params": [ANCHOR["number"], False], "outcome": "ok",
+             "result": {"number": ANCHOR["number"], "hash": ANCHOR["hash"]}} for role in report.ROLES]
+    for item, upstream, candidate in pairs:
+        rows.extend(rows_for(item, upstream, candidate))
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    for old, new in (raw or {}).items():
+        text = text.replace(old, new)
+    (cohort / "rpc.jsonl").write_text(text)
+    return root
+
+
+def block_result(number, digest):
+    return {"number": number, "hash": digest, "parentHash": f"0x{int(number, 16) - 1:064x}", "transactions": []}
+
+
+def tx_result(index="0x0"):
+    return {"hash": TX, "blockHash": PARENT, "blockNumber": "0x29", "transactionIndex": index}
+
+
+def receipt_result():
+    return {"transactionHash": TX, "blockHash": PARENT, "blockNumber": "0x29", "status": "0x1", "logs": []}
+
+
+def every_method_identical():
+    """One pinned case per checked method, answered alike by both services."""
+    balance = [workload.WPLS, ANCHOR["number"]]
+    log_filter = [{"blockHash": PARENT, "address": workload.WPLS, "topics": [workload.TRANSFER]}]
+    log = {"address": workload.WPLS, "blockHash": PARENT, "blockNumber": "0x29", "logIndex": "0x0"}
+    fees = {"oldestBlock": "0x29", "baseFeePerGas": ["0x1", "0x1"], "gasUsedRatio": [0.5], "reward": [["0x0"]]}
+    return [
+        (case("balance", "eth_getBalance", balance), "0x1", "0x1"),
+        (case("nonce", "eth_getTransactionCount", balance), "0x1", "0x1"),
+        (case("code", "eth_getCode", balance), "0x60", "0x60"),
+        (case("storage", "eth_getStorageAt", [workload.WPLS, workload.ZERO_SLOT, ANCHOR["number"]]), "0x0", "0x0"),
+        (case("token_balance", "eth_call", [{"to": workload.WPLS}, ANCHOR["number"]]), "0x2", "0x2"),
+        (case("estimate_transfer", "eth_estimateGas", [{"to": workload.WPLS}, ANCHOR["number"]]),
+         "0x5208", "0x5208"),
+        (case("fee_history", "eth_feeHistory", [workload.FEE_HISTORY_BLOCKS, "0x29", [50]]), fees, fees),
+        (case("block", "eth_getBlockByHash", [PARENT, True]), block_result("0x29", PARENT),
+         block_result("0x29", PARENT)),
+        (case("receipt", "eth_getTransactionReceipt", [TX]), receipt_result(), receipt_result()),
+        (case("logs", "eth_getLogs", log_filter), [log], [log]),
+        (case("block/eth_getBlockByNumber", "eth_getBlockByNumber", ["0x29", True], scenario="block"),
+         block_result("0x29", PARENT), block_result("0x29", PARENT)),
+        *[(case(f"block/{method}", method, [selector], scenario="block"), "0x1", "0x1")
+          for method, selector in (("eth_getBlockTransactionCountByHash", PARENT),
+                                   ("eth_getBlockTransactionCountByNumber", "0x29"),
+                                   ("eth_getUncleCountByBlockHash", PARENT),
+                                   ("eth_getUncleCountByBlockNumber", "0x29"))],
+        (case("receipt/eth_getTransactionByHash", "eth_getTransactionByHash", [TX], scenario="receipt"),
+         tx_result(), tx_result()),
+        (case("receipt/eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByBlockHashAndIndex",
+              [PARENT, "0x0"], scenario="receipt"), tx_result(), tx_result()),
+        (case("receipt/eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByBlockNumberAndIndex",
+              ["0x29", "0x0"], scenario="receipt"), tx_result(), tx_result()),
+        (case("receipt/eth_getBlockReceipts", "eth_getBlockReceipts", [PARENT], scenario="receipt"),
+         [receipt_result()], [receipt_result()]),
+        (case("gas_price", "eth_gasPrice", [], compare=False), "0x1", "0x2"),
+    ]
+
+
+class DefinitionTest(unittest.TestCase):
+    def test_every_served_method_is_checked_or_named_as_not_checked(self):
+        served = set()
+        for path in RUST_SOURCES:
+            served |= set(re.findall(r'"((?:eth|net|web3)_[A-Za-z0-9]+)"', path.read_text()))
+        self.assertFalse(conformance.CHECKED_METHODS & set(conformance.NOT_CHECKED))
+        self.assertEqual(served, conformance.CHECKED_METHODS | set(conformance.NOT_CHECKED))
+
+    def test_reserve_counts_every_read_and_wait(self):
+        call = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
+        sampling = 1 + 2 * workload.RECENT_BLOCKS + workload.QUOTE_ATTEMPTS_PER_REPLICATE + 1
+        # Thirteen scenarios cold and warm, nine added methods cold and warm, and one head change.
+        requests = 2 * 13 + 2 * 9 + 1
+        expected = (call * (sampling + 2 * (1 + requests) + 2 * conformance.CONTROL_READS)
+                    + conformance.READINESS_CHECKS * 2 * compare.LOCAL_TIMEOUT_SECONDS
+                    + compare.HEAD_WAIT_MS / 1000)
+        self.assertEqual(conformance.reserve_seconds(), int(expected) + (expected % 1 > 0))
+
+    def test_extend_adds_each_method_beside_its_source_case(self):
+        fixture = Chain()
+        with server(fixture) as endpoint:
+            sampler = workload.Sampler(endpoint, TEST_TIMEOUT_MS, TEST_PACE_MS)
+            snapshot = workload.sample(sampler, conformance.SEED, conformance.REPLICATES)
+        frozen = workload.freeze(snapshot, "digest")
+        extended = conformance.extend(frozen, snapshot)
+        requests = extended["requests"]
+        self.assertEqual([row["phase"] for row in requests],
+                         sorted((row["phase"] for row in requests), key=["cold", "warm", "head_change"].index))
+        self.assertEqual(len({row["case_id"] for row in requests}), len(requests))
+        self.assertEqual({row["method"] for row in requests},
+                         conformance.CHECKED_METHODS)
+        source = {row["scenario"]: row for row in frozen["requests"] if row["phase"] == "cold"}
+        digest = source["block"]["params"][0]
+        number = fixture.blocks[digest]["number"]
+        tx_hash = source["receipt"]["params"][0]
+        tx_block = next(block for block in fixture.blocks.values()
+                        if any(tx["hash"] == tx_hash for tx in block["transactions"]))
+        added = {(row["phase"], row["method"]): row for row in requests if row["method"] in conformance.EXTENSIONS}
+        self.assertEqual(len(added), 2 * len(conformance.EXTENSIONS))
+        self.assertEqual(added["cold", "eth_getBlockByNumber"]["params"], [number, True])
+        self.assertEqual(added["warm", "eth_getUncleCountByBlockHash"]["params"], [digest])
+        self.assertEqual(added["cold", "eth_getTransactionByBlockNumberAndIndex"]["params"],
+                         [tx_block["number"], "0x0"])
+        self.assertEqual(added["cold", "eth_getBlockReceipts"]["params"], [tx_block["hash"]])
+        self.assertEqual(added["cold", "eth_getTransactionByHash"]["scenario"], "receipt")
+        self.assertEqual(extended["snapshot_sha256"], "digest")
+
+    def test_unsampled_source_cases_carry_to_their_added_methods(self):
+        frozen = {"requests": [case("cold/0/balance", "eth_getBalance", ["0x1", "0x2a"], scenario="balance")],
+                  "unavailable": [{"replicate": 0, "scenario": "receipt", "method": "eth_getTransactionReceipt",
+                                   "phases": ["cold", "warm"], "reason": "eligible sample pool exhausted"}]}
+        extended = conformance.extend(frozen, {"blocks": []})
+        self.assertEqual({row["method"] for row in extended["unavailable"]},
+                         {"eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getBlockReceipts",
+                          "eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByBlockNumberAndIndex"})
+
+
+class CanonicalTest(unittest.TestCase):
+    def test_member_order_is_free_and_numbers_keep_their_spelling(self):
+        def load(text):
+            return json.loads(text, parse_int=conformance.Number, parse_float=conformance.Number)
+
+        self.assertEqual(conformance.canonical(load('{"b": [1, "x"], "a": null}')),
+                         conformance.canonical(load('{"a":null,"b":[1,"x"]}')))
+        self.assertEqual(conformance.canonical(load('{"b":1,"a":true}')), '{"a":true,"b":1}')
+        self.assertNotEqual(conformance.canonical(load("[0]")), conformance.canonical(load("[0.0]")))
+        self.assertNotEqual(conformance.canonical(load("[1e-07]")), conformance.canonical(load("[1e-7]")))
+        self.assertEqual(conformance.canonical(load('"\\u0041"')), conformance.canonical(load('"A"')))
+        with self.assertRaises(ValueError):
+            json.loads("[NaN]", parse_constant=conformance.refuse_constant)
+
+
+class VerdictTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+
+    def judge(self, pairs, **options):
+        return conformance.judge(write_run(self.root / f"run-{len(list(self.root.iterdir()))}", pairs, **options))
+
+    def test_every_checked_method_identical_passes(self):
+        verdict = self.judge(every_method_identical())
+        self.assertEqual(verdict["reasons"], [])
+        self.assertEqual(verdict["status"], "pass")
+        self.assertEqual(verdict["pairs"], {"identical": 19, "different": 0, "unpinned": 0, "unanswered": 0})
+        self.assertEqual(verdict["anchors"], [{"number": 42, "hash": ANCHOR["hash"], "confirmed": True}])
+        gas = next(item for item in verdict["diagnostic"] if item["method"] == "eth_gasPrice")
+        self.assertEqual((gas["equal"], gas["different"]), (0, 1))
+
+    def test_each_block_method_needs_its_block_evidence(self):
+        mismatched = {
+            "eth_getBlockByNumber": block_result("0x29", f"0x{99:064x}"),
+            "eth_getTransactionByHash": {**tx_result(), "blockHash": f"0x{99:064x}"},
+            "eth_getTransactionByBlockHashAndIndex": tx_result(index="0x1"),
+            "eth_getTransactionByBlockNumberAndIndex": {**tx_result(), "blockNumber": "0x28"},
+            "eth_getBlockReceipts": [{**receipt_result(), "blockHash": f"0x{99:064x}"}],
+        }
+        pairs = [(item, mismatched.get(item["method"], a), mismatched.get(item["method"], b))
+                 for item, a, b in every_method_identical()]
+        verdict = self.judge(pairs)
+        unpinned = {item["method"] for item in verdict["methods"] if item["unpinned"]}
+        self.assertEqual(unpinned, set(mismatched))
+        self.assertEqual(verdict["uncovered"], sorted(mismatched))
+        # Without a confirmed anchor, the numbered selectors have no evidence either.
+        unbound = self.judge(every_method_identical(), bound=False)
+        self.assertEqual({item["method"] for item in unbound["methods"] if item["unpinned"]},
+                         {"eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt",
+                          "eth_call", "eth_estimateGas", "eth_feeHistory", "eth_getBlockByNumber",
+                          "eth_getBlockTransactionCountByNumber", "eth_getUncleCountByBlockNumber",
+                          "eth_getTransactionByBlockNumberAndIndex"})
+        self.assertIn("anchor block was not confirmed", " ".join(unbound["reasons"]))
+
+    def test_differences_fail_and_name_method_and_case(self):
+        pairs = every_method_identical()
+        revert = ("execution_reverted", {"code": 3, "message": "execution reverted", "data": "0x01"})
+        other_revert = ("execution_reverted", {"code": 3, "message": "reverted", "data": "0x02"})
+        refused = ("unavailable_state_or_history", {"code": -32000, "message": "header not found"})
+        pairs += [
+            (case("cold/0/code", "eth_getCode", [workload.WPLS, "0x2a"], scenario="code"), "0x60", "0x61"),
+            (case("cold/0/nonce", "eth_getTransactionCount", [workload.WPLS, "0x2a"], scenario="nonce"),
+             "0x1", refused),
+            (case("cold/0/router_quote", "eth_call", [{"to": workload.ZERO_ADDRESS}, "0x2a"],
+                  scenario="router_quote"), revert, other_revert),
+            (case("warm/0/router_quote", "eth_call", [{"to": workload.ZERO_ADDRESS}, "0x2a"], phase="warm",
+                  scenario="router_quote"), revert, revert),
+            (case("cold/0/storage", "eth_getStorageAt", [workload.WPLS, "0x0", "0x2a"], scenario="storage"),
+             refused, ("rpc_code:-32000", {"code": -32000, "message": "no free peer"})),
+            (case("cold/0/estimate", "eth_estimateGas", [{"to": workload.WPLS}, "0x2a"],
+                  scenario="estimate_transfer"), "0x5208", None),
+            (case("cold/0/fee_history", "eth_feeHistory", ["0x1", "0x29", [50]], scenario="fee_history"),
+             {"oldestBlock": "0x29", "gasUsedRatio": ["SPELLING-UPSTREAM"]},
+             {"oldestBlock": "0x29", "gasUsedRatio": ["SPELLING-CANDIDATE"]}),
+        ]
+        # The driver records numbers as each service wrote them; plant 0 against 0.0.
+        verdict = self.judge(pairs, raw={'"SPELLING-UPSTREAM"': "0", '"SPELLING-CANDIDATE"': "0.0"})
+        self.assertEqual(verdict["status"], "fail")
+        self.assertEqual([(item["method"], item["case_id"], item["kind"]) for item in verdict["differences"]], [
+            ("eth_getCode", "cold/0/code", "value"),
+            ("eth_getTransactionCount", "cold/0/nonce", "outcome"),
+            ("eth_call", "cold/0/router_quote", "revert data"),
+            ("eth_feeHistory", "cold/0/fee_history", "number spelling"),
+        ])
+        self.assertEqual(verdict["differences"][1]["candidate"], "rpc_error unavailable_state_or_history")
+        notes = {item["case_id"]: item["note"] for item in verdict["unanswered"]}
+        self.assertEqual(notes, {"warm/0/router_quote": "both reverted with the same revert data",
+                                 "cold/0/storage": "both refused", "cold/0/estimate": "a service gave no answer"})
+        lines = list(conformance.summary_lines(verdict))
+        self.assertIn("DIFFERENT eth_getCode cold/0/code (value)", lines)
+        self.assertIn("DIFFERENT eth_getTransactionCount cold/0/nonce (outcome): Go ok, "
+                      "Rust rpc_error unavailable_state_or_history", lines)
+        self.assertTrue(lines[0].startswith("FAIL 19 block-pinned pairs identical and 4 different, at block 42"))
+
+    def test_a_stopped_run_or_a_missing_method_fails(self):
+        stopped = self.judge(every_method_identical(), status="stopped")
+        self.assertIn("the comparison stopped: readiness lost during the comparison", stopped["reasons"])
+        missing = self.judge([pair for pair in every_method_identical() if pair[0]["method"] != "eth_getLogs"])
+        self.assertEqual(missing["uncovered"], ["eth_getLogs"])
+        self.assertEqual(missing["status"], "fail")
+
+
+@contextmanager
+def server(chain):
+    handler = partial(Handler, chain)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{httpd.server_port}"
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def __init__(self, chain, *args):
+        self.chain = chain
+        super().__init__(*args)
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.reply(b'{"ready":true}' if self.path == "/ready" else b"", 200 if self.path == "/ready" else 404)
+
+    def do_POST(self):
+        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        answer = {"jsonrpc": "2.0", "id": call["id"]}
+        try:
+            answer["result"] = self.chain.rpc(call["method"], call["params"])
+        except workload.RPCError as error:
+            answer["error"] = {"code": -32000, "message": str(error)}
+        self.reply(self.chain.encode(answer, call["method"]), 200)
+
+    def reply(self, body, status):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Chain(Fixture):
+    """The sampler fixture's twenty blocks, served for every checked method, with a head that
+    moves to a child block after a hot key is primed. PLANT changes two answers."""
+
+    def __init__(self, plant=False):
+        super().__init__()
+        self.plant = plant
+        self.lock = threading.Lock()
+        self.head = workload.RECENT_BLOCKS
+        self.polls_since_prime = None
+        for digest, block in self.blocks.items():
+            for index, tx in enumerate(block["transactions"]):
+                tx.update(blockHash=digest, blockNumber=block["number"], transactionIndex=hex(index))
+            for log in self.logs[digest]:
+                log["blockNumber"] = block["number"]
+
+    def block(self, number):
+        if number == workload.RECENT_BLOCKS + 1:
+            return {"number": hex(number), "hash": block_hash(number), "parentHash": block_hash(number - 1),
+                    "transactions": []}
+        return self.blocks[block_hash(number)]
+
+    def receipt(self, tx):
+        return {"transactionHash": tx["hash"], "blockHash": tx["blockHash"], "blockNumber": tx["blockNumber"],
+                "transactionIndex": tx["transactionIndex"], "status": "0x1", "logs": []}
+
+    def transaction(self, tx_hash):
+        return next(tx for block in self.blocks.values() for tx in block["transactions"] if tx["hash"] == tx_hash)
+
+    def encode(self, answer, method):
+        text = json.dumps(answer)
+        if method == "eth_feeHistory" and self.plant:
+            text = text.replace('"gasUsedRatio": [0]', '"gasUsedRatio": [0.0]')
+        return text.encode()
+
+    def rpc(self, method, params):
+        with self.lock:
+            return self.answer(method, params)
+
+    def answer(self, method, params):
+        if params and isinstance(params[-1], dict) and params[-1].get("requireCanonical"):
+            self.polls_since_prime = 0  # A primed or measured head-change read.
+            return "0x10"
+        if method == "eth_getBlockByNumber" and params[0] == "latest":
+            if self.polls_since_prime is not None:
+                self.polls_since_prime += 1
+                if self.polls_since_prime > 1:
+                    self.head = workload.RECENT_BLOCKS + 1
+            return self.block(self.head)
+        if method in {"eth_getBlockByNumber", "eth_getBlockTransactionCountByNumber",
+                      "eth_getUncleCountByBlockNumber", "eth_getTransactionByBlockNumberAndIndex"}:
+            block = self.block(int(params[0], 16))
+        elif method in {"eth_getBlockByHash", "eth_getBlockTransactionCountByHash", "eth_getUncleCountByBlockHash",
+                        "eth_getTransactionByBlockHashAndIndex", "eth_getBlockReceipts"}:
+            block = self.blocks[params[0]]
+        match method:
+            case "eth_getBlockByNumber" | "eth_getBlockByHash":
+                return block
+            case "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash":
+                return hex(len(block["transactions"]))
+            case "eth_getUncleCountByBlockNumber":
+                return "0x1" if self.plant else "0x0"
+            case "eth_getUncleCountByBlockHash":
+                return "0x0"
+            case "eth_getTransactionByBlockNumberAndIndex" | "eth_getTransactionByBlockHashAndIndex":
+                return block["transactions"][int(params[1], 16)]
+            case "eth_getBlockReceipts":
+                return [self.receipt(tx) for tx in block["transactions"]]
+            case "eth_getTransactionByHash":
+                return self.transaction(params[0])
+            case "eth_getTransactionReceipt":
+                return self.receipt(self.transaction(params[0]))
+            case "eth_getLogs":
+                return [log for log in self.logs[params[0]["blockHash"]]
+                        if params[0].get("address") in (None, log["address"])]
+            case "eth_call" if params[0].get("data", "").startswith(workload.BALANCE_OF):
+                return "0x" + workload.word(7).hex()
+            case "eth_call":
+                return super().rpc(method, params)
+            case "eth_getBalance" | "eth_getTransactionCount":
+                return "0x10"
+            case "eth_getCode":
+                return "0x6000"
+            case "eth_getStorageAt":
+                return "0x" + workload.word(0).hex()
+            case "eth_estimateGas":
+                return "0x5208"
+            case "eth_gasPrice" | "eth_maxPriorityFeePerGas":
+                return "0x1"
+            case "eth_feeHistory":
+                return {"oldestBlock": params[1], "baseFeePerGas": ["0x1", "0x1"], "gasUsedRatio": [0],
+                        "reward": [["0x0"]]}
+            case "web3_clientVersion":
+                return "fixture"
+        raise workload.RPCError(f"the fixture does not serve {method}")
+
+
+class RunTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    def test_run_samples_extends_compares_and_judges(self):
+        with TemporaryDirectory() as directory, server(Chain()) as upstream, server(Chain(plant=True)) as candidate:
+            out = Path(directory) / "out"
+            result = subprocess.run(
+                [sys.executable, "-B", HERE / "conformance.py", "run", "--upstream", upstream,
+                 "--upstream-ready", upstream + "/ready", "--candidate", candidate,
+                 "--candidate-ready", candidate + "/ready", "--driver", os.environ["LITEPULSE_BENCH_BINARY"],
+                 "--out", out, "--deadline", str(time.time() + conformance.reserve_seconds())],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            verdict = json.loads((out / "verdict.json").read_text())
+            self.assertEqual(sorted((item["method"], item["phase"], item["kind"]) for item in verdict["differences"]), [
+                ("eth_feeHistory", "cold", "number spelling"), ("eth_feeHistory", "warm", "number spelling"),
+                ("eth_getUncleCountByBlockNumber", "cold", "value"),
+                ("eth_getUncleCountByBlockNumber", "warm", "value"),
+            ])
+            self.assertEqual(verdict["uncovered"], ["eth_feeHistory", "eth_getUncleCountByBlockNumber"])
+            identical = {item["method"]: item["identical"] for item in verdict["methods"]}
+            self.assertEqual(identical.pop("eth_getBalance"), 3)  # Cold, warm and the head change.
+            self.assertEqual(identical.pop("eth_call"), 4)  # A token balance and a quote, cold and warm.
+            self.assertEqual(identical, {method: 0 if method in verdict["uncovered"] else 2 for method in identical})
+            self.assertEqual(verdict["pairs"]["unanswered"] + verdict["pairs"]["unpinned"], 0)
+            self.assertIn("DIFFERENT eth_getUncleCountByBlockNumber", result.stdout)
+            self.assertEqual(list(findings(out)), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

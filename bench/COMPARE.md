@@ -264,6 +264,103 @@ non-loopback IP addresses and unscannable files. Use `--name` for the known
 host or user names of a different capture machine. Inspect the results
 folder before publishing.
 
+## Release-candidate conformance
+
+`conformance.py run` checks that the Rust service gives the Go service's
+answers, pair by pair. It reuses this runbook's parts: `freeze_workload.py`
+samples one cohort, `compare.py attach` sends both services each request
+through the paired driver, and `report.py` decides which pairs are bound to
+the same block. The [Conformance workflow](../.github/workflows/conformance.yml)
+runs it on a fresh GitHub-hosted machine through
+[check-conformance.sh](../deploy/scripts/check-conformance.sh). LitePulse
+and lighthouse-pulse are installed by `deploy/install.sh --archive`. The Go
+service is built from the same commit and runs in its default discovery mode
+against the same lighthouse Beacon, on its own loopback ports, with the head
+feed above. The run reads PulseChain mainnet and sends no transaction.
+
+```sh
+python3.12 bench/conformance.py run \
+  --upstream "$GO_RPC" --upstream-ready "$GO_METRICS/ready" \
+  --candidate "$RUST_RPC" --candidate-ready "$RUST_RPC/ready" \
+  --driver ./target/release/litepulse-bench --out conformance-run --deadline "$DEADLINE"
+```
+
+`--deadline` is in seconds since the epoch. The run exits 0 when it passes
+and 1 when it fails. `conformance.py reserve` prints the longest the run can
+take.
+
+**Request set.** Every method the Rust service checks is asked on every case
+of the frozen workload ([WORKLOAD.md](WORKLOAD.md)), with one replicate, at
+one anchor block. The workload's 13 scenarios cover the state methods, fee
+history, the fee suggestions, `eth_getBlockByHash`, `eth_getLogs` and
+`eth_getTransactionReceipt`. `extend` adds the other checked block methods
+beside each case of a source scenario, with that case's block or transaction:
+
+| Source scenario | Added methods |
+| --- | --- |
+| `block` | `eth_getBlockByNumber` with full transactions, and the transaction and uncle counts by block hash and by block number |
+| `receipt` | `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByBlockNumberAndIndex` and `eth_getBlockReceipts` |
+
+A test compares the methods in the Rust service's dispatch with the checked
+methods plus `NOT_CHECKED`, which names the reason for each method left out:
+`eth_sendRawTransaction` would send a transaction; the network, version, peer,
+sync, head and constant methods answer about the node rather than from checked
+chain data. The Go service is the sampler: the machine has no third wallet
+RPC, and its changed cache history only matters to speed, which this run does
+not report.
+
+**Block evidence.** A pair counts as block-pinned when `report.py` finds the
+same block evidence in both replies. Besides the rules above, the added
+methods are bound as follows. A block number is bound when both services
+confirmed the anchor before and after the driver and the snapshot links that
+number to the anchor. A block hash is bound when the snapshot holds it. Block
+receipts are bound when every receipt names the requested block. A
+transaction is bound when both replies name the same block, the requested
+hash, or block and index, matches the snapshot, and a block given by number
+meets the rule for numbers.
+
+**Pass rule.** The run passes only when:
+
+- every block-pinned pair is identical: both services answered, and their
+  results are the same canonical JSON bytes (object members sorted, no white
+  space, each number spelled as the service wrote it, strings escaped as
+  `json.dumps` escapes them). The driver's rows keep each service's number
+  spelling but not its member order, so member order is not compared;
+- every checked block-pinned method has at least one identical pair;
+- the anchor block was confirmed on both services; and
+- `compare.py` completed rather than stopped.
+
+A different value, a different number spelling (such as `0` and `0.0`),
+different revert data, or one service answering where the other refused,
+fails the run, and each is listed by method and case. Reported and never
+failed: the unpinned fee suggestions, pairs both services refused with the
+same error class or reverted with the same data, pairs where a service gave
+no answer, replies without block evidence, and cases the sampler could not
+fill.
+
+**Outputs.** `verdict.json` (schema `litepulse-conformance-v1`) holds the
+counts per method, every difference, the anchor and the methods not checked.
+`inputs/` holds the snapshot, the frozen workload and the extended workload;
+`comparison/` is the `compare.py` folder with its report. The workflow adds
+`results.txt` with one line per result, `memory.json` and
+`memory-samples.txt` for LitePulse's resident memory (VmRSS every 5 s, the
+readiness polling cadence, from before its unit starts until the finish step;
+its VmHWM; systemd's MemoryPeak for its unit; and its restart count, which
+must be zero), and the head feed's rows. The time to readiness is the
+installer's line `one command from an empty folder to a verified read`, and
+the Go service's time to `/ready` is beside it. The folder is scanned with
+`scan_results.py` before it is kept, and LitePulse's logs are checked for
+other hosts' addresses as in the Install workflow.
+
+**Limits.** The job may run GitHub's limit for one job, 360 minutes, unless
+`job_minutes` says less. The deadline for every wait is the job's start plus
+that limit, less the finish step's three stops (each within `STOP_SECONDS`)
+and the measured time of its logs check and of keeping the results. The
+readiness waits end `conformance.py reserve` seconds before that deadline, so
+the comparison keeps the longest it can take: each sampler call, request and
+control read at the 26 s client deadline plus the 500 ms pace, each readiness
+check at the 5 s local timeout, and the 90 s head-change wait.
+
 ## Scope of the comparison
 
 This is a sample of one machine and its run hours. The peer roster,
