@@ -15,8 +15,8 @@ use crate::{
     follow::Follower,
     head::{Beacon, BlockSelector, Header, HeaderWindow},
     history::HeaderFields,
-    peers::{PeerStatus, WaveCounts},
-    read::Reader,
+    peers::{PeerStatus, PoolError, WaveCounts},
+    read::{self, Reader},
 };
 
 // Incumbent readiness cadence and thresholds, pulselite/internal/status/status.go:34–46,187–212.
@@ -290,15 +290,21 @@ impl Status {
         }
         let start = Instant::now();
         // A one-entry fresh reader exercises the peer for the single probe key.
-        let ok = Reader::new(NonZeroUsize::MIN)
-            .account(
-                follower.peers(),
-                &root,
-                STATE_PROBE_ACCOUNT,
-                start + STATUS_POLL_BUDGET,
-                &mut WaveCounts::default(),
-            )
-            .is_ok();
+        let read = Reader::new(NonZeroUsize::MIN).account(
+            follower.peers(),
+            &root,
+            STATE_PROBE_ACCOUNT,
+            start + STATUS_POLL_BUDGET,
+            &mut WaveCounts::default(),
+        );
+        // Every serving peer answering another request is not a failed read.
+        // The last result stands, and it still expires after MAX_PROBE_LAG
+        // blocks; a peer that cannot serve ends its session, which the next
+        // probe records as a failure.
+        if matches!(read, Err(read::Error::Peer(PoolError::InUse))) {
+            return;
+        }
+        let ok = read.is_ok();
         if let Ok(mut probe) = self.probe.lock() {
             *probe = Some(StateProbe {
                 block: header.number(),

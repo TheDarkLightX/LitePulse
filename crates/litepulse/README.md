@@ -211,6 +211,10 @@ and `fail`.
 | `peers` | At least one proof-admitted serving session is available. |
 | `state` | The recent WPLS probe succeeded on the current canonical chain and is within six blocks and the configured state window. |
 
+A probe that finds every serving peer answering another request records
+nothing: the last result stands until it is six blocks old. A peer that cannot
+answer ends its session, and the next probe records the failure.
+
 The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
 Latest and pending RPC reads check freshness against the timestamp of the
 pinned head. The age boundary also applies after a slow exchange finishes.
@@ -224,6 +228,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
+| Every serving peer is answering other requests | The state probe keeps its last result, so readiness holds while the peer serves. A read that finds no free peer returns application error `-32000` at once. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -309,3 +314,9 @@ The relay case signs two transactions with the fixture key. With
 With relay on, an unfunded transaction is refused, and a zero-cost one
 returns its hash; the fixture records exactly one `Transactions` message,
 with the submitted bytes.
+
+The busy-peer case holds every `snap` reply for half the request timeout while
+reads of absent accounts keep the only peer answering. Readiness must stay
+true for two state-probe periods, at least one read must be served, and every
+other read must be refused as in use. Readiness must then clear once the peer
+stops.

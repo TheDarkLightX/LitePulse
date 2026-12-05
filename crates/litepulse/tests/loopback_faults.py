@@ -29,6 +29,19 @@ RPC_DEADLINE = 25
 HTTP_TIMEOUT = RPC_DEADLINE + 1
 # Reuse the service readiness cadence at finer resolution for loopback assertions.
 TICK = 0.2
+# The service's SNAP account request timeout (litepulse-wire session.rs
+# RANGE_TIMEOUT). A reply held for half of it keeps the peer in an exchange
+# for most of each read and still arrives in time.
+RANGE_TIMEOUT = 4
+HOLD = RANGE_TIMEOUT / 2
+# On a quiet chain the state probe runs again one head poll interval after its
+# last result (follow.rs POLL_INTERVAL) and is checked once per status interval
+# (status.rs STATUS_POLL_INTERVAL). Two such periods contain at least one probe
+# attempt, with room for the status loop's own work.
+PROBE_PERIOD = 10 + 5
+BUSY_SPAN = 2 * PROBE_PERIOD
+# The pool's refusal when its only serving peer is answering another request.
+IN_USE = "every serving peer is answering another request"
 
 
 def request(url, payload=None):
@@ -258,6 +271,55 @@ def verify_disconnect(args, root):
         record("all-peers-reconnect", seconds=time.monotonic() - started)
 
 
+def verify_busy_peer(args, root):
+    with contextlib.ExitStack() as stack:
+        first, mode, endpoint, head = peer(stack, args.peer, root, 8, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        _, url, _ = service(stack, args.service, root, beacon, [endpoint])
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+
+        # Keep the only peer answering: every reply is held, and each read
+        # names a new absent account, so it misses the verified cache.
+        mode.write_text(f"hold {HOLD}s")
+        replies = []
+        done = threading.Event()
+
+        def read_absent_accounts():
+            index = 0
+            while not done.is_set():
+                index += 1
+                replies.append(balance(url, f"0x{index:040x}"))
+
+        reader = threading.Thread(target=read_absent_accounts)
+        reader.start()
+        dropped = []
+        try:
+            until(lambda: "delayed a SNAP reply" in (root / "peer-8.log").read_text())
+            start = time.monotonic()
+            while time.monotonic() - start < BUSY_SPAN:
+                status, body = request(url + "/ready")
+                if status != 200:
+                    dropped.append(body)
+                time.sleep(TICK)
+        finally:
+            done.set()
+            reader.join(HTTP_TIMEOUT)
+        assert not reader.is_alive()
+        assert not dropped, dropped[0]
+        served = [reply for reply in replies if reply.get("result") == "0x0"]
+        refused = [reply for reply in replies if reply not in served]
+        assert served, replies
+        assert all(reply.get("error") == {"code": -32000, "message": IN_USE} for reply in refused), refused
+        record("busy-peer-ready", seconds=BUSY_SPAN, served=len(served), in_use=len(refused))
+
+        # Readiness still clears when no peer can serve.
+        started = time.monotonic()
+        stop(first)
+        until(lambda: request(url + "/ready")[0] == 503, 2 * GRACE + 1)
+        record("busy-peer-gone", seconds=time.monotonic() - started)
+
+
 def verify_bad_exchange(args, root):
     with contextlib.ExitStack() as stack:
         _, mode, endpoint, head = peer(stack, args.peer, root, 2, int(time.time()))
@@ -381,8 +443,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.tmpdir) as temporary:
         root = Path(temporary)
         failures = []
-        for check in (verify_recovery, verify_disconnect, verify_bad_exchange, verify_beacon,
-                      verify_relay, verify_disk_at_start, verify_disk_at_runtime):
+        for check in (verify_recovery, verify_disconnect, verify_busy_peer, verify_bad_exchange,
+                      verify_beacon, verify_relay, verify_disk_at_start, verify_disk_at_runtime):
             directory = root / check.__name__
             directory.mkdir()
             if check == verify_disk_at_start:

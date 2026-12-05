@@ -532,7 +532,10 @@ impl History {
                 }
                 let body = match self.body(ctx, &header, deadline) {
                     Ok(body) => body,
-                    Err(Error::Capacity | Error::Body(PoolError::Busy | PoolError::Closed)) => {
+                    Err(
+                        Error::Capacity
+                        | Error::Body(PoolError::Busy | PoolError::InUse | PoolError::Closed),
+                    ) => {
                         break;
                     }
                     Err(_) => continue,
@@ -542,7 +545,8 @@ impl History {
                 }
                 if matches!(
                     self.receipts(ctx, &body, deadline),
-                    Err(Error::Capacity | Error::Receipt(PoolError::Busy | PoolError::Closed))
+                    Err(Error::Capacity
+                        | Error::Receipt(PoolError::Busy | PoolError::InUse | PoolError::Closed))
                 ) {
                     break;
                 }

@@ -106,7 +106,12 @@ impl From<disk::Error> for ConfigError {
 pub enum PoolError<E> {
     NoHead,
     Closed,
+    /// No peer slot could take the request, and none was held by another
+    /// exchange: every slot lacks a session or waits to redial.
     Busy,
+    /// No peer slot could take the request because another exchange holds
+    /// it. A held slot has a session that is answering a request now.
+    InUse,
     NoServingPeers,
     Poisoned,
     InvalidRequest,
@@ -122,6 +127,7 @@ impl<E> fmt::Display for PoolError<E> {
             Self::NoHead => f.write_str("no consensus head for the peer handshake"),
             Self::Closed => f.write_str("peer pool closed"),
             Self::Busy => f.write_str("no eligible idle peer slots"),
+            Self::InUse => f.write_str("every serving peer is answering another request"),
             Self::NoServingPeers => f.write_str("no verified serving peers"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
@@ -1029,6 +1035,9 @@ impl PeerPool {
             return Err(PoolError::NoServingPeers);
         }
         let mut eligible = Vec::with_capacity(peers.len());
+        // A slot held by another exchange belongs to a peer answering now;
+        // a free slot without a session, or waiting to redial, does not.
+        let mut held = false;
         for peer in peers {
             match peer.slot.try_lock() {
                 Ok(slot)
@@ -1037,7 +1046,8 @@ impl PeerPool {
                 {
                     eligible.push((protocol.score(&slot), Arc::clone(&peer)));
                 }
-                Ok(_) | Err(TryLockError::WouldBlock) => {}
+                Ok(_) => {}
+                Err(TryLockError::WouldBlock) => held = true,
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
@@ -1045,7 +1055,7 @@ impl PeerPool {
         eligible.sort_by_key(|(preference, _)| *preference);
         eligible.truncate(max_attempts);
         if eligible.is_empty() {
-            return Err(PoolError::Busy);
+            return Err(unavailable(held));
         }
         let bootstrap = !self.is_managed()
             && matches!(protocol, Protocol::Eth)
@@ -1061,7 +1071,10 @@ impl PeerPool {
             let head = control.head::<E>()?;
             let mut slot = match peer.slot.try_lock() {
                 Ok(slot) => slot,
-                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::WouldBlock) => {
+                    held = true;
+                    continue;
+                }
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             };
             drop(control);
@@ -1101,7 +1114,7 @@ impl PeerPool {
         } else if now() >= deadline {
             Err(PoolError::Deadline(failures))
         } else if failures.is_empty() {
-            Err(PoolError::Busy)
+            Err(unavailable(held))
         } else {
             Err(PoolError::Exhausted(failures))
         }
@@ -1312,6 +1325,16 @@ fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>,
                 .map_err(|error| AttemptError::Wire(error.into()))
         })
         .collect()
+}
+
+/// The refusal when no slot took the request: in use if another exchange
+/// held a slot, otherwise busy.
+fn unavailable<E>(held: bool) -> PoolError<E> {
+    if held {
+        PoolError::InUse
+    } else {
+        PoolError::Busy
+    }
 }
 
 fn close(peer: &Peer, slot: &mut Slot, deadline: Instant) {
@@ -1745,6 +1768,60 @@ mod tests {
             );
             assert!(matches!(expired, Err(PoolError::Deadline(failures)) if failures.is_empty()));
         });
+    }
+
+    /// A request that finds a slot held by another exchange says so: that
+    /// peer is answering now. Slots that only wait to redial are busy, so a
+    /// caller can tell a working peer from an unavailable one.
+    #[test]
+    fn a_held_slot_is_in_use_and_a_waiting_slot_is_busy() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let peers = [1, 2].map(|port| {
+            Arc::new(Peer {
+                address: Enode {
+                    endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+                    key: SecretKey::from_slice(&[port as u8; 32])
+                        .unwrap()
+                        .public_key(),
+                },
+                slot: Mutex::default(),
+                connected: AtomicBool::new(false),
+            })
+        });
+        let pool = PeerPool {
+            secret: Some(SecretKey::from_slice(&[3; 32]).unwrap()),
+            peers: RwLock::new(peers.to_vec()),
+            control: RwLock::new(Control {
+                head: Some(claim.wire_head()),
+                ..Control::default()
+            }),
+            bootstrapped: AtomicBool::new(true),
+            remembered: None,
+        };
+        let request = || {
+            pool.exchange_with(
+                Protocol::Snap {
+                    timeout: NODE_TIMEOUT,
+                },
+                Instant::now() + RPC_DEADLINE,
+                peers.len(),
+                Instant::now,
+                |_, _, _, _| -> Result<(), AttemptError<()>> {
+                    panic!("an attempt started without a free slot")
+                },
+            )
+        };
+        let now = Instant::now();
+        for peer in &peers {
+            peer.slot.lock().unwrap().defer_redial(now);
+        }
+        assert!(matches!(request(), Err(PoolError::Busy)));
+        let first = peers[0].slot.lock().unwrap();
+        assert!(matches!(request(), Err(PoolError::InUse)));
+        let second = peers[1].slot.lock().unwrap();
+        assert!(matches!(request(), Err(PoolError::InUse)));
+        drop((first, second));
+        assert!(matches!(request(), Err(PoolError::Busy)));
     }
 
     #[test]

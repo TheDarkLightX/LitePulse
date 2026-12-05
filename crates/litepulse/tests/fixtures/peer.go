@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -155,6 +157,16 @@ func runSnap(modeFile string, key common.Hash, account types.StateAccount, leaf 
 			}
 			return err
 		}
+		if held, ok := strings.CutPrefix(string(mode), "hold "); ok {
+			// Answer correctly, but only after the given duration, so the
+			// client's session stays in this exchange while it waits.
+			delay, err := time.ParseDuration(held)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, "fixture delayed a SNAP reply")
+			time.Sleep(delay)
+		}
 		sent := account
 		if string(mode) == "bad" {
 			sent.Balance = uint256.NewInt(account.Balance.Uint64() + 1)
@@ -171,7 +183,7 @@ func runSnap(modeFile string, key common.Hash, account types.StateAccount, leaf 
 }
 
 func main() {
-	modeFile := flag.String("mode-file", "", "path containing good, bad or stall")
+	modeFile := flag.String("mode-file", "", "path containing good, bad, stall or hold DURATION")
 	port := flag.Int("port", 0, "loopback port, zero allocates an ephemeral port")
 	timestamp := flag.Uint64("timestamp", 0, "fixed fixture head time in Unix seconds")
 	identity := flag.Int("identity", 1, "deterministic fixture key scalar")
