@@ -109,7 +109,10 @@ fetch() {
     esac
     pause=$(retry_after)
     [ -n "$pause" ] || pause=$delay
-    [ $((waited + pause)) -le "$RETRY_WINDOW" ] || return 1
+    if [ $((waited + pause)) -gt "$RETRY_WINDOW" ]; then
+      echo "The server answered $code and asks for $pause s more; the installer waits at most $RETRY_WINDOW s in all." >&2
+      return 1
+    fi
     echo "The server answered $code; waiting $pause s before trying again. Ctrl-C stops the install."
     sleep "$pause"
     waited=$((waited + pause))
@@ -128,10 +131,11 @@ if [ -n "$archive" ]; then
 else
   archive=litepulse-$LITEPULSE_VERSION-$arch-unknown-linux-musl.tar.gz
   echo "Downloading LitePulse $LITEPULSE_VERSION"
-  fetch "$REPOSITORY/releases/download/$LITEPULSE_VERSION/$archive" "$work/$archive" \
-    || fail "no release archive $archive; build from source (QUICKSTART.md) or pass --archive FILE"
-  fetch "$REPOSITORY/releases/download/$LITEPULSE_VERSION/$archive.sha256" "$work/$archive.sha256" \
-    || fail "the release has no checksum for $archive"
+  release=$REPOSITORY/releases/download/$LITEPULSE_VERSION
+  fetch "$release/$archive" "$work/$archive" \
+    || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it)"
+  fetch "$release/$archive.sha256" "$work/$archive.sha256" \
+    || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
 fi
 (cd "$work" && sha256sum -c --quiet "$archive.sha256") || fail "LitePulse archive checksum mismatch"
 mkdir "$work/litepulse"
@@ -146,7 +150,7 @@ if [ -n "$lighthouse_local" ]; then
 else
   echo "Downloading lighthouse-pulse $LIGHTHOUSE_VERSION"
   fetch "$LIGHTHOUSE_BASE/$lighthouse_archive" "$work/$lighthouse_archive" \
-    || fail "could not download $lighthouse_archive"
+    || fail "could not download $LIGHTHOUSE_BASE/$lighthouse_archive. Run the installer again later, or pass --lighthouse-archive FILE with that file downloaded another way; it is checked against the same checksum"
 fi
 echo "$lighthouse_sha256  $lighthouse_archive" > "$work/lighthouse.sha256"
 (cd "$work" && sha256sum -c --quiet lighthouse.sha256) || fail "lighthouse-pulse archive checksum mismatch"
