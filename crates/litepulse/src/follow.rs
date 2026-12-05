@@ -24,7 +24,7 @@ use crate::{
 // internal/follow/follower.go. The event stream wakes the same follower pass.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const PASS_BUDGET: Duration = Duration::from_secs(120);
-// Maximum headers requested per backfill exchange in follow/follower.go.
+// Maximum headers in one exchange, matching the Go backfill in follow/follower.go.
 const HEADER_BATCH: u64 = 512;
 // A single queued wake suffices. Each wake reads the current head again.
 const EVENT_QUEUE: usize = 1;
@@ -127,30 +127,24 @@ impl Follower {
     }
 
     fn adopt_head(&self, claim: &HeadClaim, until: Instant) -> Result<(), Box<dyn Error>> {
-        let old = self
-            .window
-            .read()
-            .map_err(|_| poisoned())?
-            .resolve(BlockSelector::Latest)
-            .ok()
-            .map(|header| header.hash());
-        let header = if let Some(cached) = self.cached(claim.hash())? {
+        let (old, amount) = self.head_adoption(claim)?;
+        let header = if amount == 1
+            && let Some(cached) = self.cached(claim.hash())?
+        {
             self.window
                 .write()
                 .map_err(|_| poisoned())?
                 .observe_head(claim, cached.wire())?
         } else {
-            // Every answer at `latest` depends on this header: it waits ahead of callers.
-            self.fetch(claim.hash(), 1, Requester::Follower, until, |headers| {
-                let [header] = headers else {
-                    return Err(FetchError::Count);
-                };
-                self.window
-                    .write()
-                    .map_err(|_| FetchError::Window)?
-                    .observe_head(claim, header.raw())
-                    .map_err(FetchError::Header)
-            })?
+            // One exchange gets the head and the skipped headers. Every answer at
+            // `latest` depends on it, so it waits ahead of callers.
+            self.fetch(
+                claim.hash(),
+                amount,
+                Requester::Follower,
+                until,
+                |headers| self.adopt_fetched_head(claim, headers),
+            )?
         };
         if old != Some(header.hash()) {
             self.window
@@ -164,6 +158,35 @@ impl Follower {
             );
         }
         Ok(())
+    }
+
+    fn head_adoption(&self, claim: &HeadClaim) -> io::Result<(Option<Hash>, u64)> {
+        let window = self.window.read().map_err(|_| poisoned())?;
+        let head = window.resolve(BlockSelector::Latest).ok();
+        let amount = head.as_ref().map_or(1, |head| {
+            claim
+                .number()
+                .saturating_sub(head.number())
+                .clamp(1, HEADER_BATCH)
+                .min(window.config().headers.saturating_add(1))
+        });
+        Ok((head.map(|head| head.hash()), amount))
+    }
+
+    fn adopt_fetched_head(
+        &self,
+        claim: &HeadClaim,
+        headers: &[ListItem<'_>],
+    ) -> Result<Arc<Header>, FetchError> {
+        let [head, parents @ ..] = headers else {
+            return Err(FetchError::Count);
+        };
+        let parents: Vec<_> = parents.iter().map(|parent| parent.raw()).collect();
+        self.window
+            .write()
+            .map_err(|_| FetchError::Window)?
+            .observe_head_with_parents(claim, head.raw(), &parents)
+            .map_err(FetchError::Header)
     }
 
     fn cached(&self, hash: Hash) -> io::Result<Option<Arc<Header>>> {
@@ -393,6 +416,44 @@ mod tests {
                 seen
             })
         })
+    }
+
+    #[test]
+    fn a_two_block_head_jump_links_the_skipped_header_in_one_exchange() {
+        let mut authority = fixture_authority();
+        let follower = follower(&mut authority);
+        let old = latest(&follower);
+        let (skipped, parent_wire) = fixture_claim(old.hash(), old.number() + 1, [7; 32]);
+        let (jump, head_wire) = fixture_claim(skipped.hash(), old.number() + 2, [7; 32]);
+        let (previous, amount) = follower.head_adoption(&jump).unwrap();
+        let head = ListItem::decode(&head_wire).unwrap();
+        let parent = ListItem::decode(&parent_wire).unwrap();
+
+        // A bad parent must leave the previously linked chain in place.
+        let refused = follower.adopt_fetched_head(&jump, &[head, head]);
+        let head_after_refusal = latest(&follower).hash();
+        let batch = [head, parent];
+        follower
+            .adopt_fetched_head(&jump, &batch[..usize::try_from(amount).unwrap()])
+            .unwrap();
+        let mut window = follower.window().write().unwrap();
+        let linked = window.resolve_state(BlockSelector::Number(skipped.number()));
+        *authority = window.take_authority();
+        assert_eq!(previous, Some(old.hash()));
+        assert!(refused.is_err());
+        assert_eq!(head_after_refusal, old.hash());
+        assert_eq!(
+            window.resolve(BlockSelector::Latest).unwrap().hash(),
+            jump.hash()
+        );
+        assert_eq!(linked.unwrap().0.hash(), skipped.hash());
+        assert_eq!(
+            window
+                .resolve(BlockSelector::Number(old.number()))
+                .unwrap()
+                .hash(),
+            old.hash()
+        );
     }
 
     /// The fetch of the header the consensus client names as head waits for the held slot, as

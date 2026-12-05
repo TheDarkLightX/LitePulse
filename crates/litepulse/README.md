@@ -272,9 +272,9 @@ devp2p port and answers `true`.
   body and refuses with `-32000` when it cannot supply it.
 - **Block numbers.** The service keeps the latest `--headers.window` headers
   (8,192 by default). A number above the head, or below those headers,
-  answers null. At a start or after
-  the head jumps ahead, the head is linked to the headers below it only once
-  the follower has fetched the headers between. Until then, a number inside
+  answers null. When the head jumps ahead, its header exchange also requests
+  the skipped headers, up to the header batch limit. Startup and larger jumps
+  can leave a gap for background backfill. A number inside
   the window that is not linked to the head yet is refused with `-32000`
   `block not linked to the head yet: older headers are still being fetched`,
   because a block may exist there. The same refusal applies to every method

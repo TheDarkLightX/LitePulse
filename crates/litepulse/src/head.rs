@@ -599,30 +599,58 @@ impl HeaderWindow {
         claim: &HeadClaim,
         wire: &[u8],
     ) -> Result<Arc<Header>, HeaderError> {
+        self.observe_head_with_parents(claim, wire, &[])
+    }
+
+    /// Authenticate the head and its supplied parents before publishing the chain.
+    pub(crate) fn observe_head_with_parents(
+        &mut self,
+        claim: &HeadClaim,
+        wire: &[u8],
+        parents: &[&[u8]],
+    ) -> Result<Arc<Header>, HeaderError> {
         let incoming = self.check_claim(claim, wire)?;
         let bottom = incoming.number.saturating_sub(self.config.headers);
+        let mut parents = parents.iter();
         let mut path = Vec::new();
-        let mut header = &incoming;
+        let mut header = Arc::clone(&incoming);
         let shared = loop {
             if self.canonical.get(&header.number) == Some(&header.hash) {
                 break Some(header.number);
             }
             path.try_reserve(1).map_err(|_| HeaderError::Allocation)?;
-            path.push(Arc::clone(header));
+            path.push(Arc::clone(&header));
             if header.number <= bottom {
                 break None;
             }
-            let Some(parent) = self.headers.get(&header.parent_hash) else {
+            let number = header.number - 1;
+            let wire = parents.next();
+            let cached = self
+                .headers
+                .get(&header.parent_hash)
+                .filter(|parent| wire.is_none_or(|wire| parent.wire() == *wire));
+            header = if let Some(parent) = cached {
+                if parent.number != number {
+                    return Err(HeaderError::NumberMismatch);
+                }
+                Arc::clone(parent)
+            } else if let Some(wire) = wire {
+                let mut parent = header.check_parent(wire, number)?;
+                parent.reserve(self.budget.as_ref())?;
+                Arc::new(parent)
+            } else {
                 break None;
             };
-            if parent.number.checked_add(1) != Some(header.number) {
-                return Err(HeaderError::NumberMismatch);
-            }
-            header = parent;
         };
+        if parents.next().is_some() {
+            return Err(HeaderError::OutsideWindow);
+        }
         self.reserve_canonical(path.len())?;
-        let incoming_new = self.headers.get(&incoming.hash).is_none();
-        self.reserve_index(usize::from(incoming_new))?;
+        let additions = path
+            .iter()
+            .filter(|header| self.headers.get(&header.hash).is_none())
+            .count();
+        self.reserve_index(additions)?;
         self.canonical.retain(|number, _| {
             *number >= bottom && shared.is_some_and(|shared| *number <= shared)
         });
