@@ -154,7 +154,10 @@ impl Layout {
     }
 
     /// The XDG base directories: `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME` when
-    /// they are absolute, and otherwise `~/.local/share` and `~/.config`.
+    /// they are absolute, and otherwise `~/.local/share` and `~/.config`. The
+    /// lighthouse program goes to `~/.local/lib/litepulse`, the per-user
+    /// counterpart of `/usr/local/lib` in file-hierarchy(7), and never into the
+    /// data directory, whose `lighthouse` is lighthouse's database.
     fn user(home: &Path, data_home: Option<OsString>, config_home: Option<OsString>) -> Self {
         let base = |value: Option<OsString>, default: &str| {
             value
@@ -162,12 +165,11 @@ impl Layout {
                 .filter(|path| path.is_absolute())
                 .unwrap_or_else(|| home.join(default))
         };
-        let data = base(data_home, ".local/share").join("litepulse");
         Self {
             scope: Scope::User,
             executable: home.join(".local/bin/litepulse"),
-            lib: data.clone(),
-            data,
+            lib: home.join(".local/lib/litepulse"),
+            data: base(data_home, ".local/share").join("litepulse"),
             units: base(config_home, ".config").join("systemd/user"),
         }
     }
@@ -1142,7 +1144,7 @@ mod tests {
         assert_eq!(layout.units, Path::new("/home/u/.config/systemd/user"));
         assert_eq!(
             layout.lighthouse(),
-            Path::new("/home/u/.local/share/litepulse/lighthouse")
+            Path::new("/home/u/.local/lib/litepulse/lighthouse")
         );
         let xdg = Layout::user(
             Path::new("/home/u"),
@@ -1154,6 +1156,27 @@ mod tests {
         let system = Layout::system();
         assert_eq!(system.lib, Path::new("/usr/local/lib/litepulse"));
         assert_eq!(system.secret(), Path::new("/var/lib/litepulse/jwt.hex"));
+
+        // No installed file is another file or directory, or inside one: the
+        // programs once landed on lighthouse's database directory.
+        for layout in [user_layout(), xdg, system] {
+            let paths = [
+                layout.executable.clone(),
+                layout.lighthouse(),
+                layout.launcher(),
+                layout.secret(),
+                layout.record(),
+                layout.data.join("litepulse"),
+                layout.data.join("lighthouse"),
+                layout.unit(LITEPULSE_UNIT),
+                layout.unit(LIGHTHOUSE_UNIT),
+            ];
+            for (i, a) in paths.iter().enumerate() {
+                for b in &paths[i + 1..] {
+                    assert!(!a.starts_with(b) && !b.starts_with(a), "{a:?} and {b:?}");
+                }
+            }
+        }
     }
 
     #[test]

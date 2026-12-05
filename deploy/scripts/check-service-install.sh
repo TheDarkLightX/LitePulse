@@ -142,7 +142,7 @@ case $phase in
     done
     say "PASS user services enabled and wanted by default.target, lingering on"
     "$HOME/.local/bin/litepulse" service uninstall --purge
-    for path in "$HOME/.local/bin/litepulse" "$HOME/.local/share/litepulse" \
+    for path in "$HOME/.local/bin/litepulse" "$HOME/.local/lib/litepulse" "$HOME/.local/share/litepulse" \
       "$HOME/.config/systemd/user/litepulse.service" "$HOME/.config/systemd/user/litepulse-lighthouse.service"; do
       [ ! -e "$path" ] || fail "$path remains"
     done

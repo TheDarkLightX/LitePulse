@@ -42,7 +42,7 @@ USER`).
 | What | Root install | User install |
 | --- | --- | --- |
 | `litepulse` program | `/usr/local/bin/litepulse` | `~/.local/bin/litepulse` |
-| lighthouse and its launcher | `/usr/local/lib/litepulse/` | `~/.local/share/litepulse/` |
+| lighthouse and its launcher | `/usr/local/lib/litepulse/` | `~/.local/lib/litepulse/` |
 | Data: JWT secret, `litepulse/`, `lighthouse/`, `service.json` | `/var/lib/litepulse/` | `~/.local/share/litepulse/` |
 | Units `litepulse.service` and `litepulse-lighthouse.service` | `/etc/systemd/system/` | `~/.config/systemd/user/` |
 
