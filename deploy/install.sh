@@ -59,7 +59,7 @@ case $WAIT in
   *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds" ;;
 esac
 
-[ "$(uname -s)" = Linux ] || fail "this installer supports Linux with systemd; see deploy/INSTALL.md for other systems"
+[ "$(uname -s)" = Linux ] || fail "this installer supports Linux with systemd; for other systems see $REPOSITORY/blob/main/crates/litepulse/QUICKSTART.md#other-systems"
 [ -d /run/systemd/system ] || fail "systemd is not running on this machine"
 case $(uname -m) in
   x86_64 | amd64) arch=x86_64 lighthouse_sha256=$LIGHTHOUSE_SHA256_X86_64 ;;

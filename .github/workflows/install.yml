@@ -1,26 +1,28 @@
 # Measures the one-command install (deploy/install.sh) on a fresh GitHub-hosted
 # Ubuntu machine, which runs systemd: from an empty folder to a verified read,
 # the boot start, restart after a failure, an upgrade in place, uninstall, and
-# a user install. A maintainer starts it from the Actions tab. It reads the
-# chosen network through a local lighthouse-pulse and sends no transaction.
+# a user install. A maintainer starts it from the Actions tab, or by pushing a
+# branch named install-check/... (which runs it with the default inputs). It
+# reads the chosen network through a local lighthouse-pulse and sends no
+# transaction.
 # The steps print no service logs, so no peer address appears in the public
 # log. Each third-party action is pinned to the commit of the release named
 # beside it.
 name: Install
 
 on:
+  push:
+    branches: ["install-check/**"]
   workflow_dispatch:
     inputs:
       network:
-        description: Network the installed services follow
-        required: true
+        description: Network the installed services follow (default pulsechain)
+        required: false
         type: choice
         options: [pulsechain, pulsechain-testnet-v4]
-        default: pulsechain
       job_minutes:
-        description: Minutes the job may run (GitHub's limit for one job is 360)
-        required: true
-        default: "360"
+        description: Minutes the job may run (default GitHub's limit for one job)
+        required: false
 
 permissions:
   contents: read
@@ -33,14 +35,21 @@ jobs:
   install:
     name: One-command install
     runs-on: ubuntu-24.04
-    # By default GitHub's limit for one job on a GitHub-hosted runner. The time
-    # to the first verified read has no measured upper bound (some starts found
-    # no serving peer in 420 s), so the waits use what the job has left.
-    timeout-minutes: ${{ fromJSON(inputs.job_minutes) }}
+    strategy:
+      matrix:
+        # One value, so that the job limit is written once and both
+        # timeout-minutes and the deadline below read it. By default it is
+        # GitHub's limit for one job on a GitHub-hosted runner, 360 minutes.
+        # The time to the first verified read has no measured upper bound
+        # (some starts found no serving peer in 420 s), so the waits use what
+        # the job has left.
+        job_minutes: ["${{ inputs.job_minutes || 360 }}"]
+    timeout-minutes: ${{ fromJSON(matrix.job_minutes) }}
     env:
       TARGET: x86_64-unknown-linux-musl
-      NETWORK: ${{ inputs.network }}
-      JOB_MINUTES: ${{ inputs.job_minutes }}
+      NETWORK: ${{ inputs.network || 'pulsechain' }}
+      JOB_MINUTES: ${{ matrix.job_minutes }}
+      CHECK_RESULTS: ${{ github.workspace }}/install-results.txt
     steps:
       - name: Set the deadline for every wait
         # The job limit, less the 200 s the two services may take to stop
@@ -49,6 +58,16 @@ jobs:
         # reports and the services stop inside the job.
         run: echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record the machine and the inputs
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "network: $NETWORK"
+            echo "job minutes: $JOB_MINUTES"
+            echo "runner: $ImageOS $ImageVersion, $(uname -srm)"
+            echo "systemd: $(systemctl --version | head -n 1)"
+            echo "CPUs: $(nproc), memory: $(awk '/^MemTotal/ { print $2, $3 }' /proc/meminfo)"
+          } | tee "$CHECK_RESULTS"
       - name: Install the toolchain pinned in rust-toolchain.toml and the static target
         run: |
           rustup toolchain install || rustup show
@@ -79,6 +98,13 @@ jobs:
         run: deploy/scripts/check-service-install.sh uninstall
       - name: Install as the runner user with lingering on, then uninstall
         run: deploy/scripts/check-service-install.sh user "$ARCHIVE" --network "$NETWORK"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-results-${{ github.run_id }}
+          path: install-results.txt
+          if-no-files-found: error
       - name: Unit states after a failure (no log lines)
         if: failure()
         run: |

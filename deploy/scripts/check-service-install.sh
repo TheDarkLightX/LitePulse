@@ -9,17 +9,24 @@
 #   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on
 #
 # ARCHIVE is a release archive with ARCHIVE.sha256 beside it. CHECK_DEADLINE (seconds since
-# the epoch) bounds every wait. The phases print no service logs, so no peer address
-# reaches the output. Run on a disposable machine: the phases install and remove
-# system services, an account and files under /usr/local and /var/lib.
+# the epoch) bounds every wait. Each result line is also appended to CHECK_RESULTS when it
+# is set. The phases print no service logs, so no peer address reaches the output. Run on
+# a disposable machine: the phases install and remove system services, an account and
+# files under /usr/local and /var/lib.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 installer=$here/../install.sh
 units=(litepulse.service litepulse-lighthouse.service)
 
+# Prints one result line, named by its phase, and appends it to CHECK_RESULTS when that is set.
+say() {
+  echo "$phase: $*"
+  if [ -n "${CHECK_RESULTS:-}" ]; then echo "$phase: $*" >> "$CHECK_RESULTS"; fi
+}
+
 fail() {
-  echo "FAIL $*" >&2
+  say "FAIL $*" >&2
   exit 1
 }
 
@@ -47,7 +54,7 @@ install_from_empty() {
   took=$(since "$start")
   cd /
   rmdir "$empty" || fail "the installer left files in the folder it was run from"
-  echo "PASS one command from an empty folder to a verified read: $took s"
+  say "PASS one command from an empty folder to a verified read: $took s"
 }
 
 phase=${1:-}
@@ -74,14 +81,14 @@ case $phase in
         remaining > /dev/null
         sleep 1
       done
-      echo "PASS $unit running again after kill -9: $(since "$killed") s," \
+      say "PASS $unit running again after kill -9: $(since "$killed") s," \
         "NRestarts $(systemctl show -p NRestarts --value "$unit")," \
         "RestartUSec $(systemctl show -p RestartUSec --value "$unit")"
     done
     wait=$(remaining)
     start=$(date +%s.%N)
     /usr/local/bin/litepulse service status --wait "$wait"
-    echo "PASS verified read again: $(since "$start") s after both restarts"
+    say "PASS verified read again: $(since "$start") s after both restarts"
     ;;
   upgrade)
     archive=$(realpath "${1:?archive}")
@@ -92,17 +99,18 @@ case $phase in
     wait=$(remaining)
     install_from_empty "$archive" sudo env LITEPULSE_WAIT="$wait" sh
     [ "$(sudo sha256sum "${kept[@]}")" = "$before" ] || fail "the upgrade changed a kept file"
-    echo "PASS the upgrade kept the JWT secret, the node key and the recorded choices"
+    say "PASS the upgrade kept the JWT secret, the node key and the recorded choices"
     ;;
   boot)
     wants=$(systemctl show -p Wants --value multi-user.target)
     for unit in "${units[@]}"; do
       [ "$(systemctl is-enabled "$unit")" = enabled ] || fail "$unit is not enabled"
       [[ " $wants " == *" $unit "* ]] || fail "multi-user.target does not want $unit"
-      echo "PASS $unit enabled and wanted by multi-user.target," \
+      say "PASS $unit enabled and wanted by multi-user.target," \
         "MemoryPeak $(systemctl show -p MemoryPeak --value "$unit") bytes"
+      say "NOTE $(systemd-analyze security --no-pager "$unit" | tail -n 1)"
     done
-    echo "NOTE the boot start is read from the unit state; no reboot was run"
+    say "NOTE the boot start is read from the unit state; no reboot was run"
     ;;
   uninstall)
     sudo /usr/local/bin/litepulse service uninstall --purge
@@ -112,7 +120,7 @@ case $phase in
     done
     ! id litepulse > /dev/null 2>&1 || fail "the litepulse account remains"
     [ -z "$(systemctl list-unit-files --no-legend 'litepulse*')" ] || fail "a litepulse unit remains"
-    echo "PASS uninstall --purge left no program, unit, data or account"
+    say "PASS uninstall --purge left no program, unit, data or account"
     ;;
   user)
     archive=$(realpath "${1:?archive}")
@@ -132,13 +140,13 @@ case $phase in
       [ "$(systemctl --user is-enabled "$unit")" = enabled ] || fail "user $unit is not enabled"
       [[ " $wants " == *" $unit "* ]] || fail "default.target does not want user $unit"
     done
-    echo "PASS user services enabled and wanted by default.target, lingering on"
+    say "PASS user services enabled and wanted by default.target, lingering on"
     "$HOME/.local/bin/litepulse" service uninstall --purge
     for path in "$HOME/.local/bin/litepulse" "$HOME/.local/share/litepulse" \
       "$HOME/.config/systemd/user/litepulse.service" "$HOME/.config/systemd/user/litepulse-lighthouse.service"; do
       [ ! -e "$path" ] || fail "$path remains"
     done
-    echo "PASS user uninstall --purge left no program, unit or data"
+    say "PASS user uninstall --purge left no program, unit or data"
     ;;
   *)
     # The comment block at the top of this file.
