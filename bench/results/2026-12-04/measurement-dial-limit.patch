@@ -1,0 +1,221 @@
+--- /dev/null
++++ b/pulselite/internal/p2pnet/comparison_dialer.go
+@@ -0,0 +1,86 @@
++// This dialer is compiled only into the local comparison control.
++package p2pnet
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"os"
++	"strconv"
++	"sync"
++	"syscall"
++
++)
++
++// Twenty decimal digits are enough to represent uint64, followed by LF.
++const journalHeader = 21
++
++// Item 1's per-start allowance is the largest measured Go count in the peer round.
++const maxTrialDials = 46
++
++type comparisonDialer struct {
++	mu sync.Mutex
++	journal *os.File
++	trialLimit uint64
++	trialAttempts uint64
++}
++
++func newComparisonDialer() (*comparisonDialer, error) {
++	path := os.Getenv("LITEPULSE_DIAL_JOURNAL")
++	limit, err := strconv.ParseUint(os.Getenv("LITEPULSE_GO_TRIAL_DIALS"), 10, 64)
++	if path == "" || err != nil || limit == 0 || limit > maxTrialDials {
++		return nil, errors.New("comparison requires a journal and trial allowance from 1 through 46")
++	}
++	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
++	if err != nil {
++		return nil, err
++	}
++	return &comparisonDialer{journal: file, trialLimit: limit}, nil
++}
++
++func (dialer *comparisonDialer) reserve() error {
++	dialer.mu.Lock()
++	defer dialer.mu.Unlock()
++	if dialer.trialAttempts >= dialer.trialLimit {
++		return errors.New("trial dial allowance reached")
++	}
++	if err := syscall.Flock(int(dialer.journal.Fd()), syscall.LOCK_EX); err != nil {
++		return err
++	}
++	defer syscall.Flock(int(dialer.journal.Fd()), syscall.LOCK_UN)
++	var header [journalHeader]byte
++	if _, err := dialer.journal.ReadAt(header[:], 0); err != nil {
++		return err
++	}
++	limit, err := strconv.ParseUint(string(header[:journalHeader-1]), 10, 64)
++	if err != nil || limit == 0 || header[journalHeader-1] != '\n' {
++		return errors.New("invalid shared dial journal header")
++	}
++	if _, err := dialer.journal.Seek(journalHeader, io.SeekStart); err != nil {
++		return err
++	}
++	info, err := dialer.journal.Stat()
++	if err != nil {
++		return err
++	}
++	length := info.Size() - journalHeader
++	if length < 0 || uint64(length) >= limit {
++		return errors.New("shared dial allowance reached")
++	}
++	previous, err := io.ReadAll(io.LimitReader(dialer.journal, length))
++	if err != nil {
++		return err
++	}
++	if int64(len(previous)) != length || len(bytes.Trim(previous, "+")) != 0 {
++		return errors.New("invalid shared dial journal record")
++	}
++	if _, err := dialer.journal.Write([]byte("+")); err != nil {
++		return err
++	}
++	dialer.trialAttempts++
++	if err := dialer.journal.Sync(); err != nil {
++		return err
++	}
++	return nil
++}
++
+--- a/pulselite/internal/p2pnet/node.go
++++ b/pulselite/internal/p2pnet/node.go
+@@ -189,6 +189,9 @@
+ 
+ // New creates the node (not started).
+ func New(cfg Config) (*Node, error) {
++	if cfg.FixedPeers == "" {
++		return nil, errors.New("comparison requires fixed peers")
++	}
+ 	var fixed []*enode.Node
+ 	if cfg.FixedPeers != "" {
+ 		if len(cfg.Bootnodes) != 0 {
+@@ -233,7 +236,12 @@
+ 		Logger: log.Root(),
+ 	}
+ 	if fixed != nil {
++		guard, err := newComparisonDialer()
++		if err != nil {
++			return nil, err
++		}
+ 		n.fixed = newFixedDialer(fixed, n.isEvicted)
++		n.fixed.comparison = guard
+ 		server.StaticNodes = fixed
+ 		server.MaxPeers = len(fixed)
+ 		server.DialRatio = 1
+--- a/pulselite/internal/p2pnet/fixed.go
++++ b/pulselite/internal/p2pnet/fixed.go
+@@ -104,6 +104,7 @@
+ 	mu    sync.Mutex
+ 	tcp   net.Dialer
+ 	ban   func(enode.ID) bool
++	comparison *comparisonDialer
+ }
+ 
+ func newFixedDialer(peers []*enode.Node, ban func(enode.ID) bool) *fixedDialer {
+@@ -167,6 +168,14 @@
+ 			timer.Stop()
+ 			return nil, ctx.Err()
+ 		}
++	}
++	if d.comparison == nil {
++		d.release(peer, time.Now())
++		return nil, errors.New("comparison requires a dial journal")
++	}
++	if err := d.comparison.reserve(); err != nil {
++		d.release(peer, time.Now())
++		return nil, fmt.Errorf("comparison dial refused: %w", err)
+ 	}
+ 	start := time.Now()
+ 	conn, err := d.tcp.DialContext(ctx, "tcp", peer.endpoint.String())
+--- a/crates/litepulse-peers/src/dial_guard.rs
++++ b/crates/litepulse-peers/src/dial_guard.rs
+@@ -13,9 +13,16 @@
+ const DIGITS: usize = 20;
+ const HEADER: usize = DIGITS + 1;
+ const RESERVATION: u8 = b'+';
++// Item 1's per-start allowance matches the largest remembered start and its 16 launch slots.
++const TRIAL_DIAL_LIMIT: u64 = 16;
++
++struct JournalFile {
++    file: File,
++    trial_attempts: u64,
++}
+ 
+ struct Journal {
+-    file: Mutex<File>,
++    file: Mutex<JournalFile>,
+     limit: NonZeroU64,
+     exhausted: AtomicBool,
+ }
+@@ -60,7 +67,10 @@
+ 
+     fn new(file: File, limit: NonZeroU64, used: u64) -> Self {
+         Self(Arc::new(Journal {
+-            file: Mutex::new(file),
++            file: Mutex::new(JournalFile {
++                file,
++                trial_attempts: 0,
++            }),
+             limit,
+             exhausted: AtomicBool::new(used == limit.get()),
+         }))
+@@ -73,24 +83,29 @@
+     /// Reserve before the socket exists. On a lock, I/O or cap failure, the
+     /// caller must refuse the dial. A failed dial still consumes a reservation.
+     pub fn reserve(&self) -> io::Result<()> {
+-        let mut file = self
++        let mut journal = self
+             .0
+             .file
+             .lock()
+             .map_err(|_| io::Error::other("TCP dial journal unavailable"))?;
++        let JournalFile { file, trial_attempts } = &mut *journal;
++        if *trial_attempts == TRIAL_DIAL_LIMIT {
++            return Err(io::Error::other("per-start TCP dial allowance exhausted"));
++        }
+         file.try_lock()?;
+         let result = (|| {
+-            let used = used_reservations(&file, self.0.limit)?;
++            let used = used_reservations(file, self.0.limit)?;
+             if used == self.0.limit.get() {
+                 self.0.exhausted.store(true, Ordering::Relaxed);
+                 return Err(io::Error::other("shared TCP dial budget exhausted"));
+             }
+             file.seek(SeekFrom::End(0))?;
+             file.write_all(&[RESERVATION])?;
+-            file.sync_data()?;
+-            if used + 1 == self.0.limit.get() {
++            *trial_attempts += 1;
++            if *trial_attempts == TRIAL_DIAL_LIMIT || used + 1 == self.0.limit.get() {
+                 self.0.exhausted.store(true, Ordering::Relaxed);
+             }
++            file.sync_data()?;
+             Ok(())
+         })();
+         let unlock = file.unlock();
+--- a/crates/litepulse/src/peers.rs
++++ b/crates/litepulse/src/peers.rs
+@@ -496,9 +496,10 @@
+         disk.owns(&key_path)?;
+         disk.owns(&remembered)?;
+         let key = Arc::new(load_key_with_guard(&key_path, Some(&disk))?);
+-        let dial_guard = std::env::var_os("LITEPULSE_DIAL_JOURNAL")
+-            .map(DialGuard::open)
+-            .transpose()?;
++        let journal = std::env::var_os("LITEPULSE_DIAL_JOURNAL").ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidInput, "comparison requires a dial journal")
++        })?;
++        let dial_guard = Some(DialGuard::open(journal)?);
+         let default = managed_peers::DEFAULT_POLICY;
+         let (order, adaptive) = match std::env::var("LITEPULSE_PEER_POLICY") {
+             Err(std::env::VarError::NotPresent) => default,
