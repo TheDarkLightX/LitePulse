@@ -211,11 +211,29 @@ The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
   the window that is not linked to the head yet is refused with `-32000`
   `block not linked to the head yet: older headers are still being fetched`,
   because a block may exist there. The same refusal applies to every method
-  that takes a block number (blocks, transaction counts, a transaction by
-  block and index, receipts, logs, state reads and calls), and to
-  `eth_getTransactionByHash` and `eth_getTransactionReceipt` while one of the
-  latest `--logs.window` blocks, which they search, is not linked yet. A block named by its
-  hash answers if the service holds its header, linked or not.
+  that takes a block number (blocks, transaction and uncle counts, a
+  transaction by block and index, receipts, logs, state reads and calls). A
+  block named by its hash answers if the service holds its header, linked or
+  not, and an unknown hash answers null.
+- **Transactions by hash.** `eth_getTransactionByHash` and
+  `eth_getTransactionReceipt` search the bodies the service holds from the
+  latest `--logs.window` blocks. A transaction not found there answers null,
+  as in the Go service, which answers null for a transaction it has not
+  indexed from a body it holds
+  ([eth.go lines 627 to 630](../../pulselite/internal/rpcapi/eth.go#L627)).
+  It is found once its block is linked and its body fetched.
+- **Uncle counts.** `eth_getUncleCountByBlockNumber` and
+  `eth_getUncleCountByBlockHash` answer `0x0` for a block the service holds,
+  since a proof-of-stake block has no uncles (EIP-3675). They follow the
+  rules above: null above the head, below the window or for an unknown
+  hash, and the refusal for a number not linked yet.
+- **Differences from the Go service.**
+  - The Go service answers `0x0` for the uncle count of any block number or
+    hash, including a block that does not exist
+    ([eth.go lines 594 to 609](../../pulselite/internal/rpcapi/eth.go#L594)).
+  - The Go service answers null for a number it has not linked to the head
+    ([chain.go lines 189 to 196](../../pulselite/internal/chain/chain.go#L189)),
+    where LitePulse refuses as above.
 
 ## Transaction submission
 
