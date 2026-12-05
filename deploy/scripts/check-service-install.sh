@@ -3,16 +3,18 @@
 #
 #   check-service-install.sh root ARCHIVE [INSTALL OPTIONS]   install as root from an empty folder
 #   check-service-install.sh restart                          kill each service; it must come back
+#   check-service-install.sh commands                         service stop, start and logs
 #   check-service-install.sh upgrade ARCHIVE [OPTIONS]        install again; the state must stay
 #   check-service-install.sh boot                             both services are enabled at boot
 #   check-service-install.sh uninstall                        uninstall --purge leaves nothing
-#   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on
+#   check-service-install.sh user ARCHIVE [INSTALL OPTIONS]   install as this user with lingering on,
+#                                                             then stop, start, logs and uninstall
 #
 # ARCHIVE is a release archive with ARCHIVE.sha256 beside it. CHECK_DEADLINE (seconds since
 # the epoch) bounds every wait. Each result line is also appended to CHECK_RESULTS when it
 # is set. The phases print no service logs, so no peer address reaches the output. Run on
 # a disposable machine: the phases install and remove system services, an account and
-# files under /usr/local and /var/lib.
+# files under /usr/local and /var/lib. Needs jq, curl and python3 besides the installer's tools.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -62,6 +64,71 @@ install_from_empty() {
   rm "$output"
 }
 
+# Runs `litepulse service stop`, `start` and `logs` for SCOPE (root or user) and checks
+# each: both units inactive after stop; active after start, then a verified read; and logs
+# exits 0 with lines from both units and no address of another host. The logs are kept in
+# files and never printed, since lighthouse logs its own addresses; only counts are reported.
+exercise_commands() {
+  local scope=$1 program record_file started start state wait port counts rc=0
+  local -a as=() ctl=(systemctl)
+  if [ "$scope" = root ]; then
+    program=/usr/local/bin/litepulse
+    as=(sudo)
+    record_file=/var/lib/litepulse/service.json
+  else
+    program=$HOME/.local/bin/litepulse
+    ctl=(systemctl --user)
+    record_file=${XDG_DATA_HOME:-$HOME/.local/share}/litepulse/service.json
+  fi
+  # journalctl's --since takes seconds since the epoch after an @.
+  started=$(date +%s)
+
+  start=$(date +%s.%N)
+  "${as[@]}" "$program" service stop
+  for unit in "${units[@]}"; do
+    state=$("${ctl[@]}" is-active "$unit" || true)
+    [ "$state" = inactive ] || fail "$unit is $state after service stop"
+  done
+  say "PASS service stop: both units inactive after $(since "$start") s"
+
+  start=$(date +%s.%N)
+  "${as[@]}" "$program" service start
+  for unit in "${units[@]}"; do
+    state=$("${ctl[@]}" is-active "$unit" || true)
+    [ "$state" = active ] || fail "$unit is $state after service start"
+  done
+  wait=$(remaining)
+  "$program" service status --wait "$wait"
+  say "PASS service start: both units active, and a verified read $(since "$start") s after the start"
+
+  local recent window entries identity
+  recent=$(mktemp) window=$(mktemp) entries=$(mktemp) identity=$(mktemp)
+  "${as[@]}" "$program" service logs > "$recent" || fail "service logs exited with $?"
+  # journalctl prints "-- No entries --" when there is nothing to show.
+  local shown
+  shown=$(grep -vc '^-- ' "$recent" || true)
+  [ "$shown" -gt 0 ] || fail "service logs printed no log line"
+  "${as[@]}" "$program" service logs --since="@$started" --lines=all > "$window" \
+    || fail "service logs --since exited with $?"
+  "${as[@]}" "$program" service logs --since="@$started" --lines=all --output=json > "$entries" \
+    || fail "service logs --output=json exited with $?"
+  local per_unit=""
+  for unit in "${units[@]}"; do
+    # The services' own lines: a user service's carry _SYSTEMD_USER_UNIT, a system service's _SYSTEMD_UNIT.
+    count=$(jq -r '._SYSTEMD_USER_UNIT // ._SYSTEMD_UNIT // empty' "$entries" | grep -cxF "$unit" || true)
+    [ "$count" -gt 0 ] || fail "service logs shows no line from $unit since the stop"
+    per_unit+="${per_unit:+ and }$count lines from $unit"
+  done
+  port=$("${as[@]}" cat "$record_file" | jq -r .beaconPort)
+  curl -fsS -o "$identity" "http://127.0.0.1:$port/eth/v1/node/identity" \
+    || fail "lighthouse did not answer its identity on port $port"
+  counts=$(python3 -I "$here/count-foreign-addresses.py" --identity "$identity" "$recent" "$window") || rc=$?
+  rm -f "$recent" "$window" "$entries" "$identity"
+  [ "$rc" = 0 ] || fail "service logs shows addresses of other hosts, or the scan failed (exit $rc): $counts"
+  say "PASS service logs: exit 0, $shown recent lines; since the stop, $per_unit;" \
+    "addresses of other hosts: $counts"
+}
+
 phase=${1:-}
 shift || true
 case $phase in
@@ -94,6 +161,9 @@ case $phase in
     start=$(date +%s.%N)
     /usr/local/bin/litepulse service status --wait "$wait"
     say "PASS verified read again: $(since "$start") s after both restarts"
+    ;;
+  commands)
+    exercise_commands root
     ;;
   upgrade)
     # OPTIONS are the installer's own (such as --lighthouse-archive); no
@@ -149,6 +219,7 @@ case $phase in
       [[ " $wants " == *" $unit "* ]] || fail "default.target does not want user $unit"
     done
     say "PASS user services enabled and wanted by default.target, lingering on"
+    exercise_commands user
     "$HOME/.local/bin/litepulse" service uninstall --purge
     for path in "$HOME/.local/bin/litepulse" "$HOME/.local/lib/litepulse" "$HOME/.local/share/litepulse" \
       "$HOME/.config/systemd/user/litepulse.service" "$HOME/.config/systemd/user/litepulse-lighthouse.service"; do

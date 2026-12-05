@@ -75,10 +75,13 @@ litepulse service uninstall         # remove both services and programs, keep th
 litepulse service uninstall --purge # also delete the data and the litepulse account
 ```
 
-After a root install, any user can run `status` and `logs`; `start`, `stop`
-and `uninstall` need `sudo`. For a user install, run `~/.local/bin/litepulse`
-if `~/.local/bin` is not on your `PATH` yet; it is added at your next login on
-Debian and Ubuntu.
+After a root install, any user can run `status`; `start`, `stop` and
+`uninstall` need `sudo`. `logs` runs `journalctl`, which shows the system
+services' lines only to root and to members of the `adm`, `systemd-journal`
+or `wheel` group. For a user install, run `~/.local/bin/litepulse` if
+`~/.local/bin` is not on your `PATH` yet; it is added at your next login on
+Debian and Ubuntu. A user install's `logs` needs persistent journal storage,
+which Ubuntu has by default: `journalctl --user` works only with it.
 `litepulse service status` exits 0 only when both services run, LitePulse is
 ready, and a balance read carries the block it was verified against. It exits
 1 otherwise, and 2 when it cannot run.
