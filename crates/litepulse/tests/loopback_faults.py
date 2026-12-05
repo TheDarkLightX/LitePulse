@@ -19,6 +19,8 @@ ABSENT = "0x0000000000000000000000000000000000000000"
 # Rust runtime SHUTDOWN_GRACE and Go readiness/dial-history boundaries.
 GRACE = 10
 HEAD_MAX_AGE = 90
+# peers.rs PEER_REDIAL_DELAY: go-pulse keeps dial history for 35 s
+# (p2p/dial.go), so a lost peer is dialled again after that long.
 REDIAL = 35
 # Rust polling cadence plus the readiness State/SSE budgets.
 RECOVERY_LIMIT = REDIAL + 2 * GRACE

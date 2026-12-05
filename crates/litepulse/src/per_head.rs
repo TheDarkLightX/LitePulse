@@ -30,7 +30,10 @@ use crate::{
     receipts,
     retention::{Budget, Index, Lease, Usage as RetentionUsage, shared_bytes},
     rpc::{block_number, block_selector, fixed_hex},
-    status::{HistoryCoverage, HistoryPrefetch, Usage, head_age, head_age_is_fresh, unix_now},
+    status::{
+        Acceptance, HistoryCoverage, HistoryPrefetch, Usage, head_age, head_age_is_fresh,
+        unix_now_since,
+    },
     transaction::{MinedLocation, Transaction, TxError},
 };
 
@@ -360,12 +363,26 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    fn check_latest(self, selector: BlockSelector, header: &Header) -> Result<(), ResolveError> {
+    /// Unix seconds for head ages: the wall clock, but no earlier than the
+    /// latest head's acceptance plus the monotonic time since. A poisoned
+    /// window gives the largest time, so `latest` is refused.
+    pub(crate) fn unix_now(self) -> u64 {
+        self.window
+            .read()
+            .map_or(u64::MAX, |window| unix_now_since(window.acceptance()))
+    }
+
+    fn check_latest(
+        self,
+        selector: BlockSelector,
+        header: &Header,
+        acceptance: Option<Acceptance>,
+    ) -> Result<(), ResolveError> {
         if matches!(selector, BlockSelector::Latest | BlockSelector::Pending)
             && let Some(latest) = self.latest
             && self.peers.is_some_and(PeerPool::is_managed)
         {
-            self.check_latest_at(header.timestamp(), unix_now())?;
+            self.check_latest_at(header.timestamp(), unix_now_since(acceptance))?;
             latest.set(Some(header.timestamp()));
         }
         Ok(())
@@ -377,7 +394,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Arc<Header>, TrustedRoot<Keccak>), Error> {
         let window = self.window.read().map_err(|_| Error::Unavailable)?;
         let selection = window.resolve_state(selector).map_err(Error::Header)?;
-        self.check_latest(selector, &selection.0)
+        self.check_latest(selector, &selection.0, window.acceptance())
             .map_err(Error::Header)?;
         Ok(selection)
     }
@@ -385,7 +402,7 @@ impl<'a> Context<'a> {
     fn lookup(self, selector: BlockSelector) -> Result<Arc<Header>, Error> {
         let window = self.window.read().map_err(|_| Error::Unavailable)?;
         let header = window.resolve(selector).map_err(Error::Header)?;
-        self.check_latest(selector, &header)
+        self.check_latest(selector, &header, window.acceptance())
             .map_err(Error::Header)?;
         Ok(header)
     }
@@ -1239,7 +1256,7 @@ impl LogFilter {
                 matches!(selector, BlockSelector::Latest | BlockSelector::Pending)
             })
         }) {
-            ctx.check_latest(BlockSelector::Latest, &head)
+            ctx.check_latest(BlockSelector::Latest, &head, window.acceptance())
                 .map_err(Error::Header)?;
         }
         let number = |selector| match selector {

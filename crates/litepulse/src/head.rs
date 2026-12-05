@@ -19,6 +19,7 @@ use sha3::{Digest as _, Keccak256};
 use crate::{
     read::Keccak,
     retention::{Budget, Index, Lease, Usage, shared_bytes},
+    status::Acceptance,
 };
 
 // Go RPC windows in pulselite/internal/config/config.go:116–119.
@@ -423,6 +424,7 @@ pub struct HeaderWindow {
     budget: Option<Arc<Budget>>,
     safe: Option<Digest>,
     finalized: Option<Digest>,
+    acceptance: Option<Acceptance>,
 }
 
 impl HeaderWindow {
@@ -440,7 +442,18 @@ impl HeaderWindow {
             budget: None,
             safe: None,
             finalized: None,
+            acceptance: None,
         })
+    }
+
+    /// Record when the follower accepted a new latest head.
+    pub(crate) fn note_acceptance(&mut self, acceptance: Acceptance) {
+        self.acceptance = Some(acceptance);
+    }
+
+    /// When the latest head was accepted, for reading its age.
+    pub(crate) fn acceptance(&self) -> Option<Acceptance> {
+        self.acceptance
     }
 
     /// Create the window owned by the configured consensus ingress.

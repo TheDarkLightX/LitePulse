@@ -218,6 +218,10 @@ answer ends its session, and the next probe records the failure.
 The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
 Latest and pending RPC reads check freshness against the timestamp of the
 pinned head. The age boundary also applies after a slow exchange finishes.
+Age is read from the later of the wall clock and the moment the head was
+accepted plus the monotonic time since, so a wall clock stepped back does not
+make a held head look new; a clock that runs ahead makes `latest` refuse until
+it is corrected.
 
 An idle TCP disconnect is checked within one operations cycle and the next
 idle pass. The four-second idle, Beacon and proof budgets and the five-second
@@ -232,6 +236,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
+| Wall clock steps back or ahead | A held head is refused once its true age passes 90 seconds if the clock was right when the head was accepted, and once it has been held for 90 seconds in any case. A clock ahead refuses `latest` until it is corrected. | Clock-step unit and seeded tests; loopback clock-step case |
 | SIGINT or SIGTERM during a request | Listeners stop accepting new work and active handlers can drain for up to ten seconds. | Runtime tests and loopback SIGTERM |
 | Configured disk limit is exceeded | Startup refuses an already-over-limit directory. Runtime charges prospective writes and checks filesystem usage every minute. Actual over-limit usage causes a nonzero exit. | Disk unit tests and loopback cap fixture |
 
@@ -297,6 +302,10 @@ The dashboard is served at `/dashboard` and to HTML clients at `/`. It reads
 [wallet workload guide](../../bench/WORKLOAD.md) covers pinned comparisons.
 
 ## Loopback fault check
+
+[RELIABILITY.md](RELIABILITY.md) states the service's reliability promises,
+lists every fault check with its evidence, and also covers the Beacon, host
+and caller fault scripts.
 
 Build the Rust binary and the Go fixture with the checkout's toolchains.
 Use a writable temporary directory for the fixture binary and test data.

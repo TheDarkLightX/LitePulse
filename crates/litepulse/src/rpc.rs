@@ -234,7 +234,7 @@ impl Rpc {
         if let (Some(ctx), Some(timestamp)) = (context, latest.get()) {
             // An exchange can span the age boundary. Recheck the timestamp
             // of the pinned answer, even if the follower has since advanced.
-            ctx.check_latest_at(timestamp, crate::status::unix_now())
+            ctx.check_latest_at(timestamp, ctx.unix_now())
                 .map_err(|cause| error(StateError::Resolve(cause)))?;
         }
         Ok(answer)
