@@ -6,7 +6,7 @@ conformance, peer work where reported, and process resources.
 
 ## Prepare the inputs
 
-- Use Python 3.12, Git, Linux `taskset`, Go 1.24.4 and the Rust toolchain pinned
+- Use Python 3.12, Git, Linux `taskset`, Go 1.27 and the Rust toolchain pinned
   by this checkout. Build both services and the driver from the revisions you
   plan to report. The manifest records this checkout's commit and the binaries'
   versions, SHA-256 digests and sizes.
@@ -301,17 +301,29 @@ beside each case of a source scenario, with that case's block or transaction:
 | `block` | `eth_getBlockByNumber` with full transactions, and the transaction and uncle counts by block hash and by block number |
 | `receipt` | `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByBlockNumberAndIndex` and `eth_getBlockReceipts` |
 
-A test compares the methods in the Rust service's dispatch with the checked
+Methods whose answer depends on no block are compared as constant pairs, in
+the cold and warm phases: `eth_chainId`, `net_version`, `eth_accounts`,
+`eth_mining`, `eth_hashrate`, and `web3_sha3` with five inputs (empty, one
+byte, the JSON-RPC specification's `hello world`, and 135 and 136 bytes, the
+two lengths around Keccak-256's 136-byte rate). A head-change case names the
+block parameter the driver moves to the new head, so a constant has no
+head-change case.
+
+A test compares the methods in the Rust service's dispatch with the compared
 methods plus `NOT_CHECKED`, which names the reason for each method left out:
-`eth_sendRawTransaction` would send a transaction; the network, version, peer,
-sync, head and constant methods answer about the node rather than from checked
-chain data. The Go service is the sampler: the machine has no third wallet
-RPC, and its changed cache history only matters to speed, which this run does
-not report.
+`eth_sendRawTransaction` would send a transaction; `web3_clientVersion` names
+each program; `eth_blockNumber`, `eth_syncing` and `net_peerCount` describe the
+node's own head, progress and peers (the Go service always answers `0x0` for
+peers); and `net_listening` says whether the node accepts connections, which
+the Go service does on its devp2p port and LitePulse, which only dials out,
+does not. The Go service is the sampler: the machine has no third wallet RPC,
+and its changed cache history only matters to speed, which this run does not
+report.
 
 **Block evidence.** A pair counts as block-pinned when `report.py` finds the
-same block evidence in both replies. Besides the rules above, the added
-methods are bound as follows. A block number is bound when both services
+same block evidence in both replies; a constant method's pair needs none, and
+its basis is `constant`. Besides the rules above, the added methods are bound
+as follows. A block number is bound when both services
 confirmed the anchor before and after the driver and the snapshot links that
 number to the anchor. A block hash is bound when the snapshot holds it. Block
 receipts are bound when every receipt names the requested block. A
@@ -321,12 +333,13 @@ meets the rule for numbers.
 
 **Pass rule.** The run passes only when:
 
-- every block-pinned pair is identical: both services answered, and their
-  results are the same canonical JSON bytes (object members sorted, no white
-  space, each number spelled as the service wrote it, strings escaped as
-  `json.dumps` escapes them). The driver's rows keep each service's number
-  spelling but not its member order, so member order is not compared;
-- every checked block-pinned method has at least one identical pair;
+- every block-pinned and every constant pair is identical: both services
+  answered, and their results are the same canonical JSON bytes (object
+  members sorted, no white space, each number spelled as the service wrote
+  it, strings escaped as `json.dumps` escapes them). The driver's rows keep
+  each service's number spelling but not its member order, so member order
+  is not compared;
+- every compared method has at least one identical pair;
 - the anchor block was confirmed on both services; and
 - `compare.py` completed rather than stopped.
 
@@ -339,7 +352,8 @@ no answer, replies without block evidence, and cases the sampler could not
 fill.
 
 **Outputs.** `verdict.json` (schema `litepulse-conformance-v1`) holds the
-counts per method, every difference, the anchor and the methods not checked.
+counts for the block-pinned and the constant pairs and per method, with each
+method's group, every difference, the anchor and the methods not checked.
 `inputs/` holds the snapshot, the frozen workload and the extended workload;
 `comparison/` is the `compare.py` folder with its report. The workflow adds
 `results.txt` with one line per result, `memory.json` and

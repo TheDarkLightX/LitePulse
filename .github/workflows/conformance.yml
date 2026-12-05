@@ -2,10 +2,11 @@
 # fresh GitHub-hosted Ubuntu machine. LitePulse and lighthouse-pulse are installed with the
 # one-command installer (deploy/install.sh --archive); the Go service runs in its default
 # discovery mode against the same lighthouse Beacon, on its own loopback ports. Once both
-# are ready, both get the same block-pinned requests at one block, and every pair must be
-# identical (bench/COMPARE.md, "Release-candidate conformance"). It reads PulseChain mainnet
-# and sends no transaction. A maintainer starts it from the Actions tab, or by pushing a
-# branch named conformance-check/... (which runs it with the default inputs).
+# are ready, both get the same requests, pinned to one block or independent of any block,
+# and every pair must be identical (bench/COMPARE.md, "Release-candidate conformance"). It
+# reads PulseChain mainnet and sends no transaction. A maintainer starts it from the Actions
+# tab, or by pushing a branch named conformance-check/... (which runs it with the default
+# inputs).
 #
 # The steps print no service log; LitePulse's logs are checked for other hosts' addresses as
 # the Install workflow checks them, and the results folder is scanned for addresses before it
@@ -169,7 +170,7 @@ jobs:
         run: >-
           deploy/scripts/check-conformance.sh start "$ARCHIVE" "$RUNNER_TEMP/pulselite-go"
           --lighthouse-archive "$LIGHTHOUSE_ARCHIVE" --network pulsechain
-      - name: Send both the same block-pinned requests and compare the answers
+      - name: Send both the same block-pinned and constant requests and compare the answers
         run: deploy/scripts/check-conformance.sh compare target/release/litepulse-bench
       - name: Stop the Go service; record LitePulse's memory and check its logs
         if: always()

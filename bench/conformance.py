@@ -9,10 +9,11 @@
     conformance.py verdict RUN [--out FILE]
 
 `run` samples a workload from the upstream (the Go service) with freeze_workload.py, extends it
-to every method the Rust service checks (`extend`), sends both services each request with
-compare.py attach and the paired driver, and judges the pairs (`verdict`). It exits 1 when a
-block-pinned pair differs, when a checked method has no identical pinned pair, or when the
-anchor block was not confirmed on both services. `reserve` prints the longest `run` can take.
+to every method the Rust service checks and every constant method (`extend`), sends both
+services each request with compare.py attach and the paired driver, and judges the pairs
+(`verdict`). It exits 1 when a block-pinned or constant pair differs, when a checked method has
+no identical pair, or when the anchor block was not confirmed on both services. `reserve`
+prints the longest `run` can take.
 `go-listeners` waits for the Go service's three loopback listeners and prints them as JSON.
 """
 
@@ -53,15 +54,26 @@ EXTENSIONS = {
     "eth_getTransactionByBlockNumberAndIndex": ("receipt", lambda block, tx: [block["number"], tx["index"]]),
     "eth_getBlockReceipts": ("receipt", lambda block, tx: [block["hash"]]),
 }
-CHECKED_METHODS = set(SCENARIO_METHODS.values()) | set(EXTENSIONS)
-# Methods the Rust service serves that are not answered from checked chain data.
+# The parameters each constant method (report.CONSTANT_METHODS) is called with. web3_sha3 hashes
+# the empty input, one byte, the "hello world" of the Ethereum JSON-RPC specification's example,
+# and the two lengths around Keccak-256's 136-byte rate: 135 bytes pad within one block, and 136
+# bytes need a second block of padding alone.
+CONSTANT_INPUTS = {
+    "eth_chainId": [[]], "net_version": [[]], "eth_accounts": [[]], "eth_mining": [[]], "eth_hashrate": [[]],
+    "web3_sha3": [["0x" + data.hex()] for data in (b"", b"\x00", b"hello world", b"a" * 135, b"a" * 136)],
+}
+# The phases a constant is sent in. A head-change case names the block parameter the driver moves
+# to the new head, and a constant has none.
+CONSTANT_PHASES = ("cold", "warm")
+CHECKED_METHODS = set(SCENARIO_METHODS.values()) | set(EXTENSIONS) | report.CONSTANT_METHODS
+# Methods the Rust service serves whose answers are not compared, with the reason.
 NOT_CHECKED = {
     "eth_sendRawTransaction": "submits a transaction; this check sends none",
-    "eth_chainId": "the configured network", "net_version": "the configured network",
-    "web3_clientVersion": "the program's version", "net_peerCount": "this node's peers",
+    "web3_clientVersion": "each program's own name and version",
+    "net_peerCount": "this node's peers; the Go service always answers 0x0",
+    "net_listening": ("whether this node accepts connections: the Go service listens on its devp2p port "
+                      "and answers true, LitePulse only dials out and answers false"),
     "eth_syncing": "this node's progress", "eth_blockNumber": "this node's head, which moves",
-    "web3_sha3": "a hash of its own input", "net_listening": "a constant", "eth_accounts": "a constant",
-    "eth_mining": "a constant", "eth_hashrate": "a constant",
 }
 # compare.py attach reads each service's version and readiness, and the anchor block before and
 # after the driver: four reads per service besides the driver's.
@@ -120,8 +132,9 @@ def reserve_seconds():
     # freeze_workload.sample: the head, then each recent block and its logs, the quote probes,
     # and the head again.
     sampling = 1 + 2 * RECENT_BLOCKS + REPLICATES * QUOTE_ATTEMPTS_PER_REPLICATE + 1
+    constants = sum(map(len, CONSTANT_INPUTS.values())) * len(CONSTANT_PHASES)
     requests = REPLICATES * (sum(len(phases(scenario)) for scenario in SCENARIO_METHODS)
-                             + len(EXTENSIONS) * len(("cold", "warm")))
+                             + len(EXTENSIONS) * len(("cold", "warm"))) + constants
     head_changes = REPLICATES * sum("head_change" in phases(scenario) for scenario in SCENARIO_METHODS)
     # The driver confirms the anchor, then sends each request, to each service.
     driving = len(compare.ARMS) * (1 + requests)
@@ -143,8 +156,21 @@ def go_listeners(log, pid, deadline):
     raise SystemExit("the Go service did not open its listeners before the deadline")
 
 
+def constant_cases(phase):
+    """One case per constant method and input, in PHASE."""
+    cases = []
+    for method, inputs in sorted(CONSTANT_INPUTS.items()):
+        for params in inputs:
+            # web3_sha3's cases are named by the input's length in bytes.
+            name = f"{method}/{(len(params[0]) - 2) // 2}-bytes" if params else method
+            cases.append({"case_id": f"{phase}/constant/{name}", "phase": phase, "scenario": "constant",
+                          "method": method, "params": params, "compare": True})
+    return cases
+
+
 def extend(workload, snapshot):
-    """Adds a case for each method in EXTENSIONS beside each case of its source scenario."""
+    """Adds a case for each method in EXTENSIONS beside each case of its source scenario, and the
+    constant cases in each of CONSTANT_PHASES."""
     blocks, transactions = {}, {}
     for item in snapshot["blocks"]:
         number, digest, _ = verify_header(item["block"])
@@ -174,8 +200,11 @@ def extend(workload, snapshot):
                     for entry in workload.get("unavailable", ())
                     for method, (scenario, _) in EXTENSIONS.items() if entry["scenario"] == scenario]
     by_phase = {phase: [case for case in requests if case["phase"] == phase] for phase in ("warm", "head_change")}
-    return {**workload, "requests": cold + added + by_phase["warm"] + warm + by_phase["head_change"],
-            "unavailable": unavailable, "extended_methods": sorted(EXTENSIONS)}
+    constants = {phase: constant_cases(phase) for phase in CONSTANT_PHASES}
+    return {**workload, "unavailable": unavailable, "extended_methods": sorted(EXTENSIONS),
+            "constant_methods": sorted(CONSTANT_INPUTS),
+            "requests": (cold + added + constants["cold"] + by_phase["warm"] + warm + constants["warm"]
+                         + by_phase["head_change"])}
 
 
 def judge(run):
@@ -216,30 +245,41 @@ def judge(run):
             label, note = classify(case, left, right, written, pins)
             counts.setdefault(method, Counter())[label.partition(" ")[0]] += 1
             if label.startswith("different"):
-                differences.append({**entry, "kind": label.partition(" ")[2]})
+                differences.append({**entry, "group": group_of(method), "kind": label.partition(" ")[2]})
             elif label != "identical":
                 unanswered.append({**entry, "note": note})
     if manifest.get("status") != "complete":
         reasons.append(f"the comparison stopped: {manifest.get('stop_reason')}")
     uncovered = [method for method, tally in counts.items() if not tally["identical"]]
-    if differences:
-        reasons.append(f"{len(differences)} block-pinned pairs differ")
+    for group in GROUPS:
+        count = sum(item["group"] == group for item in differences)
+        if count:
+            reasons.append(f"{group} pairs that differ: {count}")
     if uncovered:
-        reasons.append(f"no identical block-pinned pair for {', '.join(uncovered)}")
-    totals = Counter()
-    for tally in counts.values():
-        totals.update(tally)
+        reasons.append(f"no identical pair for {', '.join(uncovered)}")
+    keys = ("identical", "different", "unpinned", "unanswered")
+    totals = {group: Counter() for group in GROUPS}
+    for method, tally in counts.items():
+        totals[group_of(method)].update(tally)
     return {
         "schema": SCHEMA, "status": "fail" if reasons else "pass", "reasons": reasons, "anchors": anchors,
-        "pairs": {key: totals[key] for key in ("identical", "different", "unpinned", "unanswered")},
-        "methods": [{"method": method, **{key: tally[key] for key in
-                                          ("identical", "different", "unpinned", "unanswered")}}
+        "pairs": {key: totals["block-pinned"][key] for key in keys},
+        "constant_pairs": {key: totals["constant"][key] for key in ("identical", "different", "unanswered")},
+        "methods": [{"method": method, "group": group_of(method), **{key: tally[key] for key in keys}}
                     for method, tally in counts.items()],
         "diagnostic": [{"method": method, **{key: tally[key] for key in ("equal", "different", "unanswered")}}
                        for method, tally in diagnostic.items()],
         "differences": differences, "unanswered": unanswered, "unsampled": unsampled, "uncovered": uncovered,
         "not_checked": NOT_CHECKED,
     }
+
+
+# Compared pairs are block-pinned, or constant when the answer depends on no block.
+GROUPS = ("block-pinned", "constant")
+
+
+def group_of(method):
+    return "constant" if method in report.CONSTANT_METHODS else "block-pinned"
 
 
 def classify(case, left, right, written, pins):
@@ -281,19 +321,25 @@ def outcome(row):
 
 def summary_lines(verdict):
     anchor = ", ".join(f"block {item['number']:,}" for item in verdict["anchors"]) or "no anchor block"
-    pairs = verdict["pairs"]
+    pairs, constants = verdict["pairs"], verdict["constant_pairs"]
     yield (f"{verdict['status'].upper()} {pairs['identical']} block-pinned pairs identical and "
-           f"{pairs['different']} different, at {anchor}; {pairs['unpinned']} answered without block evidence, "
-           f"{pairs['unanswered']} unanswered")
+           f"{pairs['different']} different, at {anchor}; {constants['identical']} constant pairs identical and "
+           f"{constants['different']} different; {pairs['unpinned']} answered without block evidence, "
+           f"{pairs['unanswered'] + constants['unanswered']} unanswered")
     for item in verdict["methods"]:
-        yield (f"NOTE {item['method']}: {item['identical']} identical, {item['different']} different, "
-               f"{item['unpinned']} without block evidence, {item['unanswered']} unanswered")
+        if item["group"] == "constant":
+            yield (f"NOTE {item['method']} (constant): {item['identical']} identical, "
+                   f"{item['different']} different, {item['unanswered']} unanswered")
+        else:
+            yield (f"NOTE {item['method']}: {item['identical']} identical, {item['different']} different, "
+                   f"{item['unpinned']} without block evidence, {item['unanswered']} unanswered")
     for item in verdict["diagnostic"]:
         yield (f"NOTE {item['method']} (no block pin, diagnostic only): {item['equal']} equal, "
                f"{item['different']} different, {item['unanswered']} unanswered")
     for item in verdict["differences"]:
         outcomes = f": Go {item['upstream']}, Rust {item['candidate']}" if item["kind"] == "outcome" else ""
-        yield f"DIFFERENT {item['method']} {item['case_id']} ({item['kind']}){outcomes}"
+        group = "constant, " if item["group"] == "constant" else ""
+        yield f"DIFFERENT {item['method']} {item['case_id']} ({group}{item['kind']}){outcomes}"
     for item in verdict["unanswered"]:
         yield (f"NOTE not compared {item['method']} {item['case_id']}: Go {item['upstream']}, "
                f"Rust {item['candidate']}; {item['note']}")
