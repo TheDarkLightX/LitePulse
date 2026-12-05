@@ -346,7 +346,7 @@ checkpoint.
 | Verified state cache | grows with use | ~1.1–1.6 GB on disk | `CACHE_MAX_BYTES` (rpc default 1 GiB, two generations evicted wholesale) |
 | Recent blocks, receipts, peers | ~0.1 GB | ~0.1 GB | fixed windows (8192 headers, 1024 blocks) |
 | **Chain data total** | **~0.25 GB** | **~3.5–4 GB** | hard stop at `TOTAL_DISK_LIMIT` (rpc default 8 GB); the execution folder alone is capped at 3 GiB |
-| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB and its cache (`docker builder prune -af` and `docker image rm golang:1.27-trixie` free ~1.5–2 GB after the first build) |
+| Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB (measured with `golang:1.24-bookworm`; the trixie build image was not re-measured) and its cache (`docker builder prune -af` and `docker image rm golang:1.27-trixie` free ~1.5–2 GB after the first build) |
 
 **Restarts:** in RPC mode lighthouse starts from a **fresh checkpoint sync
 every time** (`LH_FRESH_START=true`): it downloads the current finalized
