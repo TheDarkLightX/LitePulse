@@ -37,6 +37,8 @@ mkdir -p "$out"
 export CHECK_RESULTS=$out/results.txt
 unit=litepulse.service
 record=/var/lib/litepulse/service.json
+trace_file=/var/lib/litepulse/request-trace.jsonl
+trace_enabled=${CONFORMANCE_TRACE_REQUESTS:-0}
 
 say() {
   echo "$phase: $*"
@@ -104,6 +106,13 @@ case $phase in
     # readiness polling interval.
     setsid "$0" sample-memory < /dev/null > /dev/null 2>&1 &
     echo $! > "$private/sampler.pid"
+    if [ "$trace_enabled" = 1 ]; then
+      # The installer starts LitePulse. Supply the recorder path before that first start.
+      dropin=/run/systemd/system/litepulse.service.d
+      sudo install -d "$dropin"
+      printf '[Service]\nEnvironment=LITEPULSE_TRACE_REQUESTS=%s\n' "$trace_file" \
+        | sudo tee "$dropin/conformance-trace.conf" > /dev/null
+    fi
     CHECK_DEADLINE=$ready_deadline "$here/check-service-install.sh" root "$archive" "$@"
 
     beacon=$(sudo jq -r .beaconPort "$record")
@@ -193,6 +202,11 @@ EOF
     fi
     if [ -f "$private/started" ] && [ -x /usr/local/bin/litepulse ]; then
       "$here/check-service-install.sh" logs "$(cat "$private/started")" || status=1
+    fi
+    if [ "$trace_enabled" = 1 ] && sudo test -f "$trace_file"; then
+      # Stop after the memory and restart sample, so the writer drains before copying.
+      sudo systemctl stop "$unit" || status=1
+      sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$trace_file" "$out/request-trace.jsonl" || status=1
     fi
     exit "$status"
     ;;

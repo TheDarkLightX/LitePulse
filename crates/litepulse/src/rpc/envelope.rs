@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, value::RawValue};
 
+use crate::request_trace::{self, Outcome, Pending, RequestTrace};
+
 // The incumbent calls SetBatchLimits with these limits in pulselite/cmd/pulselite/main.go:340.
 pub const BATCH_LIMIT: usize = 100;
 const BATCH_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
@@ -35,6 +37,61 @@ impl RpcError {
         self
     }
 
+    fn trace_outcome(&self) -> Outcome {
+        Outcome::Refusal {
+            code: self.code,
+            reason: self.trace_reason(),
+            message_hash: request_trace::hash(&self.message),
+        }
+    }
+
+    fn trace_reason(&self) -> &'static str {
+        match self.code {
+            INVALID_REQUEST => "invalid_request",
+            INVALID_PARAMS => "invalid_params",
+            METHOD_NOT_FOUND => "method_not_found",
+            RESPONSE_TOO_LARGE => "response_too_large",
+            -32002 => "execution_timeout",
+            -38001 => "unknown_payload",
+            -38003 => "invalid_payload_attributes",
+            -38004 => "body_range_limit",
+            -38005 => "unsupported_fork",
+            3 => "execution_reverted",
+            _ => match self.message.as_str() {
+                "no head yet: waiting for the consensus client" => "no_head",
+                "latest verified head is stale" => "stale_head",
+                "safe block not known yet" => "safe_unknown",
+                "finalized block not known yet" => "finalized_unknown",
+                "verified cache unavailable" => "cache_unavailable",
+                "verified state reader unavailable" => "state_reader_unavailable",
+                "verified state root unavailable" => "root_unavailable",
+                "execution reverted" => "execution_reverted",
+                "no verified serving peers" => "no_serving_peers",
+                "every serving peer is answering another request" => "in_use",
+                "no eligible idle peer slots" => "no_eligible_peer",
+                "peer pool closed" => "pool_closed",
+                "peer pool state unavailable" => "pool_unavailable",
+                "recent block cache byte limit" => "retention_capacity",
+                "recent block data is not held" => "history_not_held",
+                "block not linked to the head yet: older headers are still being fetched" => {
+                    "header_gap"
+                }
+                message if message.starts_with("no verified peer answer after ") => {
+                    "peer_exhausted"
+                }
+                message if message.starts_with("peer deadline elapsed after ") => "peer_deadline",
+                message if message.starts_with("state discovery did not converge after ") => {
+                    "read_round_limit"
+                }
+                message if message.starts_with("verified state is unavailable for ") => {
+                    "read_no_progress"
+                }
+                message if message.contains("outside the recent block window") => "outside_window",
+                _ => "application_error",
+            },
+        }
+    }
+
     pub(crate) fn method_not_found(method: &str) -> Self {
         Self::new(
             METHOD_NOT_FOUND,
@@ -44,15 +101,17 @@ impl RpcError {
 }
 
 pub(crate) fn encode(
+    trace: Option<&RequestTrace>,
     body: &[u8],
     dispatch: impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
 ) -> serde_json::Result<Vec<u8>> {
-    encode_with_limits(body, dispatch, BATCH_LIMIT, BATCH_RESPONSE_BYTES)
+    encode_with_limits(trace, body, dispatch, BATCH_LIMIT, BATCH_RESPONSE_BYTES)
 }
 
 struct Reply<'a> {
     id: Option<&'a RawValue>,
     outcome: Result<Value, RpcError>,
+    trace: Option<Pending<'a>>,
 }
 
 impl<'a> Reply<'a> {
@@ -60,6 +119,7 @@ impl<'a> Reply<'a> {
         Self {
             id,
             outcome: Err(RpcError::new(code, message)),
+            trace: None,
         }
     }
 
@@ -72,6 +132,12 @@ impl<'a> Reply<'a> {
                 output.extend_from_slice(b",\"result\":");
                 let start = output.len();
                 serde_json::to_writer(&mut *output, &value)?;
+                if let Some(trace) = self.trace {
+                    trace.finish(Outcome::Answer {
+                        result_hash: request_trace::hash(&output[start..]),
+                        is_null: value.is_null(),
+                    });
+                }
                 output.len() - start
             }
             Err(error) => {
@@ -79,11 +145,14 @@ impl<'a> Reply<'a> {
                 serde_json::to_writer(&mut *output, &error.code)?;
                 output.extend_from_slice(b",\"message\":");
                 serde_json::to_writer(&mut *output, &error.message)?;
-                if let Some(data) = error.data {
+                if let Some(data) = &error.data {
                     output.extend_from_slice(b",\"data\":");
-                    serde_json::to_writer(&mut *output, &data)?;
+                    serde_json::to_writer(&mut *output, data)?;
                 }
                 output.push(b'}');
+                if let Some(trace) = self.trace {
+                    trace.finish(error.trace_outcome());
+                }
                 0
             }
         };
@@ -117,6 +186,7 @@ fn request_method(fields: &HashMap<String, &RawValue>) -> Option<String> {
 
 fn handle<'a>(
     message: &'a RawValue,
+    trace: Option<&'a RequestTrace>,
     dispatch: &mut impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
 ) -> Option<Reply<'a>> {
     let Some(fields) = raw_fields(message) else {
@@ -130,21 +200,43 @@ fn handle<'a>(
             "invalid request",
         ));
     };
-    let params = fields
-        .get("params")
+    let raw_params = fields.get("params");
+    let params = raw_params
         .map(|raw| serde_json::from_str::<Value>(raw.get()))
         .transpose();
-    let outcome = match params {
+    let mut pending = trace.map(|trace| {
+        trace.begin(
+            id.map(RawValue::get),
+            &method,
+            raw_params.map(|raw| raw.get()),
+        )
+    });
+    let perform = || match params {
         Ok(params) => dispatch(&method, params.as_ref()),
         Err(_) => Err(RpcError::new(INVALID_PARAMS, "invalid params")),
     };
-    id.map(|id| Reply {
-        id: Some(id),
+    let outcome = match &mut pending {
+        Some(trace) => trace.observe(perform),
+        None => perform(),
+    };
+    if id.is_none() {
+        if let Some(trace) = pending {
+            trace.finish(match outcome {
+                Ok(_) => Outcome::Notification,
+                Err(error) => error.trace_outcome(),
+            });
+        }
+        return None;
+    }
+    Some(Reply {
+        id,
         outcome,
+        trace: pending,
     })
 }
 
 fn encode_with_limits(
+    trace: Option<&RequestTrace>,
     body: &[u8],
     mut dispatch: impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
     item_limit: usize,
@@ -164,7 +256,7 @@ fn encode_with_limits(
         }
     };
     if !message.get().starts_with('[') {
-        if let Some(reply) = handle(message, &mut dispatch) {
+        if let Some(reply) = handle(message, trace, &mut dispatch) {
             reply.write(&mut output)?;
         }
         return Ok(output);
@@ -196,7 +288,7 @@ fn encode_with_limits(
                 .filter(|id| valid_id(id))
                 .map(|id| Reply::error(Some(id), RESPONSE_TOO_LARGE, "response too large"))
         } else {
-            handle(message, &mut dispatch)
+            handle(message, trace, &mut dispatch)
         };
         if let Some(reply) = reply {
             output.push(if output.is_empty() { b'[' } else { b',' });
@@ -224,7 +316,7 @@ mod tests {
     }
 
     fn reply(input: &[u8]) -> Value {
-        serde_json::from_slice(&encode(input, dispatch).unwrap()).unwrap()
+        serde_json::from_slice(&encode(None, input, dispatch).unwrap()).unwrap()
     }
 
     #[test]
@@ -235,6 +327,7 @@ mod tests {
         assert_eq!(response["error"]["data"], "0x22");
 
         let raw = encode(
+            None,
             br#"{"jsonrpc":"2.0","id":18446744073709551617,"method":"echo","params":[4]}"#,
             dispatch,
         )
@@ -284,8 +377,8 @@ mod tests {
 
     #[test]
     fn handles_only_the_first_json_value_and_preserves_valid_ids_on_refusal() {
-        assert!(encode(b"", dispatch).unwrap().is_empty());
-        assert!(encode(b" \r\n\t", dispatch).unwrap().is_empty());
+        assert!(encode(None, b"", dispatch).unwrap().is_empty());
+        assert!(encode(None, b" \r\n\t", dispatch).unwrap().is_empty());
         let response = reply(br#"{"jsonrpc":"2.0","id":7,"method":"echo","params":[1]}junk"#);
         assert_eq!(response["id"], 7);
         assert_eq!(response["result"], json!([1]));
@@ -304,6 +397,7 @@ mod tests {
     fn suppresses_notifications_and_keeps_errors_at_their_batch_positions() {
         let mut seen = Vec::new();
         let output = encode(
+            None,
             br#"[
             {"jsonrpc":"2.0","id":7,"method":"echo","params":[1]},
             {"jsonrpc":"2.0","method":"unknown"},
@@ -325,13 +419,14 @@ mod tests {
         assert_eq!(replies[2]["result"], json!([2]));
         assert!(
             encode(
+                None,
                 br#"{"jsonrpc":"2.0","method":"echo","params":[]}"#,
                 dispatch
             )
             .unwrap()
             .is_empty()
         );
-        assert!(encode(br#"[{"jsonrpc":"2.0","method":"echo","params":[]},{"jsonrpc":"2.0","method":"unknown"}]"#, dispatch).unwrap().is_empty());
+        assert!(encode(None, br#"[{"jsonrpc":"2.0","method":"echo","params":[]},{"jsonrpc":"2.0","method":"unknown"}]"#, dispatch).unwrap().is_empty());
     }
 
     #[test]
@@ -339,6 +434,7 @@ mod tests {
         let packet = br#"[{"jsonrpc":"1.0","id":9,"method":"echo","params":[]},{"jsonrpc":"2.0","id":10,"method":"echo","params":[]}]"#;
         let mut calls = 0;
         let output = encode_with_limits(
+            None,
             packet,
             |method, params| {
                 calls += 1;
@@ -365,6 +461,7 @@ mod tests {
         ]"#;
         let mut calls = 0;
         let output = encode_with_limits(
+            None,
             packet,
             |method, params| {
                 calls += 1;

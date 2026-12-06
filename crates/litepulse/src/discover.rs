@@ -213,7 +213,12 @@ impl Discovery {
         mut fetch: impl FnMut(&mut S, &[ReadKey]) -> Result<(), F>,
     ) -> Result<Completed<T>, Error<E, F>> {
         let mut stats = Stats::default();
-        if let Some(keys) = self.remembered(call) {
+        let remembered = self.remembered(call);
+        crate::request_trace::cache(
+            "read_set",
+            if remembered.is_some() { "hit" } else { "miss" },
+        );
+        if let Some(keys) = remembered {
             stats.prefetch_attempted = true;
             stats.waves += 1;
             // Keys can change between roots. Determine current needs by running

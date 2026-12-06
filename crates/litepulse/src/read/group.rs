@@ -132,23 +132,29 @@ impl Plan {
 
         slots.retain(|&(address, slot)| {
             if witness.slots.contains_key(&(address, slot)) {
+                crate::request_trace::cache("storage", "hit");
                 return false;
             }
             if let Some(value) = cache.storage(root, address, slot) {
+                crate::request_trace::cache("storage", "hit");
                 witness.slots.insert((address, slot), value);
                 return false;
             }
+            crate::request_trace::cache("storage", "miss");
             accounts.insert(address);
             true
         });
         accounts.retain(|&address| {
             if witness.accounts.contains_key(&address) {
+                crate::request_trace::cache("account", "hit");
                 return false;
             }
             if let Some(account) = cache.account(root, address) {
+                crate::request_trace::cache("account", "hit");
                 witness.accounts.insert(address, account);
                 return false;
             }
+            crate::request_trace::cache("account", "miss");
             true
         });
         let slots = if slots.is_empty() {
@@ -190,9 +196,15 @@ impl Plan {
                 .map(|hash| CodeRead {
                     hash,
                     source: match cache.code(hash) {
-                        Some(code) => CodeSource::Held(code),
+                        Some(code) => {
+                            crate::request_trace::cache("code", "hit");
+                            CodeSource::Held(code)
+                        }
                         None if hash == empty_code => CodeSource::Empty,
-                        None => CodeSource::Peer,
+                        None => {
+                            crate::request_trace::cache("code", "miss");
+                            CodeSource::Peer
+                        }
                     },
                 })
                 .collect()

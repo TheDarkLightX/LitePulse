@@ -25,8 +25,10 @@ pub mod status;
 pub mod submit;
 pub mod transaction;
 
+mod request_trace;
 mod retained_index;
 mod rpc;
+pub use request_trace::RequestTrace;
 
 pub use retained_index::CacheUsage;
 mod schedule;

@@ -66,6 +66,8 @@ pub(super) enum Flag {
     AuthListen,
     AuthJwt,
     AuthConnections,
+    TraceRequests,
+    TraceFileBytes,
 }
 
 struct Row {
@@ -145,6 +147,20 @@ fn rows() -> Vec<Row> {
             "switch",
             "off".into(),
             "Serve a nonloopback listen address without a token, only behind a port published on loopback.",
+        ),
+        row(
+            TraceRequests,
+            "--trace-requests",
+            "file path",
+            none(),
+            "Record JSON-RPC request decisions in a new JSON Lines file.",
+        ),
+        row(
+            TraceFileBytes,
+            "--trace-requests-max-bytes",
+            "bytes",
+            none(),
+            "Stop recording before the trace exceeds this file size.",
         ),
         row(
             Beacon,

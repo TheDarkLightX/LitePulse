@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Opt in to JSON-RPC request decision traces with `--trace-requests PATH`.
+  Record block pins, cache verdicts, peer ranks, waits, checked attempt outcomes
+  and final response fingerprints. Report dropped trace records in `/api/status`.
+  Conformance saves and checks the trace alongside the paired results.
+
+## Unreleased
+
 ### Documentation
 
 - Document measured connection and Beacon boundaries and the retained cache

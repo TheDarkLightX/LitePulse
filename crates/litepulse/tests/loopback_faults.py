@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Exercise the service against synthetic Beacon and ETH/SNAP fixtures."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from hashlib import sha256
 import http.server
 import json
 from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench"))
+from request_trace import records as read_trace
 
 WPLS = "0xa1077a294dde1b09bb078844df40758a5d0f9a27"
 ABSENT = "0x0000000000000000000000000000000000000000"
@@ -343,6 +349,46 @@ def verify_busy_peer(args, root):
         record("busy-peer-gone", seconds=time.monotonic() - started)
 
 
+def verify_request_trace(args, root):
+    trace_path = root / "request-trace.jsonl"
+    with contextlib.ExitStack() as stack:
+        _, mode, endpoint, head = peer(stack, args.peer, root, 9, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, _ = service(stack, args.service, root, beacon, [endpoint],
+                                  "--trace-requests", trace_path)
+        until(lambda: available(url).get("ready"))
+        mode.write_text(f"hold {HOLD}s")
+
+        def read(id_, address):
+            return request(url, {"jsonrpc": "2.0", "id": id_, "method": "eth_getBalance",
+                                 "params": [address, "latest"]})[1]
+
+        first_id, second_id, warm_id = "first", "second", "warm"
+        another = "0x" + "01" * 20
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            first = readers.submit(read, first_id, ABSENT)
+            until(lambda: "delayed a SNAP reply" in (root / "peer-9.log").read_text())
+            second = readers.submit(read, second_id, another)
+            assert first.result().get("result") == "0x0"
+            assert second.result().get("result") == "0x0"
+        assert read(warm_id, ABSENT).get("result") == "0x0"
+        assert available(url, "/api/status")["requestTrace"]["dropped"] == 0
+        stop(process)
+
+    by_id = {entry["rpc_id_hash"]: entry for entry in read_trace(trace_path)}
+    def observed(id_):
+        return by_id[sha256(json.dumps(id_).encode()).hexdigest()]
+
+    cold = observed(first_id)
+    waiting = observed(second_id)
+    warm = observed(warm_id)
+    assert cold["cache_verdict"] == "miss" and warm["cache_verdict"] == "hit"
+    assert any(event["kind"] == "attempt" and event["outcome"] == "accepted" for event in cold["events"])
+    assert any(event["kind"] == "wait" and event["outcome"] == "notified" for event in waiting["events"])
+    assert not any(event["kind"] == "attempt" for event in warm["events"])
+    record("request-trace", complete=len(by_id))
+
+
 def verify_bad_exchange(args, root):
     with contextlib.ExitStack() as stack:
         _, mode, endpoint, head = peer(stack, args.peer, root, 2, int(time.time()))
@@ -476,7 +522,7 @@ def main():
         root = Path(temporary)
         failures = []
         for check in (verify_recovery, verify_disconnect, verify_busy_peer, verify_bad_exchange,
-                      verify_beacon, verify_relay, verify_disk_at_start, verify_disk_at_runtime):
+                      verify_request_trace, verify_beacon, verify_relay, verify_disk_at_start, verify_disk_at_runtime):
             directory = root / check.__name__
             directory.mkdir()
             if check == verify_disk_at_start:

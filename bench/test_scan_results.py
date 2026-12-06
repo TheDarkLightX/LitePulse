@@ -61,6 +61,16 @@ class ResultsScanTests(unittest.TestCase):
         self.assertIn("'broken.gz': expected readable UTF-8 text", result)
         self.assertEqual(len(result), 4)
 
+    def test_request_trace_refuses_even_loopback_addresses(self):
+        trace = self.directory / "request-trace.jsonl"
+        for address in ("192.0.2.6", "127.0.0.1:8545", "[::1]:30303", r"\u0031%32%37.0.0.1"):
+            with self.subTest(address=address):
+                trace.write_text('{"peer":"' + address + '"}\n')
+                self.assertEqual(
+                    list(findings(self.directory)),
+                    ["'request-trace.jsonl': contents contain IP address"],
+                )
+
     def test_cli_exit_status(self):
         command = [sys.executable, "-B", str(Path(__file__).with_name("scan_results.py")), str(self.directory)]
         self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)

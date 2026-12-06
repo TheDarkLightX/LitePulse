@@ -435,6 +435,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Arc<Header>, TrustedRoot<Keccak>), Error> {
         let window = self.window.read().map_err(|_| Error::Unavailable)?;
         let selection = window.resolve_state(selector).map_err(Error::Header)?;
+        crate::request_trace::pin(selection.0.number(), selection.0.hash());
         self.check_latest(selector, &selection.0, window.acceptance())
             .map_err(Error::Header)?;
         Ok(selection)
@@ -443,6 +444,7 @@ impl<'a> Context<'a> {
     fn lookup(self, selector: BlockSelector) -> Result<Arc<Header>, Error> {
         let window = self.window.read().map_err(|_| Error::Unavailable)?;
         let header = window.resolve(selector).map_err(Error::Header)?;
+        crate::request_trace::pin(header.number(), header.hash());
         self.check_latest(selector, &header, window.acceptance())
             .map_err(Error::Header)?;
         Ok(header)
@@ -461,6 +463,7 @@ impl<'a> Context<'a> {
         let mut headers = Vec::new();
         let mut child = Arc::clone(first);
         for _ in 0..count {
+            crate::request_trace::pin(child.number(), child.hash());
             headers.push(Arc::clone(&child));
             let Ok(parent) = window.resolve(BlockSelector::Hash {
                 hash: child.parent_hash(),
@@ -780,9 +783,16 @@ impl History {
         };
         let hash: Digest = decode_hash(hash)?;
         let ctx = require_context(ctx)?;
-        let Some((block, index)) = self.find_transaction(ctx, &hash)? else {
+        let found = self.find_transaction(ctx, &hash)?;
+        crate::request_trace::cache(
+            "transaction_index",
+            if found.is_some() { "hit" } else { "miss" },
+        );
+        let Some((block, index)) = found else {
             return Ok(Value::Null);
         };
+        let header = block.body.header();
+        crate::request_trace::pin(header.number(), header.hash());
         if method == "eth_getTransactionReceipt" {
             let receipts = self.receipts(ctx, &block, deadline()?)?;
             return block.receipt(&receipts, index);
@@ -869,8 +879,10 @@ impl History {
         if let Some((hash, tip)) = self.cache.lock().map_err(|_| Error::Unavailable)?.tip
             && hash == head.hash()
         {
+            crate::request_trace::cache("fee_tip", "hit");
             return Ok(tip);
         }
+        crate::request_trace::cache("fee_tip", "miss");
         let expected = head
             .number()
             .saturating_add(1)
@@ -976,10 +988,12 @@ impl History {
         let evicted = {
             let cache = self.cache.lock().map_err(|_| Error::Unavailable)?;
             if let Some(block) = cache.blocks.get(&key) {
+                crate::request_trace::cache("body", "hit");
                 return Ok(Arc::clone(&block.body));
             }
             cache.bodies_evicted_through.is_some_and(|n| n >= key.0)
         };
+        crate::request_trace::cache("body", if evicted { "evicted" } else { "miss" });
         let requester = ctx.requester;
         if evicted && (requester == Requester::Background || Instant::now() >= deadline) {
             return Err(Error::NotHeld);
@@ -1091,12 +1105,17 @@ impl History {
                 .blocks
                 .get(&key)
                 .filter(|held| Arc::ptr_eq(&held.body, block))
-                .ok_or(Error::NotHeld)?;
+                .ok_or_else(|| {
+                    crate::request_trace::cache("receipts", "evicted");
+                    Error::NotHeld
+                })?;
             if let Some(receipts) = &held.receipts {
+                crate::request_trace::cache("receipts", "hit");
                 return Ok(Arc::clone(receipts));
             }
             cache.receipts_evicted_through.is_some_and(|n| n >= key.0)
         };
+        crate::request_trace::cache("receipts", if evicted { "evicted" } else { "miss" });
         let requester = ctx.requester;
         if requester == Requester::Background && evicted {
             return Err(Error::NotHeld);
