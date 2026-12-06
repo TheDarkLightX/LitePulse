@@ -88,6 +88,18 @@ impl<K: Ord, V> Index<K, V> {
         self.position(key).ok().map(|index| &self.entries[index].1)
     }
 
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.position(key)
+            .ok()
+            .map(|index| &mut self.entries[index].1)
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        self.position(key)
+            .ok()
+            .map(|index| self.entries.remove(index).1)
+    }
+
     fn position(&self, key: &K) -> Result<usize, usize> {
         self.entries.binary_search_by(|(other, _)| other.cmp(key))
     }

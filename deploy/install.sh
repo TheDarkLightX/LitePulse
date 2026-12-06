@@ -1,28 +1,39 @@
 #!/bin/sh
-# Installs LitePulse and a local lighthouse-pulse consensus client as two
-# background services on Linux with systemd, then waits until LitePulse answers
-# a verified balance read.
-#
-#   curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
-#
-# Run as root, the services are system services that start at boot. Run as
-# another user, they are that user's services, which start at login, or at
-# boot once lingering is on (the install turns it on where it is allowed).
-#
-# Options:
-#   --archive FILE   install LitePulse from a release archive already on this
-#                    machine; FILE.sha256 must sit beside it
-#   --lighthouse-archive FILE
-#                    use a lighthouse-pulse portable archive already on this
-#                    machine; it must match the checksum below
-#   --no-wait        return once the services are started
-#   Other options go to `litepulse service install`, for example
-#   --network pulsechain-testnet-v4 or --listen 127.0.0.1:8546.
-#
-# Environment: LITEPULSE_VERSION selects the release to download.
-# LITEPULSE_WAIT=SECONDS bounds the wait for the verified read; without it the
-# installer waits until the read is verified or a service fails, and Ctrl-C
-# ends only the wait.
+# The LitePulse installer. Its usage text comes first, in a function, because
+# under `curl ... | sh` the script is not a file that --help could read.
+usage() {
+  cat << 'EOF'
+Installs LitePulse and a local lighthouse-pulse consensus client as two
+background services on Linux with systemd, then waits until LitePulse answers
+a verified balance read.
+
+  curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh -s -- OPTIONS
+
+Run as root, the services are system services that start at boot. Run as
+another user, they are that user's services, which start at login, or at
+boot once lingering is on (the install turns it on where it is allowed).
+
+Options:
+  -h, --help       print this text and exit, before any check or download
+  --archive FILE   install LitePulse from a release archive already on this
+                   machine; FILE.sha256 must sit beside it
+  --lighthouse-archive FILE
+                   use a lighthouse-pulse portable archive already on this
+                   machine; it must match the checksum in this installer
+  --no-wait        return once the services are started
+  --dry-run        download and check both archives, print the two unit
+                   files the install would write, and exit; nothing is
+                   installed or started
+  Other options go to `litepulse service install`, for example
+  --network pulsechain-testnet-v4 or --listen 127.0.0.1:8546.
+
+Environment: LITEPULSE_VERSION selects the release to download.
+LITEPULSE_WAIT=SECONDS bounds the wait for the verified read; without it the
+installer waits until the read is verified or a service fails, and Ctrl-C
+ends only the wait.
+EOF
+}
 set -eu
 
 LITEPULSE_VERSION=${LITEPULSE_VERSION:-v0.1.0}
@@ -48,6 +59,7 @@ fail() {
 archive=""
 lighthouse_local=""
 wait=yes
+dry_run=no
 # The option whose value comes next, if any.
 want=""
 for arg in "$@"; do
@@ -60,7 +72,10 @@ for arg in "$@"; do
     --archive | --lighthouse-archive) want=$arg ;;
     --archive=*) archive=${arg#--archive=} ;;
     --lighthouse-archive=*) lighthouse_local=${arg#--lighthouse-archive=} ;;
+    -h | --help) usage && exit 0 ;;
     --no-wait) wait=no ;;
+    # `litepulse service install` prints the units and installs nothing.
+    --dry-run) dry_run=yes && set -- "$@" "$arg" ;;
     *) set -- "$@" "$arg" ;;
   esac
 done
@@ -160,6 +175,8 @@ tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse"
 echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
 
 "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@"
+# A dry run installed nothing, so there is nothing to wait for.
+[ "$dry_run" = no ] || exit 0
 
 if [ "$(id -u)" = 0 ]; then
   installed=/usr/local/bin/litepulse

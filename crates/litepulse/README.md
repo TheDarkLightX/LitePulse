@@ -2,7 +2,8 @@
 
 LitePulse is a PulseChain light JSON-RPC client. Give it a trusted Beacon
 REST endpoint and a writable working directory. It discovers execution peers
-and verifies state before serving a wallet.
+and verifies state before serving a wallet. See the repository
+[changelog](../../CHANGELOG.md#010) for 0.1.0 release notes.
 
 ```sh
 cargo build --locked --release -p litepulse
@@ -39,22 +40,26 @@ remain optimistic.
 
 ## Flags
 
-`litepulse --help` prints the same defaults. Byte and connection limits accept
-positive values. The port in a listen address can be zero to let the OS
-choose a free port.
+`litepulse --help` prints the same defaults. Each flag takes its value as the
+next argument, as in `--listen 127.0.0.1:8546`; the form `--listen=...` is
+refused. Byte and connection limits accept positive values. The port in a
+listen address can be zero to let the OS choose a free port. `--http.vhosts`,
+`--http.corsdomain` and `--disk.watch` take comma-separated lists. The disk
+limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
+`1.5TB`; a plain number is bytes.
 
 | Flag | Unit | Default | Reason |
 | --- | --- | --- | --- |
 | `--help, -h` | switch | `off` | Print this reference and exit. |
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
-| `--http.max-connections` | connections | `4` | The measured wallet profile admits a driver, a readiness poll, a control call and a sampler. |
+| `--http.max-connections` | connections | `6` | Match Chromium and Firefox’s normal HTTP connection group, with one additional status-only connection. |
 | `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
 | `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
 | `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
-| `--beacon.max-response-bytes` | bytes | `5242880` | Use the measured Beacon input profile. |
+| `--beacon.max-response-bytes` | bytes | `5242880` | A sizing choice. A longer Beacon response is refused, and no head is taken from it (Limits). |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
 | `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
 | `--no-transaction-relay` | switch | `off` | Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off. |
@@ -63,22 +68,33 @@ choose a free port.
 | `--logs.window` | blocks | `1024` | Match the Go body and receipt window. |
 | `--blocks.window` | blocks | `128` | Match the Go reorganization window. |
 | `--state.window` | blocks | `120` | Match the Go state availability window. |
-| `--headers.cache-bytes` | bytes | `16777216` | Use the measured full-window header and index allowance. |
-| `--history.body-cache-bytes` | bytes | `67108864` | Use the measured full-window checked-body allowance. |
-| `--history.receipt-cache-bytes` | bytes | `67108864` | Round observed full-window packed receipt backing up to the next binary power of two. |
-| `--state.cache-entries` | entries | `15540` | Use the measured state arena profile. |
-| `--state.cache-bytes` | bytes | `16777216` | Use the measured state arena and index allowance. |
-| `--state.code-cache-bytes` | bytes | `1032192` | Use the measured bytecode allowance. |
-| `--exec.read-set-bytes` | bytes | `995456` | Use the measured allowance for completed call read sets. |
+| `--headers.cache-bytes` | bytes | `16777216` | A sizing choice. A header that does not fit is refused; the previous verified chain stays (Limits). |
+| `--history.body-cache-bytes` | bytes | `67108864` | A sizing choice. Newer bodies can evict the oldest held bodies (Limits). |
+| `--history.receipt-cache-bytes` | bytes | `67108864` | A sizing choice. Newer receipts can evict the oldest held receipts (Limits). |
+| `--state.cache-entries` | entries | `15540` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
+| `--state.cache-bytes` | bytes | `16777216` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
+| `--state.code-cache-bytes` | bytes | `1032192` | A sizing choice: 42 contracts of the EIP-170 maximum, 24,576 bytes. Past it, checked code is used but not kept (Limits). |
+| `--exec.read-set-bytes` | bytes | `995456` | A sizing choice. Past it, a completed call's read set is not remembered and is discovered again (Limits). |
 | `--disk.limit` | bytes | `3221225472` | Match the Go RPC data directory allowance. |
 | `--disk.total-limit` | bytes | `8000000000` | Match the Go RPC combined disk allowance. |
 | `--disk.watch` | directory paths | `empty` | Monitor only the execution data directory by default. |
 | `--authrpc.listen` | IP:port | `unset` | The authenticated Engine listener is opt-in. |
 | `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
-| `--authrpc.max-connections` | connections | `4` | Reserve independent slots using the measured HTTP connection profile. |
+| `--authrpc.max-connections` | connections | `4` | Adjust the independent memory and worker bound for overlapping Engine calls. |
 
-The Go RPC port, four block windows, and two disk limits come from
-[`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L97).
+Chromium’s `g_max_sockets_per_group` and Firefox’s
+`network.http.max-persistent-connections-per-server`, checked on 2026-12-05,
+both set the normal direct HTTP connection group to six. The extra public
+status connection serves bodyless `GET` or `HEAD` requests to `/ready`,
+`/api/status`, `/metrics`, and the dashboard, then closes.
+
+The Go RPC port and four block windows come from
+[`pulselite/internal/config/config.go`](../../pulselite/internal/config/config.go#L102),
+and the two disk limits from its
+[RPC-mode defaults](../../pulselite/internal/config/config.go#L44).
+As in the Go service, `--logs.window` is raised to at least `--blocks.window`
+and `--headers.window` to at least `--logs.window`, and the headers window
+must then be at least 300 blocks, since `BLOCKHASH` reads 256 ancestors.
 Rust binds loopback by default. The public listener applies three access
 rules, in go-ethereum's order (`node/rpcstack.go`):
 
@@ -100,7 +116,8 @@ rules, in go-ethereum's order (`node/rpcstack.go`):
    `401 Unauthorized`.
 
 A nonloopback `--listen` address exposes the listener to the network, so the
-service refuses to start with one unless `--http.jwtsecret` is set. The
+service refuses to start with one unless `--http.jwtsecret` or
+`--http.unauthenticated` is set. The
 container image listens on all of its own interfaces and passes
 `--http.unauthenticated`; publish its port on loopback only, as
 [`docker-compose.litepulse.yml`](../../deploy/docker-compose.litepulse.yml)
@@ -108,8 +125,8 @@ does. Wallets cannot send a token. To use a wallet on another machine, keep
 LitePulse on loopback and forward the port over SSH
 (`ssh -N -L 8545:127.0.0.1:8545 HOST`).
 
-The measured wallet profile sizes the HTTP connection registry. Engine
-connections use a separate registry. For the Engine API, set both
+`--http.max-connections` sizes the public listener's connection registry
+(see [Limits](#limits)). Engine connections use a separate registry. For the Engine API, set both
 `--authrpc.listen` and `--authrpc.jwtsecret`. The JWT secret file contains a
 32-byte hexadecimal JWT key shared with the consensus client. Engine requests
 require an HS256 bearer token.
@@ -122,6 +139,35 @@ configured peers come first, followed by remembered hints and discovery.
 `LITEPULSE_DIAL_JOURNAL` can name an existing shared attempt journal. The first
 line of a journal is a positive decimal limit padded to 20 digits. Each `+`
 after the newline reserves an attempt before the socket is opened.
+
+## Limits
+
+The public RPC connection default follows the browser connection group
+described above. The other connection and memory defaults are sizing choices.
+Each cap can be changed with its flag. At the cap the service closes the
+connection, refuses the request, evicts held data, or uses a freshly checked
+value without keeping it.
+The constants and these reasons are in [`settings.rs`](src/settings.rs).
+`/api/status` reports each store's charge and cap under `retainedMemory`,
+and their sum as `ceilingBytes`.
+
+| Limit | Flag | Default | Reaching it | Test that reaches it |
+| --- | --- | --- | --- | --- |
+| Public connections | `--http.max-connections` | 6 RPC connections and 1 status connection | The additional slot serves a status request while all RPC connections are waiting. | `runtime.rs` `default_rpc_load_leaves_status_responsive` |
+| Engine connections | `--authrpc.max-connections` | 4 connections | Connections above the independent Engine cap are closed. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
+| Beacon response | `--beacon.max-response-bytes` | 5 MiB | A longer Beacon response, or event line, is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
+| Header cache | `--headers.cache-bytes` | 16 MiB | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
+| Body cache | `--history.body-cache-bytes` | 64 MiB | A newer body evicts the oldest held bodies until it fits. A reader keeps its charge after eviction until it releases the body. | `per_head.rs` `newest_body_evicts_the_lowest_block` |
+| Receipt cache | `--history.receipt-cache-bytes` | 64 MiB | The same admission and charge rules apply to receipts. | `per_head.rs` `newest_receipts_evict_the_lowest_block_and_fee_history_answers_at_head` |
+| State values | `--state.cache-entries` | 15,540 entries | A checked account or storage value is served but not kept, so the next read fetches and checks it again. | `read/store.rs` `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot` |
+| State bytes | `--state.cache-bytes` | 16 MiB | As for entries. | `read/store.rs` `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry` |
+| Code cache | `--state.code-cache-bytes` | 1,032,192 bytes, 42 times the EIP-170 maximum contract size of 24,576 bytes | Checked bytecode is used but not kept. | `read/store.rs` `code_retention_charges_spare_capacity_and_preserves_exact_fit` |
+| Remembered read sets | `--exec.read-set-bytes` | 995,456 bytes | A completed call's read set is not remembered, and the next call with the same input discovers its reads again. | `discover.rs` `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint` |
+
+Each test sets a small cap and drives the store or listener to it. The
+other limits in the flag table come from the Go service: its four block
+windows, its two disk limits and its 300-block floor for the headers
+window, which leaves room for the 256 ancestors `BLOCKHASH` reads.
 
 ## Networks
 
@@ -172,7 +218,7 @@ admitted peers so one can replace a failed peer.
 The signed policy prioritizes signed compatible fork records that advertise
 SNAP. It widens at discovery exhaustion or after the SNAP response interval
 without an eligible preferred candidate. The fork policy uses the Go
-[static fork filter](../../pulselite/internal/p2pnet/node.go#L288).
+[static fork filter](../../pulselite/internal/p2pnet/node.go#L291).
 Session Status is checked again against the active head.
 The default adaptive policy reduces the number of new attempts when a peer is
 held. Set `LITEPULSE_PEER_POLICY=signed` to retain the fixed fan-out.
@@ -183,12 +229,82 @@ are the default 50 peer capacity, the outbound ratio of three, and the
 [dial history and inbound throttle](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/server.go#L45).
 
 A discovery pass caps its identities and queries at the Go discovery table's
-bucket capacity. It uses the Go refresh interval as its deadline. The manager
+capacity: 17 buckets of 16 nodes, 272 in all. It uses the Go refresh interval as its deadline. The manager
 pauses discovery when it holds enough serving peers. The peer book keeps the
 most recent 16 admissions and ignores entries older than the Go discovery seed
 age. It writes the book to `p2p/verified-peers.txt` under the data directory.
 The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 [Go table limits](../../pulselite/vendor/github.com/ethereum/go-ethereum/p2p/discover/table.go#L42) · [Go peer book](../../pulselite/internal/p2pnet/goodpeers.go)
+
+## JSON-RPC methods
+
+The public listener answers the methods below, and any other method gets
+`-32601`. The Engine listener answers them too, besides its `engine_` methods.
+
+| Methods | Answer |
+| --- | --- |
+| `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | Verified state at a block within `--state.window` of the head. |
+| `eth_call`, `eth_estimateGas` | Executed locally on verified state. |
+| `eth_sendRawTransaction` | Checked, then sent to peers (see [Transaction submission](#transaction-submission)). |
+| `eth_getBlockByNumber`, `eth_getBlockByHash` | Checked headers within `--headers.window`, with bodies within `--logs.window`. |
+| `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getBlockReceipts` | Checked bodies and receipts within `--logs.window`. |
+| `eth_getLogs` | Checked receipts within `--logs.window`. A query that matches more than 10,000 logs is refused with `query returned more than 10000 results` (`-32000`), the Go service's cap. |
+| `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` | Computed from checked recent blocks. |
+| `eth_chainId`, `net_version`, `eth_blockNumber`, `eth_syncing`, `net_peerCount`, `net_listening`, `web3_clientVersion`, `web3_sha3` | The network's identity, the verified head, the peer count, and local facts. |
+| `eth_accounts`, `eth_mining`, `eth_hashrate` | Constants `[]`, `false` and `0x0`. |
+| `eth_getUncleCountByBlockHash`, `eth_getUncleCountByBlockNumber` | `0x0` for a resolved header. Missing or unlinked blocks follow the rules below. |
+
+`net_peerCount` is the number of
+open `eth` peer sessions; the Go service always answers `0x0`. `net_listening`
+is `false`, since the service only dials out; the Go service listens on its
+devp2p port and answers `true`.
+
+## Block reads
+
+- **A block read without full transactions.** `eth_getBlockByNumber` and
+  `eth_getBlockByHash` with `false` can try a peer whose slot is already free.
+  If the service has yet to hold the body and cannot fetch it, it can return
+  the header fields and an empty `uncles`. That response omits
+  `transactions`, `size` and `withdrawals`. The Go service answers the same way for a body it
+  lacks: its `GetBlockByNumber` fetches a body only for full transactions
+  ([eth.go line 514](../../pulselite/internal/rpcapi/eth.go#L514)), and
+  `marshalBlock` returns the header's fields for a missing body
+  ([marshal.go lines 54 to 59](../../pulselite/internal/rpcapi/marshal.go#L54)).
+  With `true`, or when the block's body was evicted, the read waits for the
+  body and refuses with `-32000` when it cannot supply it.
+- **Block numbers.** The service keeps the latest `--headers.window` headers
+  (8,192 by default). A number above the head, or below those headers,
+  answers null. When the head jumps ahead, its header exchange also requests
+  the skipped headers, up to the header batch limit. An empty or short reply
+  falls back to fetching the new head alone. Background backfill handles the
+  remaining gap. A number inside the window that is not linked to the head yet is refused with `-32000`
+  `block not linked to the head yet: older headers are still being fetched`,
+  because a block may exist there. The same refusal applies to every method
+  that takes a block number (blocks, transaction and uncle counts, a
+  transaction by block and index, receipts, logs, state reads and calls). A
+  block named by its hash answers if the service holds its header, linked or
+  not, and an unknown hash answers null.
+- **Transactions by hash.** `eth_getTransactionByHash` and
+  `eth_getTransactionReceipt` search the bodies the service holds from the
+  latest `--logs.window` blocks. A transaction not found there answers null,
+  as in the Go service, which answers null for a transaction it has not
+  indexed from a body it holds
+  ([eth.go lines 627 to 630](../../pulselite/internal/rpcapi/eth.go#L627)).
+  It is found once its block is linked and its body fetched. If a body was
+  evicted and the transaction could be in it, a lookup that finds no match
+  refuses with `recent block data is not held`.
+- **Uncle counts.** `eth_getUncleCountByBlockNumber` and
+  `eth_getUncleCountByBlockHash` answer `0x0` for a block the service holds,
+  since a proof-of-stake block has no uncles (EIP-3675). They follow the
+  rules above: null above the head, below the window or for an unknown
+  hash, and the refusal for a number not linked yet.
+- **Differences from the Go service.**
+  - The Go service answers `0x0` for the uncle count of any block number or
+    hash, including a block that does not exist
+    ([eth.go lines 594 to 609](../../pulselite/internal/rpcapi/eth.go#L594)).
+  - The Go service answers null for a number it has not linked to the head
+    ([chain.go lines 189 to 196](../../pulselite/internal/chain/chain.go#L189)),
+    where LitePulse refuses as above.
 
 ## Transaction submission
 
@@ -205,30 +321,33 @@ returns it. Admission and relay share the 25-second chain RPC budget.
 | Order | Refusal | Message |
 | --- | --- | --- |
 | 1 | Parameters are not one `0x` byte string (`-32602`) | `expected one 0x-prefixed transaction byte string` |
-| 2 | The bytes are not one canonical transaction | the decoder's reason |
-| 3 | A protected transaction names another chain | `invalid chain id N (want 369)` |
-| 4 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
-| 5 | The signature does not recover a sender | the signature's reason |
-| 6 | The head has no authenticated state root | `verified state root unavailable` |
-| 7 | The service runs without chain data | `verified state reader unavailable` |
-| 8 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
-| 9 | The verified account is for another root | `verified sender state is for a different root` |
-| 10 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
-| 11 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
-| 12 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
-| 13 | No peer session is open | `no p2p peers to broadcast to` |
-| 14 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
-| 15 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
-| 16 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
-| 17 | The service is shutting down | `peer pool closed` |
-| 18 | The peer pool's state cannot be read | `peer pool state unavailable` |
-| 19 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
+| 2 | Memory for the decoded bytes cannot be reserved | `transaction input allocation failed` |
+| 3 | The bytes are not one canonical transaction | the decoder's reason |
+| 4 | A protected transaction names another chain | `invalid chain id N (want 369)` |
+| 5 | No usable verified head | the head's reason, such as `no head yet: waiting for the consensus client` |
+| 6 | The signature does not recover a sender | the signature's reason |
+| 7 | The head has no authenticated state root | `verified state root unavailable` |
+| 8 | The state reader is missing (only in library use: without `--beacon`, the program refuses at row 5) | `verified state reader unavailable` |
+| 9 | The sender's account cannot be read and verified | `verified sender state unavailable: ...` |
+| 10 | The verified account is for another root | `verified sender state is for a different root` |
+| 11 | The nonce is below the account's nonce | `nonce too low: next nonce N, tx nonce M` |
+| 12 | The maximum cost exceeds the balance | `insufficient funds for gas * price + value: balance B, tx cost C` |
+| 13 | Relay is off (`--no-transaction-relay`) | `transaction propagation not available` |
+| 14 | No peer session is open | `no p2p peers to broadcast to` |
+| 15 | Every open session is serving another exchange | `every p2p peer is busy; transaction not sent` |
+| 16 | Every write failed; those sessions are retired | `transaction write failed on every p2p peer` |
+| 17 | The budget ended before a complete write | `transaction broadcast deadline elapsed` |
+| 18 | The service is shutting down | `peer pool closed` |
+| 19 | The peer pool's state cannot be read | `peer pool state unavailable` |
+| 20 | The transaction does not fit one ETH message | `transaction does not fit one ETH message: ...` |
 
-Rows 13 to 19 describe one broadcast that completed no write. A stop in rows
-16 to 19 is reported when one ended it; otherwise a failed write is reported
-before a busy session, and a busy session before no session. Rows 1 to 11
-follow the Go service's checks and messages; rows 12 and 13 use its wording.
-The chain ID in row 3 is the selected network's.
+Rows 14 to 20 describe one broadcast that completed no write. A stop in rows
+17 to 20 is reported when one ended it; otherwise a failed write is reported
+before a busy session, and a busy session before no session. Rows 4, 5, 11
+and 12 use the Go service's messages, and rows 13 and 14 its wording. Rows 7
+to 10 are stricter than the Go service: when its state read fails, it skips
+the nonce and balance checks and sends the transaction. The chain ID in row 4
+is the selected network's.
 
 ## Readiness and failure behavior
 
@@ -242,11 +361,18 @@ and `fail`.
 | `consensus` | Beacon is reachable, reports it is synced, and is at most two slots behind. |
 | `head` | The checked execution head is at most 90 seconds old and at most three blocks behind the observed network head. |
 | `peers` | At least one proof-admitted serving session is available. |
-| `state` | The recent WPLS probe succeeded on the current canonical chain and is within six blocks and the configured state window. |
+| `state` | The latest state check succeeded on the current canonical chain and is within six blocks and the configured state window. |
 
-A probe that finds every serving peer answering another request records
-nothing: the last result stands until it is six blocks old. A peer that cannot
-answer ends its session, and the next probe records the failure.
+The state check is the WPLS probe, or a caller's state read (a balance, nonce,
+code or storage read, or a call) that a peer answered and that verified, at a
+block within those limits, whichever finished later. A read served from the
+cache alone does not count, and a failed read changes nothing. A probe that
+finds every serving peer answering another request records nothing: the last
+result stands until it is six blocks old, so readiness holds while callers'
+reads keep verifying. A peer that cannot answer ends its session, and the next
+probe records the failure. The probe does not ask while a check at the
+current head succeeded less than one head poll interval (10 seconds) ago,
+whether that check was its own read or a caller's.
 
 The head limits match [Go readiness](../../pulselite/internal/status/status.go#L34).
 Latest and pending RPC reads check freshness against the timestamp of the
@@ -265,7 +391,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
-| Every serving peer is answering other requests | The state probe keeps its last result, so readiness holds while the peer serves. A read that finds no free peer returns application error `-32000` at once. | Loopback held SNAP replies |
+| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. Waiting reads take freed peers in the order they arrived. A header-only block read can use an available peer without waiting for a slot. A read of an evicted body uses the caller's wait (see [Block reads](#block-reads)). The head follower takes the first freed peer ahead of waiting reads. A jump can use a bounded range exchange and then a single-header retry. The follower's fetch of older headers, the history prefetch and the state probe give way at once while any read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -276,7 +402,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 ## Status
 
 `GET /api/status` includes all readiness fields. It adds the following fields.
-Unavailable observations may be null. Head, finalized, and peer objects are
+Unavailable observations may be null. `head`, `finalized` and `p2p` are
 omitted until they can be reported.
 
 | Field | Meaning |
@@ -288,13 +414,11 @@ omitted until they can be reported.
 | `p2p` | Live `eth` and serving `snap` session counts. |
 | `gas` | `baseFeeGwei` and local `gasPriceGwei` observations. |
 | `consensus` | Beacon `reachable`, `headSlot`, `syncDistance`, `isSyncing`, `isOptimistic`, `peers`, and optional `error`, `downSec` and `stalledSec`. |
-| `stateProbe` | Probe `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
-| `cache` | Verified cache `bytes` and `cap`. |
+| `stateProbe` | Latest state check (see `/ready`) with `block`, `ok`, `at` in Unix seconds, `latencyMs` and `error`. |
 | `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
 | `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
-| `window` | Retained `headers`, `txs`, and earliest `logsFrom` and `stateFrom` block numbers. |
-| `verified` | Reserved fields `proofs`, `proofsFailed`, `headers`, `receipts`, `codes`, and `cacheHitRatio` currently report null. |
+| `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest canonical blocks with a held body (`bodiesFrom`) and held receipts (`receiptsFrom`). A held floor is null when no such block is held. The floors can have holes above them. |
 | `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
 | `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
 
@@ -304,8 +428,10 @@ they leave a live index, and their backing stays charged until it is released.
 
 Header, body and receipt charges include their indexes. The header index
 admits an inclusive canonical window and leaves room for the next checked
-batch. If checked history exceeds its byte allowance, a request can receive
-a capacity error even inside its block window.
+batch. History prefetch starts at the head and stops when older data cannot
+fit. A caller can fetch evicted data again within its deadline.
+When required data cannot be supplied, the service refuses the request.
+A block that cannot fit its cache can produce a capacity error.
 
 The state, code and call read-set limits may cause subsequent requests to
 fetch verified data again. Session and input-buffer charges reserve upper
@@ -318,8 +444,9 @@ Every way the service refuses a request, by layer. A JSON-RPC error's
 `message` gives the particular reason; the [source](src/) has each message
 text beside the condition that produces it.
 
-**Connections.** A connection beyond `--http.max-connections` (or
-`--authrpc.max-connections`) is accepted and closed at once, with no answer.
+**Connections.** The public listener closes a connection that exceeds its
+RPC slots and its status slot. The Engine listener closes a connection
+above `--authrpc.max-connections`.
 
 **HTTP**, on both listeners unless noted:
 
@@ -329,7 +456,7 @@ text beside the condition that produces it.
 | `401 Unauthorized` | `missing token`, `invalid token`, `missing issued-at`, `token is expired`, `stale token`, `future token` or `invalid local clock` | The Engine listener always, and the public listener with `--http.jwtsecret`: the bearer token is absent, badly signed, or its `iat` is more than 60 seconds from the service's clock. |
 | `403 Forbidden` | `invalid host specified` | Public listener: the `Host` names a host outside `--http.vhosts` (see [Flags](#flags)). |
 | `404 Not Found` | empty | A `GET`, `POST` or `OPTIONS` request to a path that is neither `/` nor one of the operations routes. |
-| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside `/ready`, `/api/status`, `/metrics` and `/dashboard`. |
+| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside a status or dashboard route. |
 | `408 Request Timeout` | `request timeout` | The header did not arrive within 10 seconds, or the body within 25 seconds after it. |
 | `413 Request Entity Too Large` | `content length too large (N>5242880)` | The declared body exceeds 5 MiB. A chunked body that grows past it gets the JSON-RPC parse error below instead. |
 | `415 Unsupported Media Type` | `invalid content type, only application/json is supported` | A `POST`, or a `GET` with a body, whose `Content-Type` is not `application/json`, `application/json-rpc` or `application/jsonrequest`. |
@@ -337,6 +464,7 @@ text beside the condition that produces it.
 | `431 Request Header Fields Too Large` | `request headers too large` | The header exceeds 1 MiB. |
 | `500 Internal Server Error` | `request buffer unavailable` | The service could not allocate the request buffer. |
 | `501 Not Implemented` | `unsupported transfer encoding` | A `Transfer-Encoding` other than one `chunked`, or one on HTTP/1.0. |
+| `503 Service Unavailable` | `HTTP RPC connection limit` | The only free slot is reserved for status and the request needs an RPC slot. The service refuses it before reading the request body. |
 | `503 Service Unavailable` | the readiness JSON | `GET /ready` while a check is not passing (see [Readiness](#readiness-and-failure-behavior)). |
 
 **JSON-RPC errors** on the public listener, and for the `eth_`, `net_` and
@@ -348,7 +476,7 @@ text beside the condition that produces it.
 | `-32600` | `invalid request`, `empty batch` or `batch too large` | The message is not a JSON-RPC request, a batch is empty, or a batch has more than 100 requests. |
 | `-32601` | `the method NAME does not exist/is not available` | The method is not served. |
 | `-32602` | `invalid params` and more specific texts | The parameters do not have the method's form. |
-| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `not available in lite node: outside the recent block window`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
+| `-32000` | the reason, for example `no head yet: waiting for the consensus client`, `latest verified head is stale`, `no verified serving peers`, `every serving peer is answering another request`, `no eligible idle peer slots`, `recent block data is not held`, `recent block cache byte limit`, `not available in lite node: outside the recent block window`, `block not linked to the head yet: older headers are still being fetched`, `execution reverted` or a transaction refusal such as a low nonce or insufficient funds | The service cannot give a verified answer now, or the request asks for something outside what it keeps, or a submitted transaction fails its checks. |
 | `-32002` | `request timed out` | A call or gas estimate ran past its 20-second execution budget. |
 | `-32003` | `response too large` | Once a batch's answers exceed 25 MiB, each later request in it gets this error. |
 | `3` | `execution reverted` or `execution reverted: REASON`, with the revert data in `data` | A call or gas estimate reverted with data. |
@@ -360,20 +488,23 @@ text beside the condition that produces it.
 | `-32602` | `Invalid parameters` or `invalid params` | The parameters do not have the method's form. |
 | `-38001` | `Unknown payload` | `engine_getPayloadV1` or `V2`: the service builds no payloads. |
 | `-38003` | `Invalid payload attributes` | Withdrawals in V1 attributes, or a beacon root in V2 attributes. |
-| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for too many bodies. |
+| `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for more than 1024 bodies. |
 | `-38005` | `Unsupported fork` | A V3 method (the service follows Shanghai's rules), or `engine_getPayload` with a payload ID of another version. |
 
 ## Metrics and response telemetry
 
 `GET /metrics` serves Prometheus text on the public listener. It samples
-`pulselite_head_block`, `pulselite_cache_bytes`, `pulselite_disk_bytes`
-with an `execution`, `watched` or `total` component, and
-`pulselite_p2p_peers` and `pulselite_p2p_snap_peers`.
+`pulselite_head_block`, `pulselite_disk_bytes` with an `execution`,
+`watched` or `total` component, and `pulselite_p2p_peers` and
+`pulselite_p2p_snap_peers`.
 
 It also samples `pulselite_rpc_http_requests_total` and the
 `pulselite_rpc_http_seconds` sum and count. Fields without a current
 observation have no sample. Other Go-compatible metric families expose
-HELP and TYPE metadata. The full list comes from
+HELP and TYPE metadata only. Among them, `pulselite_cache_bytes` measures the
+Go service's two-generation cache, which this service does not have. This
+service's memory charges and caps are in `/api/status` under
+`retainedMemory`, one entry per store. The full list comes from
 [`status.rs`](src/status.rs).
 
 Public responses pinned to one block include its hash and number in the

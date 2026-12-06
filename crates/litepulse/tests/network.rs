@@ -1,11 +1,15 @@
-//! The `--network` flag, end to end: the service binary answers identity
-//! methods for the network it was started on.
+//! The service binary end to end, without a consensus endpoint: the
+//! `--network` flag selects the identity it answers with, and it answers
+//! exactly the JSON-RPC methods the README lists.
 
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeSet,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -120,4 +124,104 @@ fn an_unknown_network_is_refused_before_listening() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--network"), "{stderr}");
     assert!(!stderr.contains("listening"), "{stderr}");
+}
+
+// JSON-RPC 2.0 specification, section 5.1: the method does not exist or is
+// not available.
+const METHOD_NOT_FOUND: i64 = -32601;
+
+/// A JSON-RPC method name: a namespace the service could serve, `_`, and at
+/// least one letter.
+fn method_name(text: &str) -> bool {
+    ["eth_", "net_", "web3_", "engine_", "debug_", "txpool_"]
+        .iter()
+        .any(|prefix| {
+            text.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+        })
+}
+
+/// The methods named in the README's "JSON-RPC methods" table.
+fn listed_methods() -> BTreeSet<String> {
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split("\n## JSON-RPC methods\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("README section JSON-RPC methods");
+    section
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+        .filter_map(|line| line.split(" | ").next())
+        .flat_map(|cell| cell.split('`'))
+        .filter(|word| method_name(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every quoted method name in the service's source, so that a method added
+/// to the dispatch is probed whether or not the README lists it.
+fn quoted_methods(directory: &Path, names: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(directory).expect("source directory") {
+        let path = entry.expect("source entry").path();
+        if path.is_dir() {
+            quoted_methods(&path, names);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let text = fs::read_to_string(&path).expect("source file");
+            names.extend(
+                text.split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|word| method_name(word))
+                    .map(str::to_owned),
+            );
+        }
+    }
+}
+
+#[test]
+fn answers_exactly_the_methods_the_readme_lists() {
+    let listed = listed_methods();
+    assert!(listed.contains("eth_sendRawTransaction"), "{listed:?}");
+    let mut probed = listed.clone();
+    quoted_methods(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut probed,
+    );
+    // Methods other services answer, which this one must refuse.
+    probed.extend(
+        [
+            "eth_getProof",
+            "eth_newFilter",
+            "eth_subscribe",
+            "txpool_status",
+        ]
+        .map(str::to_owned),
+    );
+    let (_service, address) = start(&[]);
+    let mut wrong = Vec::new();
+    for method in &probed {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}).to_string();
+        let answer = exchange(address, "POST", "/", &body);
+        let served = answer["error"]["code"] != json!(METHOD_NOT_FOUND);
+        if served != listed.contains(method) {
+            wrong.push(format!(
+                "{method}: listed {}, answer {answer}",
+                listed.contains(method)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn zero_engine_connection_limit_is_refused_before_listening() {
+    let answer = Command::new(env!("CARGO_BIN_EXE_litepulse"))
+        .args(["--authrpc.max-connections", "0"])
+        .output()
+        .unwrap();
+    assert!(!answer.status.success());
+    let error = String::from_utf8(answer.stderr).unwrap();
+    assert!(error.contains("Zero"), "{error}");
 }

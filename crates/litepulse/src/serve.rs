@@ -102,6 +102,7 @@ enum Refusal {
     UnsupportedType,
     UnsupportedMethod,
     ExpectationFailed,
+    ConnectionLimit,
     Timeout,
     Allocation,
 }
@@ -132,6 +133,7 @@ impl Refusal {
             ),
             Self::UnsupportedMethod => ("405 Method Not Allowed", "method not allowed\n"),
             Self::ExpectationFailed => ("417 Expectation Failed", "unsupported expectation\n"),
+            Self::ConnectionLimit => ("503 Service Unavailable", "HTTP RPC connection limit\n"),
             Self::Timeout => ("408 Request Timeout", "request timeout\n"),
             Self::Allocation => ("500 Internal Server Error", "request buffer unavailable\n"),
         };
@@ -246,7 +248,13 @@ pub fn connection(
     connection_with_lifecycle(stream, |_| true, handler)
 }
 
-pub(crate) enum RequestPhase {
+pub(crate) enum RequestPhase<'a> {
+    Headers {
+        method: &'a str,
+        target: &'a str,
+        accepts_html: bool,
+        has_body: bool,
+    },
     Begin,
     Response,
     Idle,
@@ -254,7 +262,7 @@ pub(crate) enum RequestPhase {
 
 pub(crate) fn connection_with_lifecycle(
     stream: TcpStream,
-    lifecycle: impl FnMut(RequestPhase) -> bool,
+    lifecycle: impl FnMut(RequestPhase<'_>) -> bool,
     handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     stream.set_nodelay(true)?;
@@ -277,7 +285,7 @@ fn serve<T: Read + Write>(
     reader: &mut BufReader<T>,
     now: impl Fn() -> Instant,
     mut set_deadlines: impl FnMut(&mut T, Deadlines),
-    mut lifecycle: impl FnMut(RequestPhase) -> bool,
+    mut lifecycle: impl FnMut(RequestPhase<'_>) -> bool,
     mut handler: impl FnMut(Request<'_>) -> Result<Response, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     loop {
@@ -302,6 +310,21 @@ fn serve<T: Read + Write>(
             set_deadlines(reader.get_mut(), reply_deadlines(now())?);
             return refuse(reader.get_mut(), &mut output, error.into(), true);
         }
+        let send_body = head.method != "HEAD";
+        if !lifecycle(RequestPhase::Headers {
+            method: head.method,
+            target: head.target,
+            accepts_html: head.accepts_html,
+            has_body: head.framing != Framing::Fixed(0),
+        }) {
+            set_deadlines(reader.get_mut(), reply_deadlines(now())?);
+            return refuse(
+                reader.get_mut(),
+                &mut output,
+                Refusal::ConnectionLimit.into(),
+                send_body,
+            );
+        }
         // The body and an interim 100 response are bounded too: without a
         // deadline a stalled caller would keep its connection slot.
         let header_read = now();
@@ -310,7 +333,6 @@ fn serve<T: Read + Write>(
             write: Some(deadline_after(header_read, WRITE_DEADLINE)?),
         };
         set_deadlines(reader.get_mut(), body_deadline);
-        let send_body = head.method != "HEAD";
         if head.expect_continue && head.framing != Framing::Fixed(0) {
             reader
                 .get_mut()
@@ -802,6 +824,57 @@ mod tests {
             input: Cursor::new(bytes.to_vec()),
             output: Vec::new(),
         })
+    }
+
+    #[test]
+    fn the_reserved_connection_answers_status_and_closes_before_reuse() {
+        use crate::runtime::status_slot_allows;
+
+        for target in ["/ready", "/api/status", "/metrics", "/dashboard"] {
+            let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut reader = memory_stream(request.repeat(2).as_bytes());
+            serve(
+                &mut reader,
+                Instant::now,
+                |_, _| {},
+                |phase| status_slot_allows(&phase),
+                |request| {
+                    assert_eq!(request.target, target);
+                    Ok(Response::json(b"{}".to_vec()))
+                },
+            )
+            .unwrap();
+            let output = std::str::from_utf8(&reader.get_ref().output).unwrap();
+            assert_eq!(output.matches("HTTP/1.1 200 OK\r\n").count(), 1);
+            assert!(output.contains("Connection: close\r\n"));
+        }
+    }
+
+    #[test]
+    fn the_reserved_connection_refuses_rpc_and_status_bodies_before_reading_them() {
+        use crate::runtime::status_slot_allows;
+
+        for (method, target) in [("POST", "/"), ("GET", "/ready")] {
+            let input = format!(
+                "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+            );
+            let mut reader = memory_stream(input.as_bytes());
+            serve(
+                &mut reader,
+                Instant::now,
+                |_, _| {},
+                |phase| status_slot_allows(&phase),
+                |_| panic!("a request with a body reached the status reserve"),
+            )
+            .unwrap();
+            let output = std::str::from_utf8(&reader.get_ref().output).unwrap();
+            assert!(
+                output.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{output}"
+            );
+            assert!(output.contains("Connection: close\r\n"));
+        }
     }
 
     #[test]
