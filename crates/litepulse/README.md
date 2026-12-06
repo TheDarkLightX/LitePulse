@@ -2,7 +2,8 @@
 
 LitePulse is a PulseChain light JSON-RPC client. Give it a trusted Beacon
 REST endpoint and a writable working directory. It discovers execution peers
-and verifies state before serving a wallet.
+and verifies state before serving a wallet. See the repository
+[changelog](../../CHANGELOG.md#010) for 0.1.0 release notes.
 
 ```sh
 cargo build --locked --release -p litepulse
@@ -250,7 +251,8 @@ The public listener answers the methods below, and any other method gets
 | `eth_getLogs` | Checked receipts within `--logs.window`. A query that matches more than 10,000 logs is refused with `query returned more than 10000 results` (`-32000`), the Go service's cap. |
 | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` | Computed from checked recent blocks. |
 | `eth_chainId`, `net_version`, `eth_blockNumber`, `eth_syncing`, `net_peerCount`, `net_listening`, `web3_clientVersion`, `web3_sha3` | The network's identity, the verified head, the peer count, and local facts. |
-| `eth_accounts`, `eth_mining`, `eth_hashrate`, `eth_getUncleCountByBlockHash`, `eth_getUncleCountByBlockNumber` | Constants: `[]`, `false`, `0x0`, `0x0` and `0x0`. |
+| `eth_accounts`, `eth_mining`, `eth_hashrate` | Constants `[]`, `false` and `0x0`. |
+| `eth_getUncleCountByBlockHash`, `eth_getUncleCountByBlockNumber` | `0x0` for a resolved header. Missing or unlinked blocks follow the rules below. |
 
 `net_peerCount` is the number of
 open `eth` peer sessions; the Go service always answers `0x0`. `net_listening`
@@ -275,8 +277,7 @@ devp2p port and answers `true`.
   answers null. When the head jumps ahead, its header exchange also requests
   the skipped headers, up to the header batch limit. An empty or short reply
   falls back to fetching the new head alone. Background backfill handles the
-  remaining gap. A number inside
-  the window that is not linked to the head yet is refused with `-32000`
+  remaining gap. A number inside the window that is not linked to the head yet is refused with `-32000`
   `block not linked to the head yet: older headers are still being fetched`,
   because a block may exist there. The same refusal applies to every method
   that takes a block number (blocks, transaction and uncle counts, a
@@ -390,7 +391,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 | --- | --- | --- |
 | All serving peers disappear | The readiness peer check clears when terminal sessions retire. A fresh request without a serving peer returns application error `-32000`. The peer manager retries or replaces lost peers without a restart. | Loopback timeout and return fixture |
 | Beacon becomes unreachable | The consensus check reports the outage after a failed poll. The head check ages out at 90 seconds, and a stale `latest` returns `-32000`. Polling continues until Beacon recovers. | Loopback Beacon relay |
-| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. Waiting reads take freed peers in the order they arrived. A block read without full transactions does not wait: when no peer can send the body now, it answers with the header only, as the Go service does for a body it lacks (see [Block reads](#block-reads)). The head follower's fetch of a new head's header waits too, ahead of every waiting read: it takes the first peer freed, so it waits for one exchange in progress at most, then takes its own 4-second header exchange. The follower's fetch of older headers, the history prefetch and the state probe give way at once while any read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
+| Every serving peer is answering other requests | A caller's read (state, a block with its transactions, a transaction in a block, receipts, logs, a call's state, a transaction's sender check) waits for a peer to finish while more than one peer reply timeout (4 seconds for blocks, receipts, account and storage proofs, 5 seconds for code) is left of its 25-second deadline, so an exchange it starts has the peer's full reply time. If none finishes by then, it returns application error `-32000`. Waiting reads take freed peers in the order they arrived. A header-only block read can use an available peer without waiting for a slot. A read of an evicted body uses the caller's wait (see [Block reads](#block-reads)). The head follower takes the first freed peer ahead of waiting reads. A jump can use a bounded range exchange and then a single-header retry. The follower's fetch of older headers, the history prefetch and the state probe give way at once while any read waits. The state check keeps its last result, and callers' reads that verify refresh it, so readiness holds while the peer serves them. | Loopback held SNAP replies |
 | Peer stops mid-exchange | The attempt deadline ends the session. An eligible peer can finish the operation, or it returns an application error within the 25-second chain RPC budget. | Loopback SNAP stall |
 | Peer returns invalid state | Admission refuses an invalid probe. A later verification failure retires the session and the caller gets a verified retry or an application error. | Loopback changed account proof |
 | Process restarts | The verified peer book supplies dial hints for public peers. A fresh proof is required on the new connection. | Peer-book fixtures and startup comparison |
@@ -401,7 +402,7 @@ that goes silent is checked by request deadlines and the periodic state probe.
 ## Status
 
 `GET /api/status` includes all readiness fields. It adds the following fields.
-Unavailable observations may be null. Head, finalized, and peer objects are
+Unavailable observations may be null. `head`, `finalized` and `p2p` are
 omitted until they can be reported.
 
 | Field | Meaning |
@@ -455,7 +456,7 @@ above `--authrpc.max-connections`.
 | `401 Unauthorized` | `missing token`, `invalid token`, `missing issued-at`, `token is expired`, `stale token`, `future token` or `invalid local clock` | The Engine listener always, and the public listener with `--http.jwtsecret`: the bearer token is absent, badly signed, or its `iat` is more than 60 seconds from the service's clock. |
 | `403 Forbidden` | `invalid host specified` | Public listener: the `Host` names a host outside `--http.vhosts` (see [Flags](#flags)). |
 | `404 Not Found` | empty | A `GET`, `POST` or `OPTIONS` request to a path that is neither `/` nor one of the operations routes. |
-| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside `/ready`, `/api/status`, `/metrics` and `/dashboard`. |
+| `405 Method Not Allowed` | `method not allowed` | A method other than `GET`, `HEAD`, `POST` or `OPTIONS`, or `HEAD` outside a status or dashboard route. |
 | `408 Request Timeout` | `request timeout` | The header did not arrive within 10 seconds, or the body within 25 seconds after it. |
 | `413 Request Entity Too Large` | `content length too large (N>5242880)` | The declared body exceeds 5 MiB. A chunked body that grows past it gets the JSON-RPC parse error below instead. |
 | `415 Unsupported Media Type` | `invalid content type, only application/json is supported` | A `POST`, or a `GET` with a body, whose `Content-Type` is not `application/json`, `application/json-rpc` or `application/jsonrequest`. |

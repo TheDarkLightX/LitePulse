@@ -26,10 +26,10 @@ it.**
 
 Two things live in this repository:
 
-1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with request tracing
-   and a fixed-peer profile added for measurements (both off unless enabled) and additional tests. To run it, see
+1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with updated
+   dependencies, additional tests, and an optional tracing and fixed-peer measurement profile. To run it, see
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
-2. **A Rust implementation in `crates/` is in testing before its first release.** The aim is the same
+2. **LitePulse 0.1.0 is the Rust service in `crates/`.** See the [changelog](CHANGELOG.md#010). The aim is the same
    service, with the same answers and the same verification, in a much smaller and faster program, measured
    against the Go service on one machine with the same peers. **Measured on 4 December 2026, it was faster in
    10 of 23 request types, up to 12×, with identical answers;** see [Speed](#speed).
@@ -37,7 +37,8 @@ Two things live in this repository:
    from data it has checked: balances, nonces, storage, code, contract calls and gas estimates at recent
    blocks, and block, transaction, receipt, log and fee queries. It checks a transaction you submit against the
    sender's verified account and then sends it to its peers, as the Go service does
-   (`--no-transaction-relay` turns sending off). What is here so far:
+   (`--no-transaction-relay` turns sending off). The [service reference](crates/litepulse/README.md) lists
+   its methods, flags, status fields and refusals.
 
 | Crate | What it is |
 |---|---|
