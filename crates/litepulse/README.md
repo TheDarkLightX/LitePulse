@@ -151,6 +151,10 @@ The constants and these reasons are in [`settings.rs`](src/settings.rs).
 `/api/status` reports each store's charge and cap under `retainedMemory`,
 and their sum as `ceilingBytes`.
 
+The [offline measurements](../../bench/LIMITS.md) record the charged backing
+for a verified block window, state witness and call trace replay, along with
+the connection and Beacon boundaries.
+
 | Limit | Flag | Default | Reaching it | Test that reaches it |
 | --- | --- | --- | --- | --- |
 | Public connections | `--http.max-connections` | 6 RPC connections and 1 status connection | The additional slot serves a status request while all RPC connections are waiting. | `runtime.rs` `default_rpc_load_leaves_status_responsive` |

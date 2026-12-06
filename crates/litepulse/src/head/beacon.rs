@@ -743,6 +743,58 @@ mod tests {
     const FIXTURE_BYTES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
     #[test]
+    #[ignore = "offline accounting run at the configured Beacon byte cap"]
+    fn measure_offline_limits_beacon() {
+        let limit: usize = std::env::var("LP_LIMITS_BEACON_BYTES")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let fixture = envelope(serde_json::json!({"execution_payload_header": payload()}));
+        let head = parse_claim(&fixture).unwrap();
+        for length in [limit, limit + 1] {
+            let mut http =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
+            let header_bytes = http.len();
+            http.extend_from_slice(&fixture);
+            http.resize(header_bytes + length, b' ');
+            let contents = parse_response(http.as_slice(), limit)
+                .unwrap()
+                .body
+                .read_bounded(limit);
+            if length == limit {
+                assert_eq!(parse_claim(&contents.unwrap()).unwrap(), head);
+            } else {
+                assert!(matches!(contents, Err(BeaconError::ResponseTooLarge)));
+            }
+
+            let mut http = b"HTTP/1.1 200 OK\r\nX-Padding: ".to_vec();
+            http.resize(length - b"\r\n\r\n".len(), b' ');
+            http.extend_from_slice(b"\r\n\r\n");
+            let response = parse_response(http.as_slice(), limit);
+            if length == limit {
+                assert!(response.is_ok());
+            } else {
+                assert!(matches!(response, Err(BeaconError::ResponseTooLarge)));
+            }
+
+            let mut frame = b"event: head\ndata: ".to_vec();
+            frame.resize(length - b"\n\n".len(), b' ');
+            frame.extend_from_slice(b"\n\n");
+            let result = EventParser::default().next_head(&mut frame.as_slice(), limit);
+            if length == limit {
+                assert!(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+            }
+        }
+        println!(
+            "beacon fixture_bytes={} accepted_bytes={limit} first_refused_bytes={} (HTTP framing, response body, SSE event)",
+            fixture.len(),
+            limit + 1
+        );
+    }
+
+    #[test]
     fn parses_only_http_authorities() {
         for (url, host, port) in [
             ("http://127.0.0.1:3500/", "127.0.0.1", 3500),

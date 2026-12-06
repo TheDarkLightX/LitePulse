@@ -29,6 +29,9 @@ const STATUS_CONNECTIONS: usize = 1;
 // The normal direct HTTP connection group has six slots in Chromium's
 // net/socket/client_socket_pool_manager.cc and Firefox's modules/libpref/init/all.js.
 // Both sources checked 2026-12-05.
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 56 bytes of registry and a 28,728-byte total ceiling.
+// cargo test --locked --workspace --lib measure_offline_limits_connections -- --ignored --nocapture
+// Environment: bench/LIMITS.md.
 pub const DEFAULT_HTTP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
 
 // After an accept or connection-registration error, such as running out of
@@ -554,6 +557,50 @@ mod tests {
 
     fn listener() -> TcpListener {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "offline accounting run for each connection registry"]
+    fn measure_offline_limits_connections() {
+        let engine = std::env::var("LP_LIMITS_ENGINE_CONNECTIONS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let configurations = [
+            ("public", DEFAULT_HTTP_CONNECTIONS, true),
+            ("engine", engine, false),
+        ];
+        for (kind, cap, reserved_status) in configurations {
+            let connections = Connections::bounded(cap, reserved_status).unwrap();
+            let shutdown = Shutdown {
+                shared: Arc::new(Shared {
+                    address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    state: Mutex::new(State {
+                        connections,
+                        ..State::default()
+                    }),
+                    changed: Condvar::new(),
+                }),
+            };
+            let usage = shutdown.http_retention().unwrap();
+            assert_eq!(
+                usage.connection_cap,
+                cap.get()
+                    + if reserved_status {
+                        STATUS_CONNECTIONS
+                    } else {
+                        0
+                    }
+            );
+            assert_eq!(usage.connections, 0);
+            println!(
+                "{kind} slots={} registry_bytes={} read_buffer_per_connection={} ceiling_bytes={}",
+                usage.connection_cap,
+                usage.registry_bytes,
+                usage.read_buffer_bytes_per_connection,
+                usage.cap
+            );
+        }
     }
 
     #[test]

@@ -307,6 +307,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the recorded call traces named in bench/LIMITS.md"]
+    fn measure_offline_limits_read_sets() {
+        use std::{
+            fs::File,
+            io::{BufRead, BufReader},
+        };
+
+        use serde_json::Value;
+
+        let input = File::open(std::env::var_os("LP_LIMITS_READS").unwrap()).unwrap();
+        let cap = std::env::var("LP_LIMITS_READ_SET_BYTES")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let discovery = Discovery::new(cap, DEFAULT_MAX_ROUNDS).unwrap();
+        let mut records = 0;
+        let mut complete = 0;
+        let mut calls = BTreeSet::new();
+        let mut max_keys = 0;
+        let mut peak = 0;
+        let mut empty = 0;
+        let mut oversized = 0;
+        for line in BufReader::new(input).lines() {
+            let trace: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            records += 1;
+            let node = &trace["node"];
+            let status = trace["status"].as_str();
+            if !matches!(status, Some("success" | "revert"))
+                || trace["within_service_rounds"].as_bool() != Some(true)
+                || trace["status"] != node["status"]
+                || trace.get("output").is_none_or(Value::is_null)
+                || trace["output"] != node["output"]
+            {
+                continue;
+            }
+            let keys: BTreeSet<_> = trace["reads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|read| fixture_read_key(read.as_str().unwrap()))
+                .collect();
+            let id = fixture_fixed_hex(trace["hash"].as_str().unwrap());
+            calls.insert(id);
+            complete += 1;
+            max_keys = max_keys.max(keys.len());
+            if keys.is_empty() {
+                empty += 1;
+            } else if entry_bytes(keys.len()).unwrap() > cap.get() {
+                oversized += 1;
+            }
+            discovery.remember(id, keys);
+            peak = peak.max(discovery.cache_usage().unwrap().bytes);
+        }
+        assert!(complete > 0 && max_keys > 0);
+        assert!(peak <= cap.get());
+        println!(
+            "reads records={records} complete={complete} distinct_transactions={} empty={empty} oversized={oversized} peak_keys={max_keys} max_single_set_bytes={} peak_cache_bytes={peak} cap={cap}",
+            calls.len(),
+            entry_bytes(max_keys).unwrap()
+        );
+    }
+
+    fn fixture_fixed_hex<const N: usize>(value: &str) -> [u8; N] {
+        let mut bytes = [0; N];
+        hex::decode_to_slice(value.strip_prefix("0x").unwrap(), &mut bytes).unwrap();
+        bytes
+    }
+
+    fn fixture_read_key(read: &str) -> ReadKey {
+        let (kind, key) = read.split_once(':').unwrap();
+        match kind {
+            "account" => ReadKey::Account(fixture_fixed_hex(key)),
+            "code" => ReadKey::Code(fixture_fixed_hex(key)),
+            "storage" => {
+                let (address, slot) = key.split_once(':').unwrap();
+                ReadKey::Storage(
+                    fixture_fixed_hex(address),
+                    litepulse_verify::state::parse_storage_key(slot).unwrap(),
+                )
+            }
+            "block_hash" => ReadKey::BlockHash(key.parse().unwrap()),
+            _ => panic!("unknown recorded read kind {kind}"),
+        }
+    }
+
+    #[test]
     fn discovers_grouped_misses_and_reuses_only_the_completed_path() {
         let discovery = discovery(entry_bytes(2).unwrap());
         let mut initial = Fixture {

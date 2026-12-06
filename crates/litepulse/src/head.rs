@@ -236,6 +236,18 @@ pub(crate) fn fixture_authority() -> std::sync::MutexGuard<'static, Option<HeadA
     authority
 }
 
+// A recorded consensus claim is bound to its checked header metadata.
+#[cfg(test)]
+pub(crate) fn fixture_recorded_claim(hash: Digest, number: u64, wire: &[u8]) -> HeadClaim {
+    let header = Header::check(wire, hash, number).unwrap();
+    HeadClaim {
+        hash,
+        number,
+        timestamp: header.timestamp,
+        state_root: header.state_root,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn fixture_header(hash: Digest, wire: &[u8]) -> Result<Arc<Header>, HeaderError> {
     let nomination = Arc::new(fixture_authority().as_mut().unwrap().authenticate(hash));

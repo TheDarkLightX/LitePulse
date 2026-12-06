@@ -438,6 +438,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline accounting run for the recorded mainnet execution witness"]
+    fn measure_offline_limits_state() {
+        use litepulse_verify::state::parse_storage_key;
+        use serde_json::Value;
+
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../../../pulselite/testdata/mainnet_block.json"
+        ))
+        .unwrap();
+        let parent = &capture["parent"];
+        let root_bytes = fixture_bytes(parent["stateRoot"].as_str().unwrap());
+        let (_, root) = crate::head::fixture_state_root(root_bytes.try_into().unwrap());
+        let height = u64::from_str_radix(
+            parent["number"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("0x")
+                .unwrap(),
+            16,
+        )
+        .unwrap();
+        let prefix = format!("{height}:");
+        let witness = &capture["witness"];
+        let accounts = witness["accounts"].as_object().unwrap();
+        let slots = witness["slots"].as_object().unwrap();
+        let codes = witness["codes"].as_object().unwrap();
+        let cap = NonZeroUsize::MAX;
+        let mut store = Store::with_caps(cap, Some(cap), Some(cap));
+        store.new_head(root.digest());
+        let mut max_code = 0;
+        for (key, captured) in accounts {
+            let address: Address = fixture_bytes(key.strip_prefix(&prefix).unwrap())
+                .try_into()
+                .unwrap();
+            let nodes = fixture_proof(&captured["accountProof"]);
+            let nodes: Vec<_> = nodes.iter().map(Vec::as_slice).collect();
+            let account = Arc::new(root.verify_account(&address, &nodes).unwrap());
+            if let Some(code) = codes.get(key) {
+                let code = fixture_bytes(code.as_str().unwrap());
+                max_code = max_code.max(code.len());
+                store.retain_code(CheckedCode::verify(&root, &account, &code).unwrap());
+            }
+            store.admit_account(address, account).unwrap();
+        }
+        for (key, captured) in slots {
+            let (address, slot) = key.strip_prefix(&prefix).unwrap().split_once(':').unwrap();
+            let address: Address = fixture_bytes(address).try_into().unwrap();
+            let slot = parse_storage_key(slot).unwrap();
+            let nodes = fixture_proof(&captured["proof"]);
+            let nodes: Vec<_> = nodes.iter().map(Vec::as_slice).collect();
+            let account = store.account(root.digest(), address).unwrap();
+            let value = root.verify_storage(&account, &slot, &nodes).unwrap();
+            store.admit_storage(address, slot, Arc::new(value)).unwrap();
+        }
+        assert_eq!(store.arena.entries, accounts.len() + slots.len());
+        let code_entries = store.code.as_ref().unwrap().values.len();
+        let usage = store.usage();
+        println!(
+            "state root_height={height} accounts={} slots={} entries={} state_bytes={} code_records={} code_entries={code_entries} code_bytes={} max_bytecode={max_code}",
+            accounts.len(),
+            slots.len(),
+            store.arena.entries,
+            usage.arena.bytes,
+            codes.len(),
+            usage.code.unwrap().bytes
+        );
+    }
+
+    fn fixture_bytes(hex: &str) -> Vec<u8> {
+        hex::decode(hex.strip_prefix("0x").unwrap()).unwrap()
+    }
+
+    fn fixture_proof(nodes: &serde_json::Value) -> Vec<Vec<u8>> {
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| fixture_bytes(node.as_str().unwrap()))
+            .collect()
+    }
+
+    #[test]
     fn code_retention_charges_spare_capacity_and_preserves_exact_fit() {
         let mut payload = Vec::with_capacity(16);
         payload.push(0x60_u8);

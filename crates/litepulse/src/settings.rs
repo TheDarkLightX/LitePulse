@@ -19,25 +19,46 @@ pub(super) const DATADIR: &str = "litepulse-data";
 // its backing and indexes. The limits are adjustable and fail closed.
 pub(super) const HTTP_CONNECTIONS: NonZeroUsize = litepulse::runtime::DEFAULT_HTTP_CONNECTIONS;
 // An adjustable starting point for bounding the Engine listener's buffers and workers.
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 32 bytes of registry and a 16,416-byte total ceiling.
+// cargo test --locked --workspace --lib measure_offline_limits_connections -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const AUTH_CONNECTIONS: NonZeroUsize = nonzero(4);
 /// `--beacon.max-response-bytes`: a longer Beacon response is refused and no
 /// head is taken from it (head/beacon.rs,
 /// `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 5,242,880 bytes accepted, 5,242,881 refused.
+// cargo test --locked --workspace --lib measure_offline_limits_beacon -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const BEACON_BYTES: NonZeroUsize = nonzero(5 << 20);
 /// `--headers.cache-bytes`: a header that does not fit is refused and the
 /// previous verified chain stays (head.rs,
 /// `head_and_backfill_refusal_keep_the_previous_chain`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 1,500,788 charged bytes for the recorded window.
+// cargo test --locked --workspace --lib measure_offline_limits_history -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const HEADER_BYTES: NonZeroUsize = nonzero(16 << 20);
 /// `--history.body-cache-bytes` bounds the bodies retained after oldest-first eviction.
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 37,167,709 charged bytes with a 345,544-byte per-block peak.
+// cargo test --locked --workspace --lib measure_offline_limits_history -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const BODY_BYTES: NonZeroUsize = nonzero(64 << 20);
 /// `--history.receipt-cache-bytes` bounds the receipts retained after oldest-first eviction.
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 44,459,972 charged bytes with a 327,990-byte per-block peak.
+// cargo test --locked --workspace --lib measure_offline_limits_history -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const RECEIPT_BYTES: NonZeroUsize = nonzero(64 << 20);
 /// `--state.cache-entries`: past it, a checked account or storage value is
 /// served but not kept (read/store.rs,
 /// `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 1,732 checked account and slot entries in one snapshot.
+// cargo test --locked --workspace --lib measure_offline_limits_state -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const STATE_ENTRIES: NonZeroUsize = nonzero(15_540);
 /// `--state.cache-bytes`: as for entries (read/store.rs,
 /// `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 293,208 charged bytes for the recorded snapshot.
+// cargo test --locked --workspace --lib measure_offline_limits_state -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const STATE_BYTES: NonZeroUsize = nonzero(16 << 20);
 /// The largest contract code EIP-170 allows, in bytes.
 const EIP170_MAX_CODE_BYTES: usize = 0x6000;
@@ -45,11 +66,17 @@ const EIP170_MAX_CODE_BYTES: usize = 0x6000;
 /// the charges for their indexes. Past it, checked bytecode is used but not
 /// kept (read/store.rs,
 /// `code_retention_charges_spare_capacity_and_preserves_exact_fit`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 378,861 charged bytes for 39 distinct codes.
+// cargo test --locked --workspace --lib measure_offline_limits_state -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const CODE_BYTES: NonZeroUsize = nonzero(42 * EIP170_MAX_CODE_BYTES);
 /// `--exec.read-set-bytes`: past it, a completed call's read set is not
 /// remembered, and the next call with the same input discovers its reads
 /// again (discover.rs,
 /// `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint`).
+// Offline on x86-64 Threadripper 1950X, 2026-12-06: 994,136 charged bytes at the recorded high water mark.
+// cargo test --locked --workspace --lib measure_offline_limits_read_sets -- --ignored --nocapture
+// Fixture and environment: bench/LIMITS.md.
 pub(super) const READ_SET_BYTES: NonZeroUsize = nonzero(995_456);
 
 const fn nonzero(value: usize) -> NonZeroUsize {

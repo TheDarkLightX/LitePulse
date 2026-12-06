@@ -1528,6 +1528,90 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the recorded block window named in bench/LIMITS.md"]
+    fn measure_offline_limits_history() {
+        use std::{
+            fs::File,
+            io::{BufRead, BufReader},
+        };
+
+        use crate::head::{WindowConfig, fixture_authority, fixture_recorded_claim};
+        use litepulse_wire::session::EthVersion;
+
+        let capture = File::open(std::env::var_os("LP_LIMITS_HISTORY").unwrap()).unwrap();
+        let mut authority = fixture_authority();
+        let mut window =
+            HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap())
+                .unwrap()
+                .with_byte_cap(NonZeroUsize::MAX)
+                .unwrap();
+        let header_index = window.retention_usage().unwrap().bytes;
+        let history = History::with_byte_caps(NonZeroUsize::MAX, NonZeroUsize::MAX);
+        let mut previous = None;
+        let mut first = None;
+        let mut count = 0;
+        let mut body_peak = 0;
+        let mut receipt_peak = 0;
+        for line in BufReader::new(capture).lines() {
+            let entry: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let bytes = |key: &str| {
+                hex::decode(entry[key].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
+            };
+            let number = entry["number"].as_u64().unwrap();
+            first.get_or_insert(number);
+            let hash = bytes("hash").try_into().unwrap();
+            let wire = bytes("header");
+            let claim = fixture_recorded_claim(hash, number, &wire);
+            let header = window.observe_head(&claim, &wire).unwrap();
+            assert_eq!(header.parent_hash(), bytes("parentHash").as_slice());
+            if let Some((parent_number, parent_hash)) = previous {
+                assert_eq!(number, parent_number + 1);
+                assert_eq!(header.parent_hash(), parent_hash);
+            }
+            previous = Some((number, hash));
+            let body = VerifiedBody::check(header, &bytes("body"))
+                .unwrap_or_else(|error| panic!("block {number} body: {error}"));
+            let version = match entry["receiptVersion"].as_u64().unwrap() {
+                68 => EthVersion::V68,
+                69 => EthVersion::V69,
+                other => panic!("unsupported recorded receipt version {other}"),
+            };
+            let checked = receipts::VerifiedReceipts::check(&body, version, &bytes("receipts"))
+                .unwrap_or_else(|error| panic!("block {number} receipts: {error}"));
+            let body = Block::prepare(Arc::new(body)).unwrap();
+            let receipts = body.prepare_receipts(checked).unwrap();
+            body_peak = body_peak.max(body.retained_bytes().unwrap());
+            receipt_peak = receipt_peak.max(receipts.retained_bytes().unwrap());
+            let floor = number.saturating_sub(window.config().logs);
+            let body = history.retain_body(body, floor).unwrap();
+            history.retain_receipts(&body, receipts).unwrap();
+            count += 1;
+        }
+        *authority = window.take_authority();
+        let first = first.expect("block capture is nonempty");
+        let last = previous.unwrap().0;
+        assert_eq!(window.canonical_blocks_from(first).count(), count);
+        let cache = history.cache.lock().unwrap();
+        assert_eq!(
+            cache.blocks.from(&(first, Digest::default())).count(),
+            count
+        );
+        assert!(
+            cache
+                .blocks
+                .from(&(first, Digest::default()))
+                .all(|(_, block)| block.receipts.is_some())
+        );
+        let (bodies, receipts) = history.retention_usage().unwrap();
+        println!(
+            "history blocks={count} first={first} last={last} header_index={header_index} header_bytes={} body_bytes={} body_peak={body_peak} receipt_bytes={} receipt_peak={receipt_peak}",
+            window.retention_usage().unwrap().bytes,
+            bodies.bytes,
+            receipts.bytes
+        );
+    }
+
+    #[test]
     fn cache_limit_is_documented_as_a_rpc_refusal() {
         let error = Error::Capacity;
         let prefix = format!("| `{}` |", error.code());
