@@ -73,7 +73,7 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--history.receipt-cache-bytes` | bytes | `67108864` | A sizing choice. Newer receipts can evict the oldest held receipts (Limits). |
 | `--state.cache-entries` | entries | `15540` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
 | `--state.cache-bytes` | bytes | `16777216` | A sizing choice. Past it, checked account and storage values are served but not kept (Limits). |
-| `--state.code-cache-bytes` | bytes | `1032192` | A sizing choice: 42 contracts of the EIP-170 maximum, 24,576 bytes. Past it, checked code is used but not kept (Limits). |
+| `--state.code-cache-bytes` | bytes | `1032192` | A sizing choice based on the maximum EIP-170 contract size and index charges. Past it, checked code is used but not kept (Limits). |
 | `--exec.read-set-bytes` | bytes | `995456` | A sizing choice. Past it, a completed call's read set is not remembered and is discovered again (Limits). |
 | `--disk.limit` | bytes | `3221225472` | Match the Go RPC data directory allowance. |
 | `--disk.total-limit` | bytes | `8000000000` | Match the Go RPC combined disk allowance. |
@@ -147,24 +147,29 @@ described above. The other connection and memory defaults are sizing choices.
 Each cap can be changed with its flag. At the cap the service closes the
 connection, refuses the request, evicts held data, or uses a freshly checked
 value without keeping it.
-The constants and these reasons are in [`settings.rs`](src/settings.rs).
+The constants and their reasons are in [`limits.rs`](src/limits.rs).
 `/api/status` reports each store's charge and cap under `retainedMemory`,
 and their sum as `ceilingBytes`.
 
-| Limit | Flag | Default | Reaching it | Test that reaches it |
-| --- | --- | --- | --- | --- |
-| Public connections | `--http.max-connections` | 6 RPC connections and 1 status connection | The additional slot serves a status request while all RPC connections are waiting. | `runtime.rs` `default_rpc_load_leaves_status_responsive` |
-| Engine connections | `--authrpc.max-connections` | 4 connections | Connections above the independent Engine cap are closed. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
-| Beacon response | `--beacon.max-response-bytes` | 5 MiB | A longer Beacon response, or event line, is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
-| Header cache | `--headers.cache-bytes` | 16 MiB | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
-| Body cache | `--history.body-cache-bytes` | 64 MiB | A newer body evicts the oldest held bodies until it fits. A reader keeps its charge after eviction until it releases the body. | `per_head.rs` `newest_body_evicts_the_lowest_block` |
-| Receipt cache | `--history.receipt-cache-bytes` | 64 MiB | The same admission and charge rules apply to receipts. | `per_head.rs` `newest_receipts_evict_the_lowest_block_and_fee_history_answers_at_head` |
-| State values | `--state.cache-entries` | 15,540 entries | A checked account or storage value is served but not kept, so the next read fetches and checks it again. | `read/store.rs` `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot` |
-| State bytes | `--state.cache-bytes` | 16 MiB | As for entries. | `read/store.rs` `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry` |
-| Code cache | `--state.code-cache-bytes` | 1,032,192 bytes, 42 times the EIP-170 maximum contract size of 24,576 bytes | Checked bytecode is used but not kept. | `read/store.rs` `code_retention_charges_spare_capacity_and_preserves_exact_fit` |
-| Remembered read sets | `--exec.read-set-bytes` | 995,456 bytes | A completed call's read set is not remembered, and the next call with the same input discovers its reads again. | `discover.rs` `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint` |
+The [offline measurements](../../bench/LIMITS.md) record the charged backing
+for a verified block window, state witness and call trace replay, along with
+the connection and Beacon boundaries. The probes use the shipped defaults
+listed in the flag reference.
 
-Each test sets a small cap and drives the store or listener to it. The
+| Limit | Flag | Reaching it | Test that reaches it |
+| --- | --- | --- | --- |
+| Public connections | `--http.max-connections` | The additional slot serves a status request while all RPC connections are waiting. | `runtime.rs` `default_rpc_load_leaves_status_responsive` |
+| Engine connections | `--authrpc.max-connections` | Connections above the independent Engine cap are closed. | `runtime.rs` `bounded_listener_releases_capacity_after_refusal_and_recovers` |
+| Beacon response | `--beacon.max-response-bytes` | A longer Beacon response or SSE event is refused, and no head is taken from it. | `head/beacon.rs` `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies` |
+| Header cache | `--headers.cache-bytes` | A header that does not fit is refused; the previous verified chain stays and keeps answering until it is stale. | `head.rs` `head_and_backfill_refusal_keep_the_previous_chain` |
+| Body cache | `--history.body-cache-bytes` | A newer body evicts the oldest held bodies until it fits. A reader keeps its charge after eviction until it releases the body. | `per_head.rs` `newest_body_evicts_the_lowest_block` |
+| Receipt cache | `--history.receipt-cache-bytes` | The same admission and charge rules apply to receipts. | `per_head.rs` `newest_receipts_evict_the_lowest_block_and_fee_history_answers_at_head` |
+| State values | `--state.cache-entries` | A checked account or storage value is served but not kept, so the next read fetches and checks it again. | `read/store.rs` `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot` |
+| State bytes | `--state.cache-bytes` | As for entries. | `read/store.rs` `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry` |
+| Code cache | `--state.code-cache-bytes` | Checked bytecode is used but not kept. | `read/store.rs` `code_retention_charges_spare_capacity_and_preserves_exact_fit` |
+| Remembered read sets | `--exec.read-set-bytes` | A completed call's read set is not remembered, and the next call with the same input discovers its reads again. | `discover.rs` `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint` |
+
+These tests drive the store or listener to its configured cap. The
 other limits in the flag table come from the Go service: its four block
 windows, its two disk limits and its 300-block floor for the headers
 window, which leaves room for the 256 ancestors `BLOCKHASH` reads.

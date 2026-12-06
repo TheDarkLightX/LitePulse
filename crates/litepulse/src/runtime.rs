@@ -26,10 +26,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 // One dedicated slot lets a status poll finish while all RPC slots are waiting.
 const STATUS_CONNECTIONS: usize = 1;
-// The normal direct HTTP connection group has six slots in Chromium's
-// net/socket/client_socket_pool_manager.cc and Firefox's modules/libpref/init/all.js.
-// Both sources checked 2026-12-05.
-pub const DEFAULT_HTTP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
+pub use crate::limits::HTTP_CONNECTIONS as DEFAULT_HTTP_CONNECTIONS;
 
 // After an accept or connection-registration error, such as running out of
 // file descriptors, wait as Go's `net/http` server does in `Server.Serve`
@@ -554,6 +551,35 @@ mod tests {
 
     fn listener() -> TcpListener {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    #[test]
+    fn measure_offline_limits_connections() {
+        use crate::limits::{AUTH_CONNECTIONS, evidence};
+
+        let configurations = [
+            ("--http.max-connections", DEFAULT_HTTP_CONNECTIONS, true),
+            ("--authrpc.max-connections", AUTH_CONNECTIONS, false),
+        ];
+        let measured = configurations.map(|(flag, cap, reserved_status)| {
+            let connections = Connections::bounded(cap, reserved_status).unwrap();
+            let shutdown = Shutdown {
+                shared: Arc::new(Shared {
+                    address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    state: Mutex::new(State { connections, ..State::default() }),
+                    changed: Condvar::new(),
+                }),
+            };
+            let usage = shutdown.http_retention().unwrap();
+            assert_eq!(usage.connections, 0);
+            assert_eq!(usage.retained_bytes_upper, usage.registry_bytes);
+            (flag, format!(
+                "{} total slots, {} registry bytes, {} bytes per read buffer, {} bytes at capacity",
+                usage.connection_cap, usage.registry_bytes,
+                usage.read_buffer_bytes_per_connection, usage.cap
+            ))
+        });
+        evidence::check(&measured);
     }
 
     #[test]

@@ -3,10 +3,17 @@
 use std::{
     fmt::Write,
     net::{Ipv4Addr, SocketAddr},
-    num::NonZeroUsize,
 };
 
-use litepulse::{CacheLimits, disk::DiskLimits, head::WindowConfig};
+use litepulse::{
+    CacheLimits,
+    disk::DiskLimits,
+    head::WindowConfig,
+    limits::{
+        AUTH_CONNECTIONS, BEACON_BYTES, BODY_BYTES, CODE_BYTES, HEADER_BYTES, HTTP_CONNECTIONS,
+        READ_SET_BYTES, RECEIPT_BYTES, STATE_BYTES, STATE_ENTRIES,
+    },
+};
 use litepulse_verify::network::Network as Chain;
 
 // Match the PulseChain wallet port in pulselite/internal/config/config.go:101.
@@ -14,47 +21,6 @@ use litepulse_verify::network::Network as Chain;
 pub(super) const LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8545);
 pub(super) const DATADIR: &str = "litepulse-data";
-
-// Connection and memory limits (README, Limits). Each cache charge includes
-// its backing and indexes. The limits are adjustable and fail closed.
-pub(super) const HTTP_CONNECTIONS: NonZeroUsize = litepulse::runtime::DEFAULT_HTTP_CONNECTIONS;
-// An adjustable starting point for bounding the Engine listener's buffers and workers.
-pub(super) const AUTH_CONNECTIONS: NonZeroUsize = nonzero(4);
-/// `--beacon.max-response-bytes`: a longer Beacon response is refused and no
-/// head is taken from it (head/beacon.rs,
-/// `refuses_oversize_headers_ambiguous_framing_and_truncated_bodies`).
-pub(super) const BEACON_BYTES: NonZeroUsize = nonzero(5 << 20);
-/// `--headers.cache-bytes`: a header that does not fit is refused and the
-/// previous verified chain stays (head.rs,
-/// `head_and_backfill_refusal_keep_the_previous_chain`).
-pub(super) const HEADER_BYTES: NonZeroUsize = nonzero(16 << 20);
-/// `--history.body-cache-bytes` bounds the bodies retained after oldest-first eviction.
-pub(super) const BODY_BYTES: NonZeroUsize = nonzero(64 << 20);
-/// `--history.receipt-cache-bytes` bounds the receipts retained after oldest-first eviction.
-pub(super) const RECEIPT_BYTES: NonZeroUsize = nonzero(64 << 20);
-/// `--state.cache-entries`: past it, a checked account or storage value is
-/// served but not kept (read/store.rs,
-/// `old_snapshot_cannot_answer_a_new_root_or_alias_an_evicted_slot`).
-pub(super) const STATE_ENTRIES: NonZeroUsize = nonzero(15_540);
-/// `--state.cache-bytes`: as for entries (read/store.rs,
-/// `exact_fit_eviction_hides_the_key_but_charges_pins_until_retry`).
-pub(super) const STATE_BYTES: NonZeroUsize = nonzero(16 << 20);
-/// The largest contract code EIP-170 allows, in bytes.
-const EIP170_MAX_CODE_BYTES: usize = 0x6000;
-/// `--state.code-cache-bytes`: 42 contracts of the EIP-170 maximum size, before
-/// the charges for their indexes. Past it, checked bytecode is used but not
-/// kept (read/store.rs,
-/// `code_retention_charges_spare_capacity_and_preserves_exact_fit`).
-pub(super) const CODE_BYTES: NonZeroUsize = nonzero(42 * EIP170_MAX_CODE_BYTES);
-/// `--exec.read-set-bytes`: past it, a completed call's read set is not
-/// remembered, and the next call with the same input discovers its reads
-/// again (discover.rs,
-/// `capacity_clears_stale_entries_and_an_oversized_or_empty_set_retires_its_hint`).
-pub(super) const READ_SET_BYTES: NonZeroUsize = nonzero(995_456);
-
-const fn nonzero(value: usize) -> NonZeroUsize {
-    NonZeroUsize::new(value).expect("shipped count or byte limit is positive")
-}
 
 pub(super) fn cache() -> CacheLimits {
     CacheLimits {
@@ -290,7 +256,7 @@ fn rows() -> Vec<Row> {
             "--state.code-cache-bytes",
             "bytes",
             CODE_BYTES.to_string(),
-            "A sizing choice: 42 contracts of the EIP-170 maximum, 24,576 bytes. Past it, checked code is used but not kept (Limits).",
+            "A sizing choice based on the maximum EIP-170 contract size and index charges. Past it, checked code is used but not kept (Limits).",
         ),
         row(
             ReadSetBytes,

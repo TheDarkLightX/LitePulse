@@ -23,7 +23,7 @@ import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
-from loopback_faults import GRACE, RPC_DEADLINE, TICK, record, request, stop, until
+from loopback_faults import GRACE, RPC_DEADLINE, TICK, record, request, shipped_limit, stop, until
 
 # serve.rs: the body read and each response write get the RPC request budget.
 BODY_DEADLINE = RPC_DEADLINE
@@ -31,8 +31,6 @@ WRITE_DEADLINE = RPC_DEADLINE
 # serve.rs BODY_LIMIT and rpc/envelope.rs BATCH_LIMIT.
 BODY_LIMIT = 5 * 1024 * 1024
 BATCH_LIMIT = 100
-# The shipped connection limit (settings.rs HTTP_CONNECTIONS), passed explicitly.
-SLOTS = 4
 # Rust's TcpListener::bind listens with a backlog of 128 on Linux.
 BURST = 128
 # The referee: PulseChain's chain ID is 369.
@@ -106,11 +104,11 @@ class StalledBody:
 OVERSHOOT_LIMIT = GRACE
 
 
-def stalled_bodies(url):
+def stalled_bodies(url, slots):
     """Every slot held by a stalled body. Expected: the next caller is turned
     away while they hold the slots, each stalled caller gets 408 by the body
     deadline (the overshoot is recorded), and the next caller is then served."""
-    callers = [StalledBody(url) for _ in range(SLOTS)]
+    callers = [StalledBody(url) for _ in range(slots)]
     turned_away = not served(url)
     replies = [caller.status(caller.started + BODY_DEADLINE + OVERSHOOT_LIMIT)
                for caller in callers]
@@ -122,11 +120,11 @@ def stalled_bodies(url):
     record("stalled-bodies-hold-every-slot", turned_away=turned_away, statuses=statuses,
            seconds=seconds, overshoot=max(seconds) - BODY_DEADLINE, served_after=recovered)
     assert turned_away
-    assert statuses == [TIMEOUT] * SLOTS, statuses
+    assert statuses == [TIMEOUT] * slots, statuses
     assert max(seconds) <= BODY_DEADLINE + OVERSHOOT_LIMIT, seconds
 
 
-def slow_readers(url):
+def slow_readers(url, slots):
     """Every slot held by a caller that pipelines batches and never reads.
     Expected: the service stops reading once its writes block; the next caller
     is turned away, and is served by the write deadline after the last byte
@@ -151,8 +149,8 @@ def slow_readers(url):
         except ConnectionError:
             return caller, last_progress, "closed by the service"
 
-    with concurrent.futures.ThreadPoolExecutor(SLOTS) as pool:
-        filled = list(pool.map(lambda _: fill(), range(SLOTS)))
+    with concurrent.futures.ThreadPoolExecutor(slots) as pool:
+        filled = list(pool.map(lambda _: fill(), range(slots)))
     outcomes = [outcome for _, _, outcome in filled]
     accepted = max(last for _, last, _ in filled)
     turned_away = not served(url)
@@ -167,7 +165,7 @@ def slow_readers(url):
     record("slow-readers-hold-every-slot", outcomes=outcomes, turned_away=turned_away,
            served_after_last_accepted_byte=recovered,
            overshoot=None if recovered is None else recovered - WRITE_DEADLINE)
-    assert outcomes == ["blocked"] * SLOTS, outcomes
+    assert outcomes == ["blocked"] * slots, outcomes
     assert turned_away
     assert recovered is not None, "the slots stayed held past the write deadline"
 
@@ -236,6 +234,8 @@ def main():
     parser.add_argument("--service", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--tmpdir", type=Path, required=True)
     args = parser.parse_args()
+    help_text = subprocess.check_output([args.service, "--help"], text=True)
+    slots = shipped_limit(help_text, "--http.max-connections")
     with tempfile.TemporaryDirectory(dir=args.tmpdir) as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
         log = root / "service.log"
@@ -244,7 +244,7 @@ def main():
         diagnostics = stack.enter_context(log.open("w"))
         process = stack.enter_context(subprocess.Popen(
             [args.service, "--listen", "127.0.0.1:0", "--no-discovery", "--peers", peers,
-             "--http.max-connections", str(SLOTS), "--datadir", root / "data"],
+             "--datadir", root / "data"],
             cwd=root, stdout=diagnostics, stderr=diagnostics,
         ))
         stack.callback(stop, process)
@@ -255,10 +255,12 @@ def main():
             raise AssertionError(log.read_text()) from None
         url = "http://" + match.group(1)
         failures = []
-        for case in (oversize, departure_mid_body, burst, stalled_bodies, slow_readers,
-                     paused_service):
+        cases = [(oversize, ()), (departure_mid_body, ()), (burst, ()),
+                 (stalled_bodies, (slots,)), (slow_readers, (slots,)),
+                 (paused_service, (process,))]
+        for case, extra in cases:
             try:
-                case(url, process) if case is paused_service else case(url)
+                case(url, *extra)
             except Exception as error:
                 failures.append((case.__name__, repr(error)))
                 record("failed", name=failures[-1][0], error=failures[-1][1])

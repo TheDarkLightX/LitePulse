@@ -24,6 +24,7 @@ use litepulse::{
     RPC_DEADLINE,
     head::{BEACON_DEADLINE, Beacon},
     jwt::JwtSecret,
+    limits::BEACON_BYTES,
     status::STATUS_POLL_INTERVAL,
 };
 use litepulse_verify::network::Network;
@@ -76,10 +77,6 @@ const LIGHTHOUSE_STOP: &str = "3min";
 const ACCOUNT: &str = "litepulse";
 /// The address whose balance `status` reads, as the quickstart's check does.
 const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
-/// The largest answer `status` reads from a local service: the default
-/// `--beacon.max-response-bytes`, which also bounds what LitePulse reads from
-/// lighthouse.
-const ANSWER_BYTES: usize = settings::BEACON_BYTES.get();
 
 const USAGE: &str = "\
 Usage: litepulse service COMMAND
@@ -1011,7 +1008,7 @@ impl Answer {
 }
 
 /// Sends one request with `Connection: close` and reads the whole answer, at
-/// most `ANSWER_BYTES`, within `deadline`.
+/// most the default Beacon response budget, within `deadline`.
 fn exchange(address: SocketAddr, request: &str, deadline: Duration) -> io::Result<Answer> {
     let mut stream = TcpStream::connect_timeout(&address, deadline)?;
     stream.set_read_timeout(Some(deadline))?;
@@ -1019,9 +1016,9 @@ fn exchange(address: SocketAddr, request: &str, deadline: Duration) -> io::Resul
     stream.write_all(request.as_bytes())?;
     let mut bytes = Vec::new();
     stream
-        .take(ANSWER_BYTES as u64 + 1)
+        .take(BEACON_BYTES.get() as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > ANSWER_BYTES {
+    if bytes.len() > BEACON_BYTES.get() {
         return Err(io::Error::other("answer too large"));
     }
     parse_answer(&bytes).ok_or_else(|| io::Error::other("malformed HTTP answer"))
@@ -1123,7 +1120,7 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
         let units = UNITS.map(|unit| (unit, unit_state(&layout, unit)));
         let failed = units.iter().any(|(_, state)| state.active == "failed");
         let running = units.iter().all(|(_, state)| state.running());
-        let beacon = Beacon::new(&record.beacon_url(), settings::BEACON_BYTES)
+        let beacon = Beacon::new(&record.beacon_url(), BEACON_BYTES)
             .map_err(|error| error.to_string())
             .and_then(|beacon| {
                 let until = Instant::now() + BEACON_DEADLINE;

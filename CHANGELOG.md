@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Document measured connection and Beacon boundaries and the retained cache
+  costs of a verified block window, state witness, and call replay. The
+  [limit measurements](bench/LIMITS.md) include the commands and recorded
+  inputs. Existing flags keep their defaults.
+
 ## 0.1.0
 
 The first release of `litepulse`, the Rust light JSON-RPC service for PulseChain.

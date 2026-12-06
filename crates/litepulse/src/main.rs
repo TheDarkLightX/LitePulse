@@ -25,7 +25,7 @@ use litepulse::{
     follow::Follower,
     head::{Beacon, HeaderWindow, WindowConfig},
     jwt::JwtSecret,
-    managed_peers,
+    limits, managed_peers,
     peers::PeerPool,
     read::Keccak,
     retention::Usage as StoreUsage,
@@ -66,20 +66,20 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut relay = Relay::default();
     let mut address = settings::LISTEN;
     let mut beacon = None;
-    let mut response_bytes = settings::BEACON_BYTES;
+    let mut response_bytes = limits::BEACON_BYTES;
     let mut peers = None::<PathBuf>;
     let mut discovery = true;
     let mut datadir = PathBuf::from(settings::DATADIR);
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
-    let mut http_connections = settings::HTTP_CONNECTIONS;
+    let mut http_connections = limits::HTTP_CONNECTIONS;
     let mut hosts = Allowed::parse(litepulse::access::DEFAULT_HOSTS);
     let mut origins = Allowed::parse("");
     let mut http_secret = None::<PathBuf>;
     let mut unauthenticated = false;
-    let mut engine_connections = settings::AUTH_CONNECTIONS;
+    let mut engine_connections = limits::AUTH_CONNECTIONS;
     let mut has_engine_connections = false;
-    let mut header_bytes = settings::HEADER_BYTES;
+    let mut header_bytes = limits::HEADER_BYTES;
     let mut cache = settings::cache();
     let mut windows = WindowConfig::default();
     let mut disk_limits = DiskLimits::default();
