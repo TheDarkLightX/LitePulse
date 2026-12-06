@@ -1535,18 +1535,22 @@ mod tests {
             io::{BufRead, BufReader},
         };
 
-        use crate::head::{WindowConfig, fixture_authority, fixture_recorded_claim};
         use litepulse_wire::session::EthVersion;
+
+        use crate::{
+            head::{WindowConfig, fixture_authority, fixture_recorded_claim},
+            limits::{BODY_BYTES, HEADER_BYTES, RECEIPT_BYTES, evidence},
+        };
 
         let capture = File::open(std::env::var_os("LP_LIMITS_HISTORY").unwrap()).unwrap();
         let mut authority = fixture_authority();
         let mut window =
             HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap())
                 .unwrap()
-                .with_byte_cap(NonZeroUsize::MAX)
+                .with_byte_cap(HEADER_BYTES)
                 .unwrap();
         let header_index = window.retention_usage().unwrap().bytes;
-        let history = History::with_byte_caps(NonZeroUsize::MAX, NonZeroUsize::MAX);
+        let history = History::with_byte_caps(BODY_BYTES, RECEIPT_BYTES);
         let mut previous = None;
         let mut first = None;
         let mut count = 0;
@@ -1603,12 +1607,29 @@ mod tests {
                 .all(|(_, block)| block.receipts.is_some())
         );
         let (bodies, receipts) = history.retention_usage().unwrap();
-        println!(
-            "history blocks={count} first={first} last={last} header_index={header_index} header_bytes={} body_bytes={} body_peak={body_peak} receipt_bytes={} receipt_peak={receipt_peak}",
-            window.retention_usage().unwrap().bytes,
-            bodies.bytes,
-            receipts.bytes
-        );
+        evidence::check(&[
+            (
+                "--headers.cache-bytes",
+                format!(
+                    "{count} linked headers from {first} through {last}, {} charged bytes including {header_index} canonical index bytes",
+                    window.retention_usage().unwrap().bytes
+                ),
+            ),
+            (
+                "--history.body-cache-bytes",
+                format!(
+                    "{count} verified bodies, {} charged bytes, {body_peak} peak bytes per prepared body",
+                    bodies.bytes
+                ),
+            ),
+            (
+                "--history.receipt-cache-bytes",
+                format!(
+                    "{count} verified receipt sets, {} charged bytes, {receipt_peak} peak bytes per prepared set",
+                    receipts.bytes
+                ),
+            ),
+        ]);
     }
 
     #[test]

@@ -26,13 +26,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 // One dedicated slot lets a status poll finish while all RPC slots are waiting.
 const STATUS_CONNECTIONS: usize = 1;
-// The normal direct HTTP connection group has six slots in Chromium's
-// net/socket/client_socket_pool_manager.cc and Firefox's modules/libpref/init/all.js.
-// Both sources checked 2026-12-05.
-// Offline on x86-64 Threadripper 1950X, 2026-12-06: 56 bytes of registry and a 28,728-byte total ceiling.
-// cargo test --locked --workspace --lib measure_offline_limits_connections -- --ignored --nocapture
-// Environment: bench/LIMITS.md.
-pub const DEFAULT_HTTP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
+pub use crate::limits::HTTP_CONNECTIONS as DEFAULT_HTTP_CONNECTIONS;
 
 // After an accept or connection-registration error, such as running out of
 // file descriptors, wait as Go's `net/http` server does in `Server.Serve`
@@ -560,47 +554,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "offline accounting run for each connection registry"]
     fn measure_offline_limits_connections() {
-        let engine = std::env::var("LP_LIMITS_ENGINE_CONNECTIONS")
-            .unwrap()
-            .parse()
-            .unwrap();
+        use crate::limits::{AUTH_CONNECTIONS, evidence};
+
         let configurations = [
-            ("public", DEFAULT_HTTP_CONNECTIONS, true),
-            ("engine", engine, false),
+            ("--http.max-connections", DEFAULT_HTTP_CONNECTIONS, true),
+            ("--authrpc.max-connections", AUTH_CONNECTIONS, false),
         ];
-        for (kind, cap, reserved_status) in configurations {
+        let measured = configurations.map(|(flag, cap, reserved_status)| {
             let connections = Connections::bounded(cap, reserved_status).unwrap();
             let shutdown = Shutdown {
                 shared: Arc::new(Shared {
                     address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    state: Mutex::new(State {
-                        connections,
-                        ..State::default()
-                    }),
+                    state: Mutex::new(State { connections, ..State::default() }),
                     changed: Condvar::new(),
                 }),
             };
             let usage = shutdown.http_retention().unwrap();
-            assert_eq!(
-                usage.connection_cap,
-                cap.get()
-                    + if reserved_status {
-                        STATUS_CONNECTIONS
-                    } else {
-                        0
-                    }
-            );
             assert_eq!(usage.connections, 0);
-            println!(
-                "{kind} slots={} registry_bytes={} read_buffer_per_connection={} ceiling_bytes={}",
-                usage.connection_cap,
-                usage.registry_bytes,
-                usage.read_buffer_bytes_per_connection,
-                usage.cap
-            );
-        }
+            assert_eq!(usage.retained_bytes_upper, usage.registry_bytes);
+            (flag, format!(
+                "{} total slots, {} registry bytes, {} bytes per read buffer, {} bytes at capacity",
+                usage.connection_cap, usage.registry_bytes,
+                usage.read_buffer_bytes_per_connection, usage.cap
+            ))
+        });
+        evidence::check(&measured);
     }
 
     #[test]

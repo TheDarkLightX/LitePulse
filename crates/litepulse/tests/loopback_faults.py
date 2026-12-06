@@ -46,6 +46,15 @@ BUSY_SPAN = 2 * PROBE_PERIOD
 AT_RESOLUTION = 1
 
 
+def shipped_limit(help_text, flag):
+    """Read a positive numeric default from the built service's flag schema."""
+    pattern = rf"^  {re.escape(flag)} \([^,\n]+, default ([1-9][0-9]*)\)$"
+    matches = re.findall(pattern, help_text, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"missing or ambiguous shipped limit for {flag}")
+    return int(matches[0])
+
+
 def request(url, payload=None):
     try:
         data = None if payload is None else json.dumps(payload).encode()

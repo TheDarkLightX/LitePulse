@@ -27,7 +27,7 @@ import time
 
 from loopback_faults import (
     GRACE, HEAD_MAX_AGE, RECOVERY_LIMIT, RPC_DEADLINE, TICK, Beacon, BeaconHandler,
-    available, balance, peer, record, request, stop, until,
+    available, balance, peer, record, request, shipped_limit, stop, until,
 )
 
 # The fixture account's balance: the referee for every answer.
@@ -38,11 +38,8 @@ FOLLOW_POLL = 10
 BEACON_DEADLINE = 15
 # A fault is held for two follower polls, so the service meets it at least twice.
 FAULT_WINDOW = 2 * FOLLOW_POLL
-# settings.rs HTTP_CONNECTIONS: the shipped connection slots.
-SLOTS = 4
-# settings.rs BEACON_BYTES: the shipped limit on one Beacon response. The
-# oversize case sends one byte more.
-BEACON_BYTES = 5 << 20
+# Four RPC-sized waves keep a burst above the descriptor budget as calls complete.
+NOFILE_CALLER_WAVES = 4
 
 
 def refereed(url, case):
@@ -95,6 +92,7 @@ class FaultyBeacon(Beacon):
     def __init__(self, head):
         super().__init__(head)
         self.fault = None
+        self.response_bytes = None
 
 
 class FaultyBeaconHandler(BeaconHandler):
@@ -106,7 +104,7 @@ class FaultyBeaconHandler(BeaconHandler):
             self.send_error(503)
             return
         elif fault in ("oversize", "malformed"):
-            body = b" " * (BEACON_BYTES + 1) if fault == "oversize" else b"{"
+            body = b" " * (self.server.response_bytes + 1) if fault == "oversize" else b"{"
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -193,6 +191,7 @@ def beacon_faults(args, root, resources):
             assert other_head["block_number"] == head["block_number"]
             assert other_head["block_hash"] != head["block_hash"]
             beacon = stack.enter_context(serve_faulty_beacon(head))
+            beacon.response_bytes = args.beacon_bytes
             process, url, _ = start(stack, args.service, case, beacon, [endpoint, other])
             sampler = Sampler(process, case / "data")
             until(lambda: available(url).get("ready"))
@@ -499,8 +498,8 @@ def open_file_limit(args, root, resources):
         steady = len(os.listdir(f"/proc/{process.pid}/fd"))
         sampler.finish()
         stop(process)
-        # settings.rs HTTP_CONNECTIONS: room for the shipped connection slots.
-        limit = steady + SLOTS
+        # Leave one descriptor per public RPC slot above the warm baseline.
+        limit = steady + args.rpc_slots
         process, url, _ = start(stack, args.service, root, beacon, [endpoint],
                                 prefix=("prlimit", f"--nofile={limit}"))
         sampler = Sampler(process, root / "data")
@@ -590,13 +589,18 @@ def main():
     parser.add_argument("--read-interval", type=float, default=1.0,
                         help="seconds between refereed reads while a Beacon fault is held")
     parser.add_argument("--cc", default="cc", help="C compiler for the wall-clock step library")
-    parser.add_argument("--callers", type=int, default=4 * SLOTS,
+    parser.add_argument("--callers", type=int,
                         help="concurrent callers under the open-file limit (more than the slots)")
     parser.add_argument("--only", nargs="*", help="run only these checks")
     args = parser.parse_args()
     assert args.cuts >= 0 and args.read_interval > 0
-    # The case needs more callers than descriptors left for connections.
-    assert args.callers > SLOTS
+    help_text = subprocess.check_output([args.service, "--help"], text=True)
+    args.rpc_slots = shipped_limit(help_text, "--http.max-connections")
+    args.beacon_bytes = shipped_limit(help_text, "--beacon.max-response-bytes")
+    if args.callers is None:
+        args.callers = NOFILE_CALLER_WAVES * args.rpc_slots
+    if args.callers <= args.rpc_slots:
+        parser.error("--callers must exceed the public RPC slot count")
     resources = {}
     with tempfile.TemporaryDirectory(dir=args.tmpdir) as temporary:
         root = Path(temporary)

@@ -743,12 +743,10 @@ mod tests {
     const FIXTURE_BYTES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
     #[test]
-    #[ignore = "offline accounting run at the configured Beacon byte cap"]
     fn measure_offline_limits_beacon() {
-        let limit: usize = std::env::var("LP_LIMITS_BEACON_BYTES")
-            .unwrap()
-            .parse()
-            .unwrap();
+        use crate::limits::{BEACON_BYTES, evidence};
+
+        let limit = BEACON_BYTES.get();
         let fixture = envelope(serde_json::json!({"execution_payload_header": payload()}));
         let head = parse_claim(&fixture).unwrap();
         for length in [limit, limit + 1] {
@@ -787,11 +785,14 @@ mod tests {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
             }
         }
-        println!(
-            "beacon fixture_bytes={} accepted_bytes={limit} first_refused_bytes={} (HTTP framing, response body, SSE event)",
-            fixture.len(),
-            limit + 1
-        );
+        evidence::check(&[(
+            "--beacon.max-response-bytes",
+            format!(
+                "{} fixture bytes, {limit} accepted bytes, {} first refused bytes",
+                fixture.len(),
+                limit + 1
+            ),
+        )]);
     }
 
     #[test]

@@ -316,11 +316,10 @@ mod tests {
 
         use serde_json::Value;
 
+        use crate::limits::{READ_SET_BYTES, evidence};
+
         let input = File::open(std::env::var_os("LP_LIMITS_READS").unwrap()).unwrap();
-        let cap = std::env::var("LP_LIMITS_READ_SET_BYTES")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let cap = READ_SET_BYTES;
         let discovery = Discovery::new(cap, DEFAULT_MAX_ROUNDS).unwrap();
         let mut records = 0;
         let mut complete = 0;
@@ -362,11 +361,16 @@ mod tests {
         }
         assert!(complete > 0 && max_keys > 0);
         assert!(peak <= cap.get());
-        println!(
-            "reads records={records} complete={complete} distinct_transactions={} empty={empty} oversized={oversized} peak_keys={max_keys} max_single_set_bytes={} peak_cache_bytes={peak} cap={cap}",
-            calls.len(),
-            entry_bytes(max_keys).unwrap()
-        );
+        assert_eq!(complete, calls.len());
+        assert_eq!(empty, 0);
+        assert_eq!(oversized, 0);
+        evidence::check(&[(
+            "--exec.read-set-bytes",
+            format!(
+                "{records} records, {complete} matching complete traces, {max_keys} keys in largest set, {} bytes for that entry, {peak} peak charged bytes",
+                entry_bytes(max_keys).unwrap()
+            ),
+        )]);
     }
 
     fn fixture_fixed_hex<const N: usize>(value: &str) -> [u8; N] {

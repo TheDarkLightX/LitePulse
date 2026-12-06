@@ -438,10 +438,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "offline accounting run for the recorded mainnet execution witness"]
     fn measure_offline_limits_state() {
         use litepulse_verify::state::parse_storage_key;
         use serde_json::Value;
+
+        use crate::limits::{CODE_BYTES, STATE_BYTES, STATE_ENTRIES, evidence};
 
         let capture: Value = serde_json::from_str(include_str!(
             "../../../../pulselite/testdata/mainnet_block.json"
@@ -464,8 +465,7 @@ mod tests {
         let accounts = witness["accounts"].as_object().unwrap();
         let slots = witness["slots"].as_object().unwrap();
         let codes = witness["codes"].as_object().unwrap();
-        let cap = NonZeroUsize::MAX;
-        let mut store = Store::with_caps(cap, Some(cap), Some(cap));
+        let mut store = Store::with_caps(STATE_ENTRIES, Some(STATE_BYTES), Some(CODE_BYTES));
         store.new_head(root.digest());
         let mut max_code = 0;
         for (key, captured) in accounts {
@@ -495,15 +495,29 @@ mod tests {
         assert_eq!(store.arena.entries, accounts.len() + slots.len());
         let code_entries = store.code.as_ref().unwrap().values.len();
         let usage = store.usage();
-        println!(
-            "state root_height={height} accounts={} slots={} entries={} state_bytes={} code_records={} code_entries={code_entries} code_bytes={} max_bytecode={max_code}",
-            accounts.len(),
-            slots.len(),
-            store.arena.entries,
-            usage.arena.bytes,
-            codes.len(),
-            usage.code.unwrap().bytes
-        );
+        evidence::check(&[
+            (
+                "--state.cache-entries",
+                format!(
+                    "block {height}, {} checked accounts, {} checked slots, {} retained entries",
+                    accounts.len(),
+                    slots.len(),
+                    store.arena.entries
+                ),
+            ),
+            (
+                "--state.cache-bytes",
+                format!("{} charged bytes including indexes", usage.arena.bytes),
+            ),
+            (
+                "--state.code-cache-bytes",
+                format!(
+                    "{} verified code records, {code_entries} distinct hashes, {} charged bytes including index, {max_code} bytes in largest code",
+                    codes.len(),
+                    usage.code.unwrap().bytes
+                ),
+            ),
+        ]);
     }
 
     fn fixture_bytes(hex: &str) -> Vec<u8> {
