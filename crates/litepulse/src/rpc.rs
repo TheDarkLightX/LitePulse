@@ -287,7 +287,7 @@ impl Rpc {
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
         let deadline = Instant::now() + RPC_DEADLINE;
-        verified_read(peers, &header, &mut trace.counts, |counts| match slot {
+        let answer = verified_read(peers, &header, &mut trace.counts, |counts| match slot {
             Some(slot) => reader
                 .storage(
                     peers,
@@ -319,7 +319,15 @@ impl Rpc {
                     .quantity_or_data()
                 }),
         })
-        .map_err(StateError::Read)
+        .map_err(StateError::Read);
+        crate::request_trace::shadow_account(|| crate::peers::shadow::AccountRead {
+            root,
+            address,
+            pin_hash: header.hash(),
+            balance: method == "eth_getBalance",
+            checks_freshness: matches!(selector, BlockSelector::Latest | BlockSelector::Pending),
+        });
+        answer
     }
 
     fn call(

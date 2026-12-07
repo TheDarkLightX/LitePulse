@@ -18,7 +18,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench"))
-from request_trace import records as read_trace
+from request_trace import read_trace as read_paired_trace, records as read_trace
+from scan_results import findings as scan_findings
 
 WPLS = "0xa1077a294dde1b09bb078844df40758a5d0f9a27"
 ABSENT = "0x0000000000000000000000000000000000000000"
@@ -155,15 +156,16 @@ def serve_beacon(head):
             thread.join()
 
 
-def peer(stack, binary, root, identity, timestamp, port=0, transactions=None):
+def peer(stack, binary, root, identity, timestamp, port=0, transactions=None, shadow_mode=None):
     mode_file = root / f"mode-{identity}"
     if not mode_file.exists():
         mode_file.write_text("good")
     diagnostics = stack.enter_context((root / f"peer-{identity}.log").open("a"))
     recording = () if transactions is None else ("--transactions-file", transactions)
+    shadow = () if shadow_mode is None else ("--shadow-mode-file", shadow_mode)
     process = stack.enter_context(subprocess.Popen(
         [binary, "--mode-file", mode_file, "--port", str(port),
-         "--timestamp", str(timestamp), "--identity", str(identity), *recording],
+         "--timestamp", str(timestamp), "--identity", str(identity), *recording, *shadow],
         stdout=subprocess.PIPE, stderr=diagnostics, text=True,
     ))
     stack.callback(stop, process)
@@ -389,6 +391,64 @@ def verify_request_trace(args, root):
     record("request-trace", complete=len(by_id))
 
 
+def verify_shadow_measurement(args, root):
+    trace_dir = root / "trace"
+    trace_dir.mkdir()
+    trace_path = trace_dir / "request-trace.jsonl"
+    with contextlib.ExitStack() as stack:
+        timestamp = int(time.time())
+        shadow_mode = root / "shadow-mode"
+        shadow_mode.write_text("good")
+        first, second = 10, 11
+        _, _, endpoint, head = peer(stack, args.peer, root, first, timestamp, shadow_mode=shadow_mode)
+        _, _, other, _ = peer(stack, args.peer, root, second, timestamp, shadow_mode=shadow_mode)
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, _ = service(stack, args.service, root, beacon, [endpoint, other],
+                                  "--trace-requests", trace_path, "--measure-peer-order")
+        until(lambda: available(url).get("ready") and available(url, "/api/status")["p2p"]["snap"] == 2)
+        logs = [root / f"peer-{identity}.log" for identity in (first, second)]
+        def read(rpc_id, address):
+            payload = {"jsonrpc": "2.0", "id": rpc_id, "method": "eth_getBalance",
+                       "params": [address, hex(int(head["block_number"]))]}
+            assert request(url, payload)[1] == {"jsonrpc": "2.0", "id": rpc_id, "result": "0x0"}
+
+        def wrote_checked_shadow():
+            try:
+                _, shadows = read_paired_trace(trace_path)
+            except (OSError, ValueError):
+                return False
+            return any(shadow["outcome"] == "accepted" for shadow in shadows.values())
+
+        read("paired", ABSENT)
+        until(wrote_checked_shadow, RANGE_TIMEOUT)
+        shadow_mode.write_text("stall")
+        read("shadowed", "0x" + "01" * 20)
+        until(lambda: any("fixture held a SNAP reply" in path.read_text() for path in logs), RANGE_TIMEOUT)
+        # The reply has returned while the shadow still waits. Its session
+        # remains separate from both ready serving slots.
+        assert all("fixture released the stalled SNAP stream" not in path.read_text() for path in logs)
+        assert available(url, "/api/status")["p2p"]["snap"] == 2
+        until(lambda: any("fixture released the stalled SNAP stream" in path.read_text() for path in logs),
+              RANGE_TIMEOUT + PROBE_PERIOD)
+        assert available(url, "/api/status")["p2p"]["snap"] == 2
+        stop(process)
+
+    parents, shadows = read_paired_trace(trace_path)
+    by_id = {row["rpc_id_hash"]: row for row in parents}
+    checked = by_id[sha256(b'"paired"').hexdigest()]
+    pair = shadows[checked["request_id"]]
+    assert pair["outcome"] == "accepted"
+    assert pair["result_hash"] == checked["outcome"]["result_hash"]
+    parent = by_id[sha256(b'"shadowed"').hexdigest()]
+    shadow = shadows[parent["request_id"]]
+    assert shadow["warm"] and shadow["outcome"] == "timeout"
+    assert parent["completed_ns"] <= shadow["started_ns"] < shadow["wire_deadline_ns"]
+    assert shadow["wire_deadline_ns"] <= shadow["finished_ns"] <= shadow["deadline_ns"]
+    assert not list(scan_findings(trace_dir))
+    record("shadow-measurement", outcome=shadow["outcome"])
+
+
+
 def verify_bad_exchange(args, root):
     with contextlib.ExitStack() as stack:
         _, mode, endpoint, head = peer(stack, args.peer, root, 2, int(time.time()))
@@ -522,7 +582,8 @@ def main():
         root = Path(temporary)
         failures = []
         for check in (verify_recovery, verify_disconnect, verify_busy_peer, verify_bad_exchange,
-                      verify_request_trace, verify_beacon, verify_relay, verify_disk_at_start, verify_disk_at_runtime):
+                      verify_request_trace, verify_shadow_measurement, verify_beacon, verify_relay,
+                      verify_disk_at_start, verify_disk_at_runtime):
             directory = root / check.__name__
             directory.mkdir()
             if check == verify_disk_at_start:
