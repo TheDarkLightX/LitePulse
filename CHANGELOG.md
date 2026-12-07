@@ -27,6 +27,10 @@
   bounded referee and a native RPC fixture. They check pinned answers,
   wrong-root refusal, caller order and charges retained by readers.
   [Request-path fixture](https://github.com/TheDarkLightX/LitePulse/blob/2dba1f0/crates/litepulse/src/rpc/request_path.rs).
+- Select the LitePulse dial mode in the Conformance workflow and, opt in,
+  measure the first verified read after the service drops its serving
+  peers once. The results and trace header record the mode.
+  [Workflow](https://github.com/TheDarkLightX/LitePulse/blob/main/.github/workflows/conformance.yml).
 
 ### Changed
 
@@ -53,6 +57,10 @@
   the additional attempt at the existing sampler pace and check that the
   sampled answer still has the same block anchor.
   [Sampling tests](https://github.com/TheDarkLightX/LitePulse/blob/2dba1f0/bench/test_freeze_workload.py).
+- Count a pair as unavailable, not different, when the reference service
+  returns no result and LitePulse returns a checked answer; the case is
+  asked again in a later cohort within the run's pace and deadline.
+  [Comparison rules](https://github.com/TheDarkLightX/LitePulse/blob/main/bench/COMPARE.md).
 
 ### Security
 
@@ -73,10 +81,24 @@
   the dashboard and measurement controls, and the proof boundaries.
   [Operational reference](https://github.com/TheDarkLightX/LitePulse/blob/2dba1f0/crates/litepulse/README.md).
 
-### Pending verdicts
+### Measured and unchanged
 
-- **Pending policy-synthesis verdict.** Insert the held-out replay result and evidence link.
-- **Pending dial-mode verdict.** Insert the matched-exposure result and evidence link.
+- Keep the 0.1.0 peer order for state reads. Policy synthesis replayed
+  three traced conformance runs under a rule registered before the data
+  was read: the first-ranked peer answered every in-scope request, all four
+  held-out replays tied, and no alternative order had a measured gain.
+  Three further runs with `--measure-peer-order` recorded no second-peer
+  result, because no measured read had two eligible peers in the CI
+  workload; a workload with two eligible peers is needed to decide.
+  [Traced runs](https://github.com/TheDarkLightX/LitePulse/actions/runs/47717351666) [held-out run](https://github.com/TheDarkLightX/LitePulse/actions/runs/47755580382)
+  [paired run](https://github.com/TheDarkLightX/LitePulse/actions/runs/47873052176).
+- Keep the `adaptive` dial mode. Nine conformance runs (three modes, three
+  rounds, recovery measured) did not qualify a challenger under the
+  registered rule, because one fit run lost readiness before its recovery
+  step. In the held-out round, `signed` reached its first verified read
+  802.5 s sooner and recovered 0.7 s slower than `adaptive`; a second set of
+  nine runs is being measured.
+  [Held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885796303) [held-out signed](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885806610).
 
 ## 0.1.0
 
