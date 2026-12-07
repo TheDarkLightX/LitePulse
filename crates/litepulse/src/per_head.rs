@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use litepulse_proof_core::capacity::{eviction_candidate, lowest_held};
+use litepulse_proof_core::{
+    cache::{BlockKey, RetainedBlock},
+    capacity::lowest_held,
+};
 use litepulse_verify::{
     consensus::TrustedRoot,
     state::Address,
@@ -237,8 +240,6 @@ impl PreparedReceipts {
     }
 }
 
-type BlockKey = (u64, Digest);
-
 fn block_key(header: &Header) -> BlockKey {
     (header.number(), header.hash())
 }
@@ -246,6 +247,12 @@ fn block_key(header: &Header) -> BlockKey {
 struct HeldBlock {
     body: Arc<Block>,
     receipts: Option<Arc<PreparedReceipts>>,
+}
+
+impl RetainedBlock for HeldBlock {
+    fn has_receipts(&self) -> bool {
+        self.receipts.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -262,14 +269,13 @@ struct Cache {
 
 impl Cache {
     fn evict_oldest_body(&mut self, before: u64) -> bool {
-        let Some((&key, _)) = self
-            .blocks
-            .first_key_value()
-            .filter(|(key, _)| eviction_candidate(key.0, before, true))
-        else {
+        let Some(key) = self.blocks.oldest_before(before, false) else {
             return false;
         };
-        let removed = self.blocks.remove(&key).expect("selected a held block");
+        let removed = self
+            .blocks
+            .remove_block(&key)
+            .expect("selected a held block");
         self.bodies_evicted_through = self.bodies_evicted_through.max(Some(key.0));
         if removed.receipts.is_some() {
             self.receipts_evicted_through = self.receipts_evicted_through.max(Some(key.0));
@@ -278,13 +284,9 @@ impl Cache {
     }
 
     fn evict_oldest_receipts(&mut self, before: u64) -> bool {
-        let key = self
-            .blocks
-            .from(&(0, [0; 32]))
-            .take_while(|(key, _)| eviction_candidate(key.0, before, true))
-            .find(|(_, held)| held.receipts.is_some())
-            .map(|(key, _)| *key);
-        let Some(key) = key else { return false };
+        let Some(key) = self.blocks.oldest_before(before, true) else {
+            return false;
+        };
         self.blocks
             .get_mut(&key)
             .expect("selected a held block")
@@ -1071,7 +1073,7 @@ impl History {
             cache.blocks.reserve(1, None).ok_or(Error::Capacity)?;
         }
         let block = Arc::new(block);
-        cache.blocks.insert_reserved(
+        cache.blocks.insert_block_reserved(
             key,
             HeldBlock {
                 body: Arc::clone(&block),

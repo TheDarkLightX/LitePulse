@@ -32,14 +32,19 @@ checks the same files with the pinned checker. To run it locally, set
 sh deploy/scripts/check-verus.sh "$VERUS"
 ```
 
-The contracts cover pinned-root answer admission, digest and nibble
-comparisons, bounded trie cursor movement, head-age arithmetic, the
-sampled attempt cutoff, cache charge and release, eviction eligibility,
-the lowest held numbers, and HTTP slot selection and counts.
-The callers supply the clock samples, pinned roots, authenticated proof
-bytes and stable cache observations. These contracts cover those pure
-decisions. Cryptography, full proof and EVM execution, network delivery,
-allocator behavior and concurrent ownership are separate boundaries.
+The contracts cover pinned-root answer admission and full committed-key
+trie traversal, including canonical nested RLP, embedded children, and
+the distinction between an absent key and a missing witness. Header
+parent admission checks the nomination, hash, and preceding height.
+
+The cache selects the oldest eligible held entry, and a transferred
+lease relinquishes its charge to the new owner. Other contracts cover
+the lowest held block numbers, head-age and deadline arithmetic, and
+HTTP slot selection and counts. The hash adapter and consensus
+nomination supply the cryptographic authority. The service supplies
+clock samples and stable cache observations. Rust's allocator,
+atomics and shared ownership remain runtime boundaries, as do EVM
+execution and network delivery.
 
 ## Evidence labels
 

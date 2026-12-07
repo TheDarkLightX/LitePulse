@@ -1,7 +1,10 @@
 //! Authority-bearing results for use by consensus ingestion.
 
 use alloc::vec::Vec;
-use litepulse_proof_core::path::same_digest;
+use litepulse_proof_core::{
+    authority::{ParentError, parent_link},
+    path::same_digest,
+};
 
 use crate::{
     header::{self, Header},
@@ -337,16 +340,23 @@ mod channel {
             child: &TrustedHeader<H>,
             wire: &[u8],
         ) -> Result<TrustedHeader<H>, header::Error> {
-            if child.anchor != self.block_hash {
+            if !same_digest(&child.anchor, &self.block_hash) {
                 return Err(header::Error::DifferentHead);
             }
             let parent = Header::decode(wire)?;
-            parent
-                .check_hash(&self.hash, child.parent_hash)
-                .map_err(|_| header::Error::ParentHashMismatch)?;
-            if child.number.checked_sub(1) != Some(parent.number()) {
-                return Err(header::Error::ParentNumberMismatch);
-            }
+            parent_link(
+                &self.block_hash,
+                &child.anchor,
+                &child.parent_hash,
+                &self.hash.hash(wire),
+                child.number,
+                parent.number(),
+            )
+            .map_err(|error| match error {
+                ParentError::DifferentHead => header::Error::DifferentHead,
+                ParentError::DifferentParent => header::Error::ParentHashMismatch,
+                ParentError::WrongHeight => header::Error::ParentNumberMismatch,
+            })?;
             Ok(TrustedHeader::linked(self, child.parent_hash, parent))
         }
     }
