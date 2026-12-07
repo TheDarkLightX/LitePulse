@@ -1,13 +1,14 @@
 //! Nibble views and the Ethereum hex-prefix encoding (Yellow Paper, Appendix C).
 
 use alloc::vec::Vec;
-use litepulse_proof_core::path::{NIBBLES_PER_BYTE, NibbleView, advance, same_path, strip_prefix};
+use litepulse_proof_core::{
+    path::{NIBBLES_PER_BYTE, NibbleView, advance, same_path, strip_prefix},
+    trie::{LEAF_PATH as LEAF, NodeError, ODD_PATH as ODD, compact},
+};
 
 const NIBBLE_BITS: u32 = u8::BITS / 2;
 pub(crate) const RADIX: usize = 1 << NIBBLE_BITS;
 const MASK: u8 = (RADIX - 1) as u8;
-const ODD: u8 = 1;
-const LEAF: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -65,7 +66,7 @@ impl<'a> Nibbles<'a> {
         self.len == 0
     }
 
-    fn view(self) -> NibbleView<'a> {
+    pub(crate) fn view(self) -> NibbleView<'a> {
         let (bytes, packed) = match self.backing {
             Backing::Packed(bytes) => (bytes, true),
             Backing::Expanded(nibbles) => (nibbles, false),
@@ -117,22 +118,19 @@ pub struct Compact<'a> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Compact<'_>, Error> {
-    let first = *bytes.first().ok_or(Error::Empty)?;
-    let flag = first >> NIBBLE_BITS;
-    if flag & !(ODD | LEAF) != 0 {
-        return Err(Error::Flag);
-    }
-    let odd = flag & ODD != 0;
-    if !odd && first & MASK != 0 {
-        return Err(Error::Padding);
-    }
-    let offset = if odd { 1 } else { NIBBLES_PER_BYTE };
-    let path = Nibbles::from_bytes(bytes)?
-        .advance(offset)
-        .ok_or(Error::LengthOverflow)?;
+    let (path, leaf) = compact(bytes).map_err(|error| match error {
+        NodeError::EmptyPath => Error::Empty,
+        NodeError::PathFlag => Error::Flag,
+        NodeError::PathPadding => Error::Padding,
+        _ => Error::LengthOverflow,
+    })?;
     Ok(Compact {
-        path,
-        leaf: flag & LEAF != 0,
+        path: Nibbles {
+            backing: Backing::Packed(path.bytes),
+            start: path.start,
+            len: path.len,
+        },
+        leaf,
     })
 }
 

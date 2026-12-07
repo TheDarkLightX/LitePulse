@@ -1,11 +1,15 @@
 //! Verification of Ethereum Merkle Patricia trie paths (Yellow Paper, Appendix D).
 
 use alloc::vec::Vec;
-use litepulse_proof_core::path::{DIGEST_BYTES, descends, same_digest};
+use core::cell::RefCell;
+use litepulse_proof_core::{
+    path::{DIGEST_BYTES, same_digest},
+    trie::{self as checked, NodeError, Outcome, Source, WalkError},
+};
 
 use crate::{
-    hex_prefix::{self, Nibbles, RADIX},
-    rlp::{self, Item},
+    hex_prefix::{self, Nibbles},
+    rlp,
 };
 
 /// Width of an Ethereum Keccak-256 commitment and the inline-child threshold.
@@ -18,7 +22,7 @@ pub trait Hasher {
 }
 
 /// Canonical RLP encoding of an empty byte string, used as the empty trie preimage.
-pub const EMPTY_TRIE: &[u8] = &[0x80];
+pub const EMPTY_TRIE: &[u8] = &checked::EMPTY_TRIE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -33,18 +37,6 @@ pub enum Error {
     PathOverflow,
     ConflictingNode { hash: Digest },
     Allocation,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Reference<'a> {
-    Hash(Digest),
-    Inline(Item<'a>),
-}
-
-enum Step<'a, 'k> {
-    Done(Option<&'a [u8]>),
-    Leaf(Option<&'a [u8]>),
-    Next(Reference<'a>, Nibbles<'k>),
 }
 
 /// A lookup in previously admitted nodes. A missing result borrows the key prefix.
@@ -67,21 +59,11 @@ pub fn verify<'a>(
     key: Nibbles<'_>,
     proof: &[&'a [u8]],
 ) -> Result<Option<&'a [u8]>, Error> {
-    let mut nodes = proof.iter().copied();
     match traverse(
         hash,
         root,
         key,
-        |expected| {
-            let Some(bytes) = nodes.next() else {
-                return Ok(None);
-            };
-            if same_digest(&hash.hash(bytes), &expected) {
-                Ok(Some(bytes))
-            } else {
-                Err(Error::HashMismatch { expected })
-            }
-        },
+        |index, _| proof.get(index).copied(),
         |_, _, _| {},
     )? {
         Walk::Found(value) => Ok(Some(value)),
@@ -156,17 +138,40 @@ impl<'a, 'h, H: Hasher> NodeStore<'a, 'h, H> {
             self.hash,
             root,
             key,
-            |digest| {
-                let found = self
-                    .entries
+            |_, digest| {
+                self.entries
                     .binary_search_by_key(&digest, |entry| entry.0)
                     .ok()
                     .and_then(|index| self.entries.get(index))
-                    .map(|entry| entry.1);
-                Ok(found)
+                    .map(|entry| entry.1)
             },
             observe,
         )
+    }
+}
+
+struct Input<'h, H, R, O> {
+    hash: &'h H,
+    read: R,
+    observe: RefCell<O>,
+}
+
+impl<'a, H, R, O> Source<'a> for Input<'_, H, R, O>
+where
+    H: Hasher,
+    R: Fn(usize, Digest) -> Option<&'a [u8]>,
+    O: FnMut(usize, Option<Digest>, bool),
+{
+    fn read(&self, index: usize, reference: Digest) -> Option<&'a [u8]> {
+        (self.read)(index, reference)
+    }
+
+    fn hash(&self, bytes: &[u8]) -> Digest {
+        self.hash.hash(bytes)
+    }
+
+    fn observe(&self, depth: usize, digest: Option<Digest>, leaf: bool) {
+        (self.observe.borrow_mut())(depth, digest, leaf);
     }
 }
 
@@ -174,119 +179,41 @@ fn traverse<'a, 'k>(
     hash: &impl Hasher,
     root: Digest,
     key: Nibbles<'k>,
-    mut read: impl FnMut(Digest) -> Result<Option<&'a [u8]>, Error>,
-    mut observe: impl FnMut(usize, Option<Digest>, bool),
+    read: impl Fn(usize, Digest) -> Option<&'a [u8]>,
+    observe: impl FnMut(usize, Option<Digest>, bool),
 ) -> Result<Walk<'a, 'k>, Error> {
-    let mut reference = Reference::Hash(root);
-    let mut remaining = key;
-    let mut at_root = true;
-    loop {
-        let (item, digest) = match reference {
-            Reference::Inline(item) => (item, None),
-            Reference::Hash(digest) => {
-                let Some(bytes) = read(digest)? else {
-                    if at_root && root == hash.hash(EMPTY_TRIE) {
-                        return Ok(Walk::Absent);
-                    }
-                    let depth = key
-                        .len()
-                        .checked_sub(remaining.len())
-                        .ok_or(Error::PathOverflow)?;
-                    let path = key.prefix(depth).ok_or(Error::PathOverflow)?;
-                    return Ok(Walk::Missing { path, hash: digest });
-                };
-                if at_root && bytes == EMPTY_TRIE {
-                    return Ok(Walk::Absent);
-                }
-                if !at_root && bytes.len() < HASH_BYTES {
-                    return Err(Error::InvalidReference);
-                }
-                (rlp::decode(bytes).map_err(Error::Rlp)?, Some(digest))
-            }
-        };
-        let next = step(item, remaining)?;
-        observe(
-            key.len().saturating_sub(remaining.len()),
-            digest,
-            matches!(next, Step::Leaf(_)),
-        );
-        match next {
-            Step::Done(Some(value)) | Step::Leaf(Some(value)) => return Ok(Walk::Found(value)),
-            Step::Done(None) | Step::Leaf(None) => return Ok(Walk::Absent),
-            Step::Next(child, tail) => {
-                // Branches and extensions must consume a nonempty prefix.
-                if !descends(remaining.len(), tail.len()) {
-                    return Err(Error::PathOverflow);
-                }
-                reference = child;
-                remaining = tail;
-                at_root = false;
-            }
+    let input = Input {
+        hash,
+        read,
+        observe: RefCell::new(observe),
+    };
+    match checked::walk(&input, root, key.view()).map_err(walk_error)? {
+        Outcome::Found(value) => Ok(Walk::Found(value)),
+        Outcome::Absent => Ok(Walk::Absent),
+        Outcome::Missing { depth, digest } => {
+            let path = key.prefix(depth).ok_or(Error::PathOverflow)?;
+            Ok(Walk::Missing { path, hash: digest })
         }
     }
 }
 
-fn step<'a, 'k>(item: Item<'a>, key: Nibbles<'k>) -> Result<Step<'a, 'k>, Error> {
-    let mut fields = item.items().ok_or(Error::Arity)?;
-    let first = fields.next().ok_or(Error::Arity)?;
-    let second = fields.next().ok_or(Error::Arity)?;
-    if let Some(third) = fields.next() {
-        let branch = [first, second, third].into_iter().chain(fields);
-        return step_branch(branch, key);
-    }
-    let compact =
-        hex_prefix::decode(first.bytes().ok_or(Error::ExpectedBytes)?).map_err(Error::HexPrefix)?;
-    if compact.leaf {
-        let value = second.bytes().ok_or(Error::ExpectedBytes)?;
-        return Ok(Step::Leaf((compact.path == key).then_some(value)));
-    }
-    if compact.path.is_empty() {
-        return Err(Error::EmptyExtension);
-    }
-    let child = child_reference(second)?.ok_or(Error::InvalidReference)?;
-    Ok(match key.strip_prefix(compact.path) {
-        Some(tail) => Step::Next(child, tail),
-        None => Step::Done(None),
-    })
-}
-
-fn step_branch<'a, 'k>(
-    mut fields: impl Iterator<Item = Item<'a>>,
-    key: Nibbles<'k>,
-) -> Result<Step<'a, 'k>, Error> {
-    let selected = key.get(0).map(usize::from);
-    let mut child = None;
-    for nibble in 0..RADIX {
-        let reference = child_reference(fields.next().ok_or(Error::Arity)?)?;
-        if Some(nibble) == selected {
-            child = reference;
-        }
-    }
-    let value = fields
-        .next()
-        .ok_or(Error::Arity)?
-        .bytes()
-        .ok_or(Error::ExpectedBytes)?;
-    if fields.next().is_some() {
-        return Err(Error::Arity);
-    }
-    if selected.is_none() {
-        return Ok(Step::Done((!value.is_empty()).then_some(value)));
-    }
-    Ok(match child {
-        Some(child) => Step::Next(child, key.advance(1).ok_or(Error::PathOverflow)?),
-        None => Step::Done(None),
-    })
-}
-
-fn child_reference(item: Item<'_>) -> Result<Option<Reference<'_>>, Error> {
-    match item.bytes() {
-        Some([]) => Ok(None),
-        Some(bytes) => {
-            let hash = Digest::try_from(bytes).map_err(|_| Error::InvalidReference)?;
-            Ok(Some(Reference::Hash(hash)))
-        }
-        None if item.encoded().len() < HASH_BYTES => Ok(Some(Reference::Inline(item))),
-        None => Err(Error::InvalidReference),
+fn walk_error(error: WalkError) -> Error {
+    match error {
+        WalkError::Rlp(error) => Error::Rlp(error.into()),
+        WalkError::HashMismatch(expected) => Error::HashMismatch { expected },
+        WalkError::InvalidReference => Error::InvalidReference,
+        WalkError::PathOverflow => Error::PathOverflow,
+        WalkError::Node(error) => match error {
+            NodeError::Frame(error) => Error::Rlp(error.into()),
+            NodeError::TrailingBytes => Error::Rlp(rlp::Error::TrailingBytes),
+            NodeError::Arity => Error::Arity,
+            NodeError::ExpectedBytes => Error::ExpectedBytes,
+            NodeError::InvalidReference => Error::InvalidReference,
+            NodeError::EmptyExtension => Error::EmptyExtension,
+            NodeError::EmptyPath => Error::HexPrefix(hex_prefix::Error::Empty),
+            NodeError::PathFlag => Error::HexPrefix(hex_prefix::Error::Flag),
+            NodeError::PathPadding => Error::HexPrefix(hex_prefix::Error::Padding),
+            NodeError::PathOverflow => Error::HexPrefix(hex_prefix::Error::LengthOverflow),
+        },
     }
 }
