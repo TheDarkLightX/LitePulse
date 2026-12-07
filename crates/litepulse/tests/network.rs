@@ -223,5 +223,72 @@ fn zero_engine_connection_limit_is_refused_before_listening() {
         .unwrap();
     assert!(!answer.status.success());
     let error = String::from_utf8(answer.stderr).unwrap();
-    assert!(error.contains("Zero"), "{error}");
+    assert!(
+        error.contains("--authrpc.max-connections") && error.contains("positive whole number"),
+        "{error}"
+    );
+}
+
+#[test]
+fn invalid_startup_options_name_the_flag_and_a_fix_before_listening() {
+    // A missing secret must not mask an earlier configuration problem.
+    for (args, flag, fix) in [
+        (
+            &[
+                "--authrpc.listen",
+                "0.0.0.0:8551",
+                "--authrpc.jwtsecret",
+                "missing-key",
+            ][..],
+            "--authrpc.listen",
+            "Use loopback",
+        ),
+        (
+            &["--authrpc.allow-nonloopback"],
+            "--authrpc.listen",
+            "Set both",
+        ),
+        (
+            &[
+                "--authrpc.listen",
+                "127.0.0.1:8545",
+                "--authrpc.jwtsecret",
+                "missing-key",
+            ],
+            "--authrpc.listen",
+            "separate Engine port",
+        ),
+        (
+            &["--beacon", "http://localhost:8545"],
+            "--beacon",
+            "Beacon REST endpoint",
+        ),
+        (&["--beacon", "bad"], "--beacon", "HTTP URL without a path"),
+        (
+            &["--http.max-connections", "0"],
+            "--http.max-connections",
+            "--help",
+        ),
+        (
+            &["--state.window", "--beacon"],
+            "--state.window",
+            "needs a value",
+        ),
+        (&["--unknown-flag"], "--unknown-flag", "--help"),
+        (
+            &["--http.jwtsecret", "missing-key"],
+            "--http.jwtsecret",
+            "readable file",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_litepulse"))
+            .args(args)
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(message.contains(flag) && message.contains(fix), "{message}");
+        assert_eq!(message.lines().count(), 1, "{message}");
+        assert!(!message.contains("listening"), "{message}");
+    }
 }
