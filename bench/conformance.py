@@ -12,11 +12,11 @@
 `run` samples a workload from the upstream (the Go service) with freeze_workload.py, extends it
 to every method the Rust service checks and every constant method (`extend`), sends both
 services each request with compare.py attach and the paired driver, and judges the pairs
-(`verdict`). That is one cohort. A pair with a peer-availability refusal (AVAILABILITY_REFUSALS)
-is not judged, and a cohort can stop when a service loses readiness; their inputs are sent again
-in a fresh cohort at a new anchor, once both services are ready, until none is left or no further
-cohort fits before the deadline. `run` exits 1 when a block-pinned or constant pair differs, when
-a checked method has no identical pair, when no cohort completed, or when a completed cohort's
+(`verdict`). That is one cohort. A peer-availability refusal or a missing reference result
+against a checked candidate answer leaves the pair pending. A cohort can also stop when a service
+loses readiness. Pending families run again at a new anchor when both services are ready and
+another cohort fits before the deadline. `run` exits 1 when a block-pinned or constant pair differs,
+when a checked method has no identical pair, when no cohort completed, or when a completed cohort's
 anchor block was not confirmed on both services. `reserve` prints the longest one full cohort
 can take.
 `go-listeners` waits for the Go service's three loopback listeners and prints them as JSON.
@@ -299,10 +299,9 @@ def judge(runs):
     """Classifies every pair of the sealed compare.py runs, one cohort each, in the order they
     ran, and decides the conformance run.
 
-    A pair with a peer-availability refusal, and a pair of a cohort that stopped that was not
-    sent, not answered, or answered without block evidence, is left to a later cohort: it is
-    counted as unavailable, never as a difference. Its family is pending until a later cohort
-    sends it."""
+    A peer-availability refusal or missing reference result against a checked candidate answer
+    leaves the pair unavailable. A stopped cohort can also leave a pair unsent, unanswered or
+    without block evidence. The family stays pending until a later cohort can judge it."""
     counts = {method: Counter() for method in sorted(CHECKED_METHODS - report.UNPINNED_METHODS)}
     diagnostic = {method: Counter() for method in sorted(report.UNPINNED_METHODS)}
     differences, unanswered, unavailable, reasons, anchors, cohorts = [], [], [], [], [], []
@@ -417,6 +416,16 @@ def classify(case, left, right, written, pins):
     """One pair's label (identical, different KIND, unpinned, unanswered or unavailable) and a note."""
     if not report.matching_request(case, left, right):
         return "unanswered", NOT_SENT
+    reference_failure = {"rpc_error": "RPC error", "http_error": "HTTP error"}.get(left["outcome"])
+    if left["outcome"] == "ok" and left["result"] is None:
+        reference_failure = "null"
+    if (reference_failure
+            and right["outcome"] == "ok" and right["result"] is not None
+            and case["method"] not in report.CONSTANT_METHODS
+            # Check the candidate against the same anchor and snapshot used
+            # for pair evidence. The missing reference supplies no payload.
+            and pins.same_block(case, right, right) is not None):
+        return "unavailable", f"reference unavailable ({reference_failure})"
     refusals = [f"{name} refused for peer availability ({availability(row)}: {row['error']['message']})"
                 for name, row in (("Go", left), ("Rust", right)) if availability(row)]
     if refusals:

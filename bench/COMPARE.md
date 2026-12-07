@@ -293,8 +293,8 @@ cohort can take.
 anchor, and sends it. Sampling has one extra attempt for a transient read,
 paced like the original reads. It retries the same method and parameters
 and checks the final anchor as usual. The comparison keeps its own handling
-of unavailable pairs. Two conditions leave pairs of a cohort unjudged
-and send their inputs to the next cohort:
+of unavailable pairs. These conditions leave pairs of a cohort unjudged
+and send their families to the next cohort:
 
 - **A peer-availability refusal** on either side: application error `-32000`
   with one of the Rust service's messages for "no peer or head can serve this
@@ -302,8 +302,13 @@ and send their inputs to the next cohort:
   lists them: `every serving peer is answering another request`,
   `no eligible idle peer slots`, `no verified serving peers`,
   `no head yet: waiting for the consensus client` and
-  `latest verified head is stale`. Any other refusal against an answer is a
-  difference.
+  `latest verified head is stale`.
+- **Reference unavailable.** The Go service returned null, an RPC error or an HTTP error
+  while LitePulse returned a non-null answer supported by block evidence.
+  The next eligible cohort tries that family under the same pace and
+  deadline. An unavailable reference supplies no identical pair. Two
+  unequal non-null answers and a LitePulse null against a reference answer
+  count as differences.
 - **A cohort that stops**, for example when a service loses readiness: its
   pairs not sent, not answered, or answered without block evidence (the anchor
   was not confirmed after the requests) are left. Its judged pairs stand.
@@ -315,6 +320,23 @@ never sent without its cold case. Cohorts continue until no family is left
 and one cohort has completed, or until the services are not ready in time for
 the next cohort to finish before the deadline. Its time is the sampling plus
 the driving time of the families it sends, counted as for `reserve`.
+
+**Dial and recovery measurements.** Conformance can select LitePulse's
+execution peer dial mode. The default input uses the service's shipped
+default. The effective mode and exposure ceilings appear in the request
+trace header and the results. The trace records dial launch batches and
+uses the service entry clock for verified request timing.
+
+With recovery measurement selected, the harness checks that the service
+armed its operator control and sends one local service-manager signal
+after a successful comparison. The peer manager pauses new dials, drains
+prior attempts, then retires all serving slots together. The process
+continues with the same dial policy. The harness probes paced, pinned
+wallet reads and joins a checked result to the retirement marker on the
+trace clock. The recovery read window uses the largest observed default
+install-to-read timing in the fit cohort, rounded up. The comparison
+reserves this window and the local control time in advance. Incomplete
+measurements carry an explicit outcome in the dial result artifact.
 
 **Request set.** Every method the Rust service checks is asked on every case
 of the frozen workload ([WORKLOAD.md](WORKLOAD.md)), with one replicate, at

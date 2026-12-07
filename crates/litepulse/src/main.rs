@@ -453,6 +453,7 @@ struct Operations {
     retention: Retention,
     status: Status,
     usage: RwLock<Option<DiskUsage>>,
+    recovery: Option<Arc<managed_peers::RecoveryControl>>,
 }
 
 impl Operations {
@@ -531,6 +532,9 @@ impl Operations {
                 status["retainedMemory"] = self.retention.json(rpc, source, &self.status);
                 if let Some(trace) = rpc.request_trace() {
                     status["requestTrace"] = json!({"dropped": trace.dropped()});
+                }
+                if let Some(recovery) = &self.recovery {
+                    status["conformanceRecovery"] = json!(recovery.state());
                 }
                 Response::json(serde_json::to_vec(&status)?)
             };
@@ -615,6 +619,7 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    let service_entry = Instant::now();
     if env::args_os()
         .nth(1)
         .is_some_and(|command| command == "service")
@@ -632,6 +637,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     let Some(settings) = settings(authority)? else {
         print!("{}", settings::help());
         return Ok(());
+    };
+    let recovery = match env::var("LITEPULSE_CONFORMANCE_RECOVERY") {
+        Err(env::VarError::NotPresent) => None,
+        Ok(value)
+            if value == "1" && settings.request_trace.is_some() && settings.source.is_some() =>
+        {
+            Some(Arc::new(managed_peers::RecoveryControl::arm()?))
+        }
+        _ => {
+            return Err(
+                "LITEPULSE_CONFORMANCE_RECOVERY=1 requires a request trace and --beacon".into(),
+            );
+        }
     };
     let server = Server::with_status_reserve(
         bind_listener(settings.address, "--listen")?,
@@ -657,7 +675,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .checked_add(engine_connections)
                 .and_then(NonZeroUsize::new)
                 .ok_or_else(retention_overflow)?;
-            let trace = RequestTrace::new(path, connections, settings.trace_file_bytes);
+            let trace = RequestTrace::for_service(
+                path,
+                connections,
+                settings.trace_file_bytes,
+                service_entry,
+                settings.source.as_ref().map(|(_, config)| config),
+                recovery.is_some(),
+            );
             if settings.measure_peer_order {
                 trace.with_shadow()
             } else {
@@ -711,6 +736,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         retention,
         status,
         usage: RwLock::new(usage),
+        recovery: recovery.clone(),
     });
     let mut jobs = Vec::new();
     if let Some((listener, engine)) = engine_listener {
@@ -734,8 +760,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if let (Some(source), Some(peer_config)) = (&source, peer_config) {
         let (follower, stop) = (Arc::clone(&source.follower), shutdown.clone());
+        let measurements = rpc.request_trace().map(RequestTrace::measurements);
         jobs.push(Background::start("litepulse-peers", move || {
-            let result = managed_peers::run(follower, peer_config, stop.clone());
+            let result =
+                managed_peers::run(follower, peer_config, stop.clone(), measurements, recovery);
             if result.is_err() {
                 stop.stop();
             }

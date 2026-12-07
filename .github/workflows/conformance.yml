@@ -19,6 +19,15 @@ on:
     branches: ["conformance-check/**"]
   workflow_dispatch:
     inputs:
+      dial_mode:
+        description: LitePulse execution peer dial mode
+        type: choice
+        default: default
+        options: [default, adaptive, signed, fork]
+      measure_recovery:
+        description: Measure a verified read after the service drops its serving peers
+        type: boolean
+        default: false
       measure_peer_order:
         description: Record a verified shadow attempt for peer-order measurement
         type: boolean
@@ -59,12 +68,18 @@ jobs:
     steps:
       - name: Note the start of the job and the result folders
         env:
+          DIAL_MODE: ${{ inputs.dial_mode || 'default' }}
+          MEASURE_RECOVERY: ${{ inputs.measure_recovery || false }}
           MEASURE_PEER_ORDER: ${{ inputs.measure_peer_order || false }}
         run: |
           {
             echo "JOB_START=$(date +%s)"
             echo "CONFORMANCE_OUT=$RUNNER_TEMP/conformance-results"
             echo "CONFORMANCE_TRACE_REQUESTS=1"
+            echo "CONFORMANCE_DIAL_MODE=$DIAL_MODE"
+            if [ "$MEASURE_RECOVERY" = true ]; then
+              echo "CONFORMANCE_RECOVERY=1"
+            fi
             if [ "$MEASURE_PEER_ORDER" = true ]; then
               echo "CONFORMANCE_MEASURE_PEER_ORDER=1"
             fi
@@ -97,6 +112,8 @@ jobs:
           {
             echo "commit: $GITHUB_SHA"
             echo "network: pulsechain"
+            echo "dial mode requested: $CONFORMANCE_DIAL_MODE"
+            echo "measure recovery: ${CONFORMANCE_RECOVERY:-0}"
             echo "peer-order measurement: ${CONFORMANCE_MEASURE_PEER_ORDER:-0}"
             echo "job minutes: $JOB_MINUTES"
             echo "image: $ImageOS $ImageVersion, $(uname -srm)"
@@ -187,6 +204,9 @@ jobs:
       - name: Send both the same block-pinned and constant requests and compare the answers
         id: compare
         run: deploy/scripts/check-conformance.sh compare target/release/litepulse-bench
+      - name: Measure verified recovery after dropping the serving peers
+        if: steps.compare.outcome == 'success' && inputs.measure_recovery
+        run: deploy/scripts/check-conformance.sh recover
       - name: Save the final LitePulse status
         if: "!cancelled() && steps.compare.outcome != 'skipped' && steps.compare.outcome != ''"
         run: |
@@ -196,6 +216,19 @@ jobs:
       - name: Stop the Go service; record LitePulse's memory and check its logs
         if: always()
         run: deploy/scripts/check-conformance.sh finish
+      - name: Correlate dial and recovery observations
+        if: always() && steps.compare.outcome == 'success'
+        shell: bash
+        run: |
+          args=()
+          if [ "${CONFORMANCE_RECOVERY:-0}" = 1 ]; then
+            args+=(--probe "$CONFORMANCE_OUT/recovery-probe.json")
+          fi
+          python3.12 -B bench/dial_conformance.py summarize \
+            --trace "$CONFORMANCE_OUT/request-trace.jsonl" \
+            --status "$CONFORMANCE_OUT/litepulse-status.json" \
+            --mode "$CONFORMANCE_DIAL_MODE" "${args[@]}" \
+            --out "$CONFORMANCE_OUT/dial-conformance.json" | tee -a "$CHECK_RESULTS"
       - name: Check the results folder for addresses
         id: scan
         if: always()

@@ -57,6 +57,10 @@ def rows_for(item, upstream, candidate):
                    start_ns=0, end_ns=1, comparison={})
         if isinstance(answer, tuple):
             row.update(outcome="rpc_error", error_class=answer[0], error=answer[1])
+        elif answer is HTTP_ERROR:
+            row.update(outcome="http_error")
+        elif answer is NULL_RESULT:
+            row.update(outcome="ok", result=None)
         elif answer is None:
             row.update(outcome="timeout")
         else:
@@ -82,6 +86,8 @@ UNBOUND_METHODS = {"eth_getBalance", "eth_getTransactionCount", "eth_getCode", "
                    "eth_getUncleCountByBlockNumber", "eth_getTransactionByBlockNumberAndIndex"}
 # A pair answer that leaves the case unsent: the cohort stopped before it.
 UNSENT = object()
+NULL_RESULT = object()
+HTTP_ERROR = object()
 IN_USE = ("rpc_code:-32000", {"code": -32000, "message": "every serving peer is answering another request"})
 
 
@@ -406,6 +412,50 @@ class VerdictTest(unittest.TestCase):
         verdict = self.judge(pairs)
         self.assertEqual([item["kind"] for item in verdict["differences"]], ["outcome", "outcome"])
         self.assertEqual(verdict["pairs"]["unavailable"], 0)
+
+    def test_reference_null_and_error_wait_for_a_later_cohort(self):
+        body = block_result("0x29", PARENT)
+        missing = ("unavailable_state_or_history", {"code": -32000, "message": "header not found"})
+        block = case("cold/0/block", "eth_getBlockByNumber", ["0x29", True], scenario="block")
+        receipt = case("cold/0/receipt", "eth_getTransactionReceipt", [TX], scenario="receipt")
+        first = self.write(every_method_identical()
+                           + [(block, NULL_RESULT, body), (receipt, missing, receipt_result())])
+        initial = conformance.judge([first])
+        self.assertEqual(initial["pending"], ["0/block", "0/receipt"])
+        self.assertEqual(initial["pairs"]["identical"], 19)
+        self.assertEqual(initial["pairs"]["different"], 0)
+        self.assertEqual(initial["pairs"]["unavailable"], 2)
+        self.assertEqual([item["note"] for item in initial["unavailable"]],
+                         ["reference unavailable (null)", "reference unavailable (RPC error)"])
+
+        second = self.write([(block, body, body), (receipt, missing, receipt_result())])
+        final = conformance.judge([first, second])
+        self.assertEqual(final["pending"], ["0/receipt"])
+        self.assertEqual(final["pairs"]["identical"], 20)
+        self.assertEqual(final["pairs"]["different"], 0)
+        self.assertEqual(final["pairs"]["unavailable"], 3)
+        self.assertEqual([item["sent_again_in"] for item in final["unavailable"]], [2, 2, None])
+
+    def test_reference_http_error_is_unavailable_with_block_evidence(self):
+        block = case("cold/0/block", "eth_getBlockByNumber", ["0x29", True], scenario="block")
+        verdict = self.judge([(block, HTTP_ERROR, block_result("0x29", PARENT))])
+        self.assertEqual(verdict["pending"], ["0/block"])
+        self.assertEqual(verdict["pairs"]["identical"], 0)
+        self.assertEqual(verdict["unavailable"][0]["note"], "reference unavailable (HTTP error)")
+
+    def test_candidate_null_and_unverified_results_remain_differences(self):
+        body = block_result("0x29", PARENT)
+        wrong = block_result("0x29", ANCHOR["hash"])
+        method = "eth_getBlockByNumber"
+        pairs = [
+            (case("cold/0/reverse", method, ["0x29", True]), body, NULL_RESULT),
+            (case("cold/0/unequal", method, ["0x29", True]), body, wrong),
+            (case("cold/0/unbound", method, ["0x29", True]), NULL_RESULT, wrong),
+        ]
+        verdict = self.judge(pairs)
+        self.assertEqual(verdict["pairs"]["unavailable"], 0)
+        self.assertEqual([(item["case_id"], item["kind"]) for item in verdict["differences"]],
+                         [(item["case_id"], "value") for item, _, _ in pairs])
 
     def test_a_later_cohort_sends_the_families_left_by_a_stop_or_a_refusal(self):
         balance = [workload.WPLS, ANCHOR["number"]]

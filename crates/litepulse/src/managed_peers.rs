@@ -7,7 +7,7 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -32,7 +32,8 @@ use litepulse_wire::{
 use crate::{
     disk::DiskGuard,
     follow::Follower,
-    peers::{MAX_REMEMBERED_PEERS, PEER_REDIAL_DELAY},
+    peers::{MAX_REMEMBERED_PEERS, PEER_REDIAL_DELAY, SLOT_HOLD},
+    request_trace::{Measurement, TraceMeasurements, duration_ns},
     runtime::{SHUTDOWN_GRACE, Shutdown},
 };
 
@@ -52,6 +53,9 @@ const DISCOVERY_PASS: Duration = Duration::from_secs(30 * 60);
 const MANAGER_TICK: Duration = Duration::from_millis(50);
 // The outer deadline makes connection, proof, and worker join fit the shutdown grace.
 const CONNECT_WINDOW: Duration = SHUTDOWN_GRACE.saturating_sub(RANGE_TIMEOUT);
+// Existing dial work has at most one manager pass left. A caller holding a
+// slot at the end of that pass has at most one reply budget left.
+const RECOVERY_DRAIN: Duration = SHUTDOWN_GRACE.saturating_add(SLOT_HOLD);
 const REMEMBERED_PEERS: NonZeroUsize = nonzero(MAX_REMEMBERED_PEERS);
 // The incumbent's discv4 table seed age (vendor p2p/discover/table.go:55–57).
 const REMEMBERED_AGE: Duration = Duration::from_secs(5 * 24 * 60 * 60);
@@ -75,6 +79,32 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn trace_header(&self, recovery: bool) -> Measurement {
+        let limits = self.limits();
+        let dial_mode = if self.adaptive {
+            "adaptive"
+        } else if matches!(self.order, Order::CompatibleFork) {
+            "fork"
+        } else {
+            "signed"
+        };
+        Measurement::Header {
+            schema: 1,
+            clock: "service_entry",
+            dial_mode,
+            discovery: self.discovery,
+            recovery,
+            hold: HOLD,
+            max_inflight: limits.inflight.get(),
+            max_launches: MAX_OUTBOUND,
+            launch_window_ns: duration_ns(PEER_REDIAL_DELAY),
+            retry_ns: duration_ns(limits.retry_delay),
+            refusal_ns: duration_ns(limits.refusal_delay),
+            connect_ns: duration_ns(limits.connect_timeout),
+            proof_ns: duration_ns(RANGE_TIMEOUT),
+        }
+    }
+
     fn limits(&self) -> Limits {
         let discovery = if self.discovery {
             // The current and legacy files each retain at most one book.
@@ -124,7 +154,54 @@ impl Config {
     }
 }
 
-pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::Result<()> {
+/// Optional, operator-only measurement control. Ordinary service never registers
+/// this signal or changes its peer lifecycle handling.
+pub struct RecoveryControl {
+    requested: Arc<AtomicBool>,
+    state: Mutex<&'static str>,
+    signal: signal_hook::SigId,
+}
+
+impl RecoveryControl {
+    pub fn arm() -> io::Result<Self> {
+        let requested = Arc::new(AtomicBool::new(false));
+        let signal =
+            signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(&requested))?;
+        Ok(Self {
+            requested,
+            state: Mutex::new("armed"),
+            signal,
+        })
+    }
+
+    pub fn state(&self) -> &'static str {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, state: &'static str) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+}
+
+impl Drop for RecoveryControl {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.signal);
+    }
+}
+
+pub fn run(
+    follower: Arc<Follower>,
+    config: Config,
+    shutdown: Shutdown,
+    trace: Option<TraceMeasurements>,
+    recovery: Option<Arc<RecoveryControl>>,
+) -> io::Result<()> {
     let start = Instant::now();
     let mut pool = PeerPool::new_guarded(
         config.key.clone(),
@@ -149,6 +226,8 @@ pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::R
     let mut next_discovery = start;
     let mut had_peer = false;
     let mut exhausted_logged = false;
+    let mut recovery_deadline = None;
+    let mut consumed = false;
     while !shutdown.is_stopping() {
         let now = Instant::now();
         let peers = follower.peers();
@@ -160,13 +239,62 @@ pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::R
                 *slot = None;
             }
         }
+        if let Some(control) = recovery.as_ref() {
+            if !consumed && control.requested.swap(false, Ordering::Relaxed) {
+                consumed = true;
+                control.set("draining");
+                recovery_deadline = Some(now + RECOVERY_DRAIN);
+            }
+            if let Some(deadline) = recovery_deadline {
+                let result = if now >= deadline {
+                    Some((now, "drain_timeout", 0))
+                } else if pool.inflight() == 0 {
+                    peers
+                        .drop_for_recovery()
+                        .map_err(io::Error::other)?
+                        .map(|(at, dropped)| {
+                            let outcome = if dropped == 0 {
+                                "no_serving_peers"
+                            } else {
+                                "dropped"
+                            };
+                            (at, outcome, dropped)
+                        })
+                } else {
+                    None
+                };
+                if let Some((at, outcome, dropped)) = result {
+                    for slot in &mut held {
+                        if let Some(id) = *slot
+                            && !peers.managed_connected(id)
+                        {
+                            pool.retire(id, None, at).map_err(io::Error::other)?;
+                            *slot = None;
+                        }
+                    }
+                    if let Some(trace) = &trace {
+                        trace.record(Measurement::Recovery {
+                            at_ns: trace.at(at),
+                            outcome,
+                            dropped,
+                            dials_before: pool.attempts(),
+                        });
+                    }
+                    control.set(outcome);
+                    recovery_deadline = None;
+                    continue;
+                }
+            }
+        }
         let mut held_count = held.iter().flatten().count();
         let exhausted = config.dial_guard.as_ref().is_some_and(DialGuard::exhausted);
         if exhausted && !exhausted_logged {
             log_event("dial_budget_exhausted", start, held_count);
             exhausted_logged = true;
         }
-        if let Some(probe) = peers.managed_probe() {
+        if recovery_deadline.is_none()
+            && let Some(probe) = peers.managed_probe()
+        {
             let need_discovery = config.discovery && !exhausted && held_count < HOLD;
             if !need_discovery && let Some(worker) = pass.as_ref() {
                 worker.cancel();
@@ -197,7 +325,19 @@ pub fn run(follower: Arc<Follower>, config: Config, shutdown: Shutdown) -> io::R
                 .map_err(io::Error::other)?;
             // Use the same conservative timestamp for all launches in this batch.
             let launched_at = Instant::now();
-            dial_times.extend((before..pool.attempts()).map(|_| launched_at));
+            let total = pool.attempts();
+            dial_times.extend((before..total).map(|_| launched_at));
+            if total != before
+                && let Some(trace) = &trace
+            {
+                trace.record(Measurement::Dials {
+                    at_ns: trace.at(launched_at),
+                    launched: total - before,
+                    total,
+                    inflight: pool.inflight(),
+                    in_window: dial_times.len(),
+                });
+            }
         }
         let wait = if pool.inflight() == 0 {
             shutdown.wait_timeout(MANAGER_TICK);
