@@ -40,6 +40,29 @@ pub struct RequestTrace {
 impl RequestTrace {
     /// The queue admits one completed item per configured RPC connection.
     pub fn new(path: PathBuf, connections: NonZeroUsize, file_limit: Option<NonZeroU64>) -> Self {
+        Self::open(path, connections, file_limit, Instant::now(), None)
+    }
+
+    /// Attach the effective peer configuration and use the service entry clock.
+    pub fn for_service(
+        path: PathBuf,
+        connections: NonZeroUsize,
+        file_limit: Option<NonZeroU64>,
+        service_entry: Instant,
+        peers: Option<&crate::managed_peers::Config>,
+        recovery: bool,
+    ) -> Self {
+        let header = peers.map(|peers| peers.trace_header(recovery));
+        Self::open(path, connections, file_limit, service_entry, header)
+    }
+
+    fn open(
+        path: PathBuf,
+        connections: NonZeroUsize,
+        file_limit: Option<NonZeroU64>,
+        origin: Instant,
+        header: Option<Measurement>,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(connections.get());
         let (done, completion) = mpsc::channel();
         let dropped = Arc::new(AtomicU64::new(0));
@@ -56,16 +79,29 @@ impl RequestTrace {
                     options.mode(0o600);
                 }
                 let file = options.open(path);
-                write_records(file.ok(), receiver, &writer_drops, file_limit);
+                write_records(
+                    file.ok(),
+                    header.map(Line::Measurement).into_iter().chain(receiver),
+                    &writer_drops,
+                    file_limit,
+                );
                 let _ = done.send(());
             });
         Self {
-            origin: Instant::now(),
+            origin,
             next_id: AtomicU64::new(0),
             sender,
             shadow: None,
             dropped,
             done: std::sync::Mutex::new(completion),
+        }
+    }
+
+    pub fn measurements(&self) -> TraceMeasurements {
+        TraceMeasurements {
+            origin: self.origin,
+            sender: self.sender.clone(),
+            dropped: Arc::clone(&self.dropped),
         }
     }
 
@@ -130,7 +166,7 @@ impl RequestTrace {
 
 fn write_records(
     mut file: Option<File>,
-    records: Receiver<Line>,
+    records: impl IntoIterator<Item = Line>,
     dropped: &AtomicU64,
     limit: Option<NonZeroU64>,
 ) {
@@ -236,6 +272,7 @@ impl Pending<'_> {
 enum Line {
     Request(Box<Record>),
     Shadow(ShadowRecord),
+    Measurement(Measurement),
 }
 
 #[derive(Serialize)]
@@ -297,6 +334,58 @@ impl ShadowRecord {
             result_hash: result.ok(),
         }
     }
+}
+
+/// Metadata from the manager uses the same writer, clock and drop counter as RPC records.
+pub struct TraceMeasurements {
+    origin: Instant,
+    sender: SyncSender<Line>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl TraceMeasurements {
+    pub(crate) fn at(&self, at: Instant) -> u64 {
+        ns(self.origin, at)
+    }
+
+    pub(crate) fn record(&self, entry: Measurement) {
+        if self.sender.try_send(Line::Measurement(entry)).is_err() {
+            self.dropped.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Measurement {
+    Header {
+        schema: u8,
+        clock: &'static str,
+        dial_mode: &'static str,
+        discovery: bool,
+        recovery: bool,
+        hold: usize,
+        max_inflight: usize,
+        max_launches: usize,
+        launch_window_ns: u64,
+        retry_ns: u64,
+        refusal_ns: u64,
+        connect_ns: u64,
+        proof_ns: u64,
+    },
+    Dials {
+        at_ns: u64,
+        launched: usize,
+        total: usize,
+        inflight: usize,
+        in_window: usize,
+    },
+    Recovery {
+        at_ns: u64,
+        outcome: &'static str,
+        dropped: usize,
+        dials_before: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -582,6 +671,61 @@ fn method_name(method: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::rpc::envelope::{RpcError, encode};
+
+    #[test]
+    fn service_header_precedes_measurements_and_requests() {
+        let path = std::env::temp_dir().join(format!(
+            "litepulse-dial-header-{}.jsonl",
+            std::process::id()
+        ));
+        let origin = Instant::now();
+        let reply_ns = duration_ns(litepulse_wire::session::RANGE_TIMEOUT);
+        let retry_ns = duration_ns(crate::peers::PEER_REDIAL_DELAY);
+        // One measurement and one completed request can await the writer.
+        let connections = NonZeroUsize::new(2).unwrap();
+        let header = Measurement::Header {
+            schema: 1,
+            clock: "service_entry",
+            dial_mode: "signed",
+            discovery: true,
+            recovery: false,
+            hold: 1,
+            max_inflight: 1,
+            max_launches: 1,
+            launch_window_ns: retry_ns,
+            retry_ns,
+            refusal_ns: retry_ns,
+            connect_ns: reply_ns,
+            proof_ns: reply_ns,
+        };
+        let sink = RequestTrace::open(path.clone(), connections, None, origin, Some(header));
+        let measurements = sink.measurements();
+        let at_ns = measurements.at(Instant::now());
+        measurements.record(Measurement::Dials {
+            at_ns,
+            launched: 1,
+            total: 1,
+            inflight: 1,
+            in_window: 1,
+        });
+        let body = br#"{"jsonrpc":"2.0","method":"eth_chainId","id":1}"#;
+        encode(Some(&sink), body, |_, _| Ok(serde_json::json!("0x171"))).unwrap();
+        drop(measurements);
+        sink.finish(Instant::now() + crate::runtime::SHUTDOWN_GRACE);
+        let capture = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let rows: Vec<serde_json::Value> = capture
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["kind"], "header");
+        assert_eq!(rows[0]["dial_mode"], "signed");
+        assert_eq!(rows[1]["kind"], "dials");
+        assert_eq!(rows[1]["at_ns"], at_ns);
+        assert_eq!(rows[2]["method"], "eth_chainId");
+        assert!(rows[2]["started_ns"].as_u64().unwrap() >= at_ns);
+    }
 
     #[test]
     fn writes_one_sanitized_record_per_batch_item() {

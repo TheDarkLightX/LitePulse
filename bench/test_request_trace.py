@@ -48,6 +48,21 @@ def recorded_shape():
     }
 
 
+def recorded_pair():
+    parent = recorded_shape()
+    second = "dd" * 32
+    parent["events"][7]["eligible"] = 2
+    parent["events"].insert(9, {"kind": "candidate", "peer": second, "state": "eligible",
+                                "rank": 1, "primary_ns": 5, "secondary_ns": None})
+    shadow = {
+        "kind": "shadow", "schema": 1, "request_id": parent["request_id"], "pin_hash": PIN,
+        "peer": second, "started_ns": 13, "finished_ns": 15, "duration_ns": 2, "deadline_ns": 17,
+        "wire_started_ns": 13, "wire_deadline_ns": 17, "warm": True, "checks_freshness": False,
+        "outcome": "accepted", "result_hash": HASH,
+    }
+    return parent, shadow
+
+
 class TraceReaderTests(unittest.TestCase):
     def test_reads_record_and_checks_its_driver_id(self):
         with TemporaryDirectory() as directory:
@@ -69,17 +84,7 @@ class TraceReaderTests(unittest.TestCase):
             self.assertEqual(check_conformance(directory, batch), 2)
 
     def test_checks_shadow_pin_rank_and_parent_budget(self):
-        parent = recorded_shape()
-        second = "dd" * 32
-        parent["events"][7]["eligible"] = 2
-        parent["events"].insert(9, {"kind": "candidate", "peer": second, "state": "eligible",
-                                    "rank": 1, "primary_ns": 5, "secondary_ns": None})
-        shadow = {
-            "kind": "shadow", "schema": 1, "request_id": parent["request_id"], "pin_hash": PIN,
-            "peer": second, "started_ns": 13, "finished_ns": 15, "duration_ns": 2, "deadline_ns": 17,
-            "wire_started_ns": 13, "wire_deadline_ns": 17, "warm": True, "checks_freshness": False,
-            "outcome": "accepted", "result_hash": HASH,
-        }
+        parent, shadow = recorded_pair()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "request-trace.jsonl"
 

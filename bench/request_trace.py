@@ -100,6 +100,20 @@ RECORD = {
 }
 
 
+DIAL_MODES = ("adaptive", "signed", "fork")
+MEASUREMENTS = {
+    "header": {
+        "schema": RECORD["schema"], "clock": choice("service_entry"), "dial_mode": choice(*DIAL_MODES),
+        "recovery": lambda value: type(value) is bool, "discovery": lambda value: type(value) is bool,
+        **{field: uint for field in ("hold", "max_inflight", "max_launches", "launch_window_ns",
+                                   "retry_ns", "refusal_ns", "connect_ns", "proof_ns")},
+    },
+    "dials": {field: uint for field in ("at_ns", "launched", "total", "inflight", "in_window")},
+    "recovery": {"at_ns": uint, "outcome": choice("dropped", "no_serving_peers", "drain_timeout"),
+                 "dropped": uint, "dials_before": uint},
+}
+
+
 DIRECT_ACCOUNT_METHODS = frozenset(("eth_getBalance", "eth_getTransactionCount"))
 SHADOW = {
     "kind": choice("shadow"), "schema": RECORD["schema"], "request_id": uint,
@@ -287,21 +301,30 @@ def unique_object(pairs):
     return value
 
 
-def read_trace(path):
+def entries(path):
+    """Yield validated request and measurement rows."""
     parents = {}
-    shadows = {}
+    shadows = set()
+    saw_header = False
     with Path(path).open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             try:
                 require(line.endswith("\n"), "partial line")
                 record = json.loads(line, object_pairs_hook=unique_object)
-                if isinstance(record, dict) and record.get("kind") == "shadow":
-                    object_fields(record, SHADOW)
-                    request_id = record["request_id"]
-                    require(request_id in parents, "shadow has no preceding parent")
+                kind = record.get("kind") if isinstance(record, dict) else None
+                if isinstance(kind, str) and kind in MEASUREMENTS:
+                    tagged(record, MEASUREMENTS)
+                    if kind == "header":
+                        require(line_number == 1, "trace header must be first")
+                        saw_header = True
+                    else:
+                        require(saw_header, "measurement needs a trace header")
+                elif kind == "shadow":
+                    request_id = record.get("request_id")
+                    require(uint(request_id) and request_id in parents, "shadow has no preceding parent")
                     require(request_id not in shadows, "duplicate shadow")
                     validate_shadow(record, parents[request_id])
-                    shadows[request_id] = record
+                    shadows.add(request_id)
                 else:
                     validate(record)
                     request_id = record["request_id"]
@@ -309,11 +332,22 @@ def read_trace(path):
                     parents[request_id] = record
             except ValueError as error:
                 raise ValueError(f"line {line_number}: {error}") from None
-    return list(parents.values()), shadows
+            yield record
+
+
+def read_trace(path):
+    parents = []
+    shadows = {}
+    for row in entries(path):
+        if row.get("kind") == "shadow":
+            shadows[row["request_id"]] = row
+        elif "request_id" in row:
+            parents.append(row)
+    return parents, shadows
 
 
 def records(path):
-    return iter(read_trace(path)[0])
+    return (row for row in entries(path) if "request_id" in row and row.get("kind") != "shadow")
 
 
 def check_conformance(directory, trace):

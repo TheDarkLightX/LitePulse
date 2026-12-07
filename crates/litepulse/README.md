@@ -518,7 +518,7 @@ when the flag is absent, including for an installed service. The writer
 creates a new file with owner-only permissions. Choose a fresh path outside
 the watched chain directories for each service run.
 
-Each entry has a service-local request ID, method, optional SHA-256 of the
+Each request entry has a service-local request ID, method, optional SHA-256 of the
 wire RPC ID and parameters, cache verdict, and ordered events. Pin events
 give the checked block number and hash. Local or unresolved requests can
 have an empty pin history. Each peer scan records its eligibility and rank
@@ -540,6 +540,13 @@ positive file cap uses the same units as the disk flags. It does not rotate
 or replace the file. Instrumentation takes local CPU time. Peer budgets,
 verification and response rules use the same clocks and decisions with
 the trace enabled or disabled.
+
+For a service with a consensus source, the first line gives the effective
+dial mode and exposure ceilings. Dial batches in the trace share the
+service entry clock with the request records. The opt-in conformance
+recovery control uses an operator signal to retire serving peers once,
+after earlier dials drain. The service records the retirement time and
+continues using the configured dial policy.
 
 The conformance artifact includes `request-trace.jsonl`. Run
 `python3.12 -B bench/request_trace.py FILE --require-records` from the
