@@ -252,10 +252,15 @@ fn reached_value<'a>(result: Walk<'a, '_>) -> Result<Option<&'a [u8]>, Error> {
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_singleton_root(address: Address, slim: &[u8]) -> Digest {
+pub(crate) fn fixture_singleton_leaf(address: Address, slim: &[u8]) -> Vec<u8> {
     let key = state::secure_account_key(&Keccak, &address);
     let full = full_account(slim).unwrap();
-    Keccak.hash(&leaf_node(path(&key).unwrap(), &full).unwrap())
+    leaf_node(path(&key).unwrap(), &full).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_singleton_root(address: Address, slim: &[u8]) -> Digest {
+    Keccak.hash(&fixture_singleton_leaf(address, slim))
 }
 
 #[cfg(test)]
