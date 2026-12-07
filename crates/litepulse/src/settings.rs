@@ -141,7 +141,7 @@ fn rows() -> Vec<Row> {
             "--http.jwtsecret",
             "file path",
             none(),
-            "Require an HS256 bearer token on every request; a nonloopback listen address needs one.",
+            "Require an HS256 bearer token on every request. A nonloopback listener requires this option or --http.unauthenticated.",
         ),
         row(
             HttpUnauthenticated,
@@ -155,21 +155,21 @@ fn rows() -> Vec<Row> {
             "--trace-requests",
             "file path",
             none(),
-            "Record JSON-RPC request decisions in a new JSON Lines file.",
+            "Record JSON-RPC request decisions in a new, owner-only JSON Lines file. LITEPULSE_TRACE_REQUESTS supplies the path when the flag is absent.",
         ),
         row(
             TraceFileBytes,
             "--trace-requests-max-bytes",
             "bytes",
             none(),
-            "Stop recording before the trace exceeds this file size.",
+            "Stop recording before the trace exceeds this file size. Requires a trace path.",
         ),
         row(
             MeasurePeerOrder,
             "--measure-peer-order",
             "switch",
             "off".into(),
-            "Measure the second-ranked peer for uncached balance and nonce reads during conformance.",
+            "Measure an isolated second-peer attempt for uncached balance and nonce reads. Requires --beacon and tracing. For measurement only.",
         ),
         row(
             Beacon,
@@ -197,7 +197,7 @@ fn rows() -> Vec<Row> {
             "--no-discovery",
             "switch",
             "off".into(),
-            "Discover PulseChain peers by default.",
+            "Disable peer discovery. Requires --peers.",
         ),
         row(
             NoTransactionRelay,
@@ -370,6 +370,16 @@ pub(super) fn help() -> String {
         )
         .expect("writing to String");
     }
+    help.push_str(
+        "\nStartup checks:\n\
+         Use separate RPC, Engine and Beacon listeners. Engine needs both \
+         --authrpc.listen and --authrpc.jwtsecret. Keep Engine on loopback \
+         or opt in with --authrpc.allow-nonloopback on an isolated network.\n\
+         A configured chain source requires a writable --datadir for this instance \
+         and network. Choose a new directory if it is in use or belongs to another network.\n\
+         The dashboard shows readiness and a next step. For systemd installation \
+         and verified balance checks, run litepulse service --help.\n",
+    );
     help
 }
 
@@ -381,6 +391,8 @@ mod tests {
     fn reference_matches_shipped_flag_schema() {
         let reference: Vec<_> = include_str!("../README.md")
             .lines()
+            .skip_while(|line| !line.starts_with("| Flag |"))
+            .take_while(|line| line.starts_with('|'))
             .filter(|line| line.starts_with("| `--"))
             .collect();
         let expected: Vec<_> = rows()

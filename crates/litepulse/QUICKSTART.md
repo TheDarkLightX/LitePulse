@@ -1,15 +1,16 @@
 # Run LitePulse
 
-LitePulse needs a trusted PulseChain Beacon REST endpoint. It discovers execution
-peers and checks their state proofs against headers anchored to that Beacon node.
+LitePulse 0.2.0 needs a trusted PulseChain Beacon REST endpoint for verified
+state reads. It discovers execution peers and checks their proofs against
+headers anchored to that Beacon node.
 
 ## Install as a background service (Linux)
 
 One command installs LitePulse together with lighthouse-pulse, the PulseChain
 consensus client that LitePulse trusts. Both run as background services that
 start at boot and restart after a failure. The command waits until LitePulse
-answers a balance read it has verified, or until a service fails. Ctrl-C ends
-only the wait; the services keep running. Set `LITEPULSE_WAIT=SECONDS` to
+answers a balance read it has verified, or until a service fails. Ctrl-C
+during that wait leaves the services running. Set `LITEPULSE_WAIT=SECONDS` to
 bound the wait.
 
 ```sh
@@ -20,23 +21,25 @@ The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
 and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
 release archive and checks it against the checksum file published with the
 release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
-written in the installer itself. GitLab.com allows each address 60
-unauthenticated requests an hour. If a download server answers with a
-temporary error, the installer says so, waits as long as the server asks (or
-1 s, doubling), and tries again for up to an hour in all. Nothing needs
-editing. The installer's own options:
+written in the installer itself. For a transient HTTP error, the installer
+honours a numeric Retry-After or sleeps one second and doubles the delay on
+successive retries. Retry waits are capped at an hour per download.
+The installer's own options:
 
 - `--archive FILE` installs LitePulse from a release archive already on this
   machine; `FILE.sha256` must sit beside it.
 - `--lighthouse-archive FILE` uses a lighthouse-pulse archive you already
-  have, after the same checksum check.
+  have. It must match the checksum built into the installer. Both archive
+  options also accept the `--archive=FILE` or `--lighthouse-archive=FILE` form.
 - `--no-wait` returns once the services have started.
 - `--dry-run` downloads and checks both archives, prints the two unit files
-  the install would write, and exits without installing or starting anything.
+  the install would write, and exits without binding ports, installing or
+  starting services.
 - `-h` or `--help` prints the installer's usage and exits before any check or
   download. Under `curl ... | sh`, pass options after `sh -s --`.
 
-`LITEPULSE_VERSION` selects the release to download. The wrapper accepts
+`LITEPULSE_VERSION` selects the release to download and defaults to
+`v0.2.0`. The wrapper accepts
 `--network`, `--listen`, `--engine-port`, `--beacon-port` and `--p2p-port`.
 The LitePulse release archive contains one executable named `litepulse`.
 The consensus portable archive contains `lighthouse` at its top level.
@@ -82,24 +85,58 @@ to them are optional, since outbound connections suffice:
 
 Pass `--listen`, `--engine-port`, `--beacon-port` or `--p2p-port` to the
 installer to choose others, and `--network pulsechain-testnet-v4` for the
-testnet. `--listen` must be a loopback address. The install checks that every
-port is free before it writes any file. `--dry-run` prints both unit files and
-changes nothing.
+testnet. `--listen` must have a loopback IP and a fixed, nonzero port. A real
+install probes the required TCP and UDP ports before writing files. An
+upgrade stops the existing units first to free their ports. The dry run
+validates the plan without probing ports.
 
 ### Install from unpacked archives
 
 Run the following command with the unpacked executables to install and get
-a verified balance in one step. Append a whole number of seconds to
-`--wait` to bound status polling.
+a verified balance in one step. The command returns success after the
+services are running, readiness passes and a balance reply names its
+verified block. Append a whole number of seconds after `--wait` to set
+the polling budget, or leave the number off to wait until success or a
+unit failure. An in-flight status check can finish after the budget.
+Ctrl-C ends the wait and leaves the services running.
 
 ```sh
 "$LITEPULSE_BIN" service install --lighthouse "$LIGHTHOUSE_BIN" --wait
 ```
 
-Choose different TCP ports for the RPC, Engine, Beacon REST and consensus
-peer-to-peer listeners on the same address. An existing install keeps the
-network in `service.json`. To change networks, back up the data and use
-`service uninstall --purge` before installing the other network.
+Use `litepulse service --help` or `litepulse service -h` for the native
+commands. Native install accepts `--lighthouse FILE`, `--network NAME`,
+`--listen IP:PORT`, `--engine-port PORT`, `--beacon-port PORT`,
+`--p2p-port PORT`, `--dry-run` and `--wait [SECONDS]`. A fresh install
+requires the lighthouse executable. An upgrade can reuse the installed
+copy. Native `--dry-run` validates the plan and prints the units. It
+skips executable and port probes.
+
+### Install refusals
+
+The wrapper checks option names, required values and the numeric format of
+the wait setting before obtaining archives. Once it can run the LitePulse executable, it
+checks the service plan before obtaining the lighthouse-pulse archive.
+
+| Diagnostic | Repair |
+| --- | --- |
+| An option `is not an install option` or `needs a value` | Run the help for the command you invoked and supply the required file, network or port. |
+| `LITEPULSE_WAIT must be a whole number of seconds` or `--wait needs a whole number of seconds` | Use whole seconds or omit the number for an open-ended wait. |
+| `--archive needs the release archive and its adjacent .sha256 file` or `LitePulse archive checksum mismatch` | Put the archive and its matching checksum side by side. Use the checksum for the selected release archive. |
+| `The LitePulse checksum file must contain one SHA-256 digest` | Use the checksum file that was published for the selected archive. |
+| `The release archive must contain exactly one litepulse executable` | Use the packaged archive for this architecture. A file without its executable bit is also refused. |
+| `lighthouse-pulse archive checksum mismatch` or `The portable archive needs an executable named lighthouse at its top level` | Supply the portable archive matching the installer and architecture. For native install pass its unpacked executable to `--lighthouse`. |
+| `--lighthouse FILE is required`, `--lighthouse could not run` or `--lighthouse is not lighthouse-pulse` | Pass the executable from the lighthouse-pulse portable archive for the machine's architecture. |
+| `systemd is not running` | Use Linux with a running systemd instance, or follow the source or Docker instructions below. |
+| `--listen for the systemd service must be on loopback` or `--listen requires a fixed nonzero port` | Choose a loopback IP and an unused fixed port. |
+| A port `must be nonzero`, needs the next port for QUIC, or the listeners `overlap` | Give the RPC, Engine, Beacon REST and consensus peer-to-peer TCP listeners distinct nonzero ports. Leave the peer-to-peer UDP port and its next port free. |
+| `TCP ... is unavailable` or `UDP ... is unavailable` | Use the port option named in the message to choose a free port. |
+| `--network is unknown` | Set the network to `pulsechain` or `pulsechain-testnet-v4`. |
+| `--network differs from service.json` | Use the recorded network. To replace it, back up the data and run `service uninstall --purge` before installing for the other network. |
+
+See [installer archive tests](../../bench/test_install_entrypoint.py) and
+[service plan tests](src/service.rs). The direct RPC command's
+[startup refusals](README.md#startup-refusals) apply separately.
 
 ### Manage the services
 
@@ -107,7 +144,8 @@ network in `service.json`. To change networks, back up the data and use
 litepulse service status            # both services, lighthouse's sync, readiness, a verified read
 litepulse service status --wait     # wait until all of that is good, or a service fails
 litepulse service logs -f           # follow both services' logs
-litepulse service stop              # stop both; start starts both again
+litepulse service stop              # stop both
+litepulse service start             # start both again
 litepulse service uninstall         # remove both services and programs; keep the data and choices
 litepulse service uninstall --purge # also delete the data, and the litepulse account if the install created it
 ```
@@ -146,8 +184,8 @@ LitePulse keeps its node key and remembered peers in `litepulse/`.
 
 ### How long it takes
 
-The install is one command; the wallet needs one settings change. The
-repository's Install workflow (`.github/workflows/install.yml`) measures the
+The following measurements are from development builds before 0.2.0.
+The repository's Install workflow (`.github/workflows/install.yml`) measures the
 rest on fresh GitHub-hosted Ubuntu 24.04 machines (4 CPUs, 16 GB of memory,
 systemd 255) against PulseChain mainnet. Four runs on 2026-12-05 gave:
 
@@ -198,8 +236,9 @@ Wait until `litepulse service status` exits 0. Then, in your wallet's network
 settings, open the PulseChain network (chain ID 369) and change its RPC URL to
 `http://127.0.0.1:8545`, or add that URL and select it. If the wallet has no
 PulseChain network, add one with chain ID `369`, currency symbol `PLS` and that
-RPC URL. A web page cannot do this step for you: under EIP-3085, wallets refuse
-a page's request to add an `http:` RPC URL or a chain ID they already have.
+RPC URL. The dashboard can copy the endpoint and ask the browser wallet
+to add the network. If the wallet rejects the request, enter the displayed
+settings manually.
 
 ### Other systems
 
@@ -234,9 +273,13 @@ cargo build --locked --release -p litepulse
 
 ## Check readiness and read a balance
 
-Open `http://127.0.0.1:8546` for the dashboard. `/ready` returns HTTP 200 when
-all checks pass. While they are pending, `/api/status` shows which checks are
-still waiting.
+Open the wallet RPC URL in a browser for the dashboard. The overview
+shows whether verified reads are ready, what is blocking, what to do next,
+head freshness, peers by kind, held history bounds and trace drops. Use
+**Pause updates** to keep the observed sample in view. With JavaScript
+blocked, open the dashboard's raw-status link. The `/ready` endpoint
+returns HTTP 200 when all checks pass and 503 otherwise. `/api/status`
+includes the checks and observations the dashboard uses.
 
 In another terminal, request the balance of the zero address at `latest`.
 
@@ -250,6 +293,14 @@ curl -fsSi http://127.0.0.1:8546/ \
 A successful reply has a hexadecimal quantity in `result` and an
 `x-litepulse-state-block-hash` header identifying the block used to verify it.
 `eth_getBalance` reports the balance in wei.
+
+For a local diagnostic run, set `--trace-requests PATH` to a new filename.
+The owner-only JSON Lines trace records decisions and fingerprints, and
+the dashboard reports dropped records. The separate
+`--measure-peer-order` mode is opt-in for conformance measurement. Keep
+it off when serving normal traffic. See the
+[trace reference](README.md#request-decision-trace) and the
+[Verus reproduction instructions](RELIABILITY.md#checked-rust-decisions).
 
 The source check repeats the build and query in a fresh snapshot of `HEAD` and
 reports snapshot, build, and launch-to-balance times. Set `WAIT_SECONDS` to the

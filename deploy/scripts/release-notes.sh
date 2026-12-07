@@ -24,12 +24,17 @@ esac
 [ "$version" = "$crate" ] || fail "the tag $tag names $version, but crates/litepulse/Cargo.toml names $crate"
 [ "$tag" = "$installer" ] || fail "the tag is $tag, but deploy/install.sh downloads $installer by default"
 
-# A release has one exact heading. The section stops at the next level-two heading.
-notes=$(awk -v heading="## $version" '
-    /^## / { selected = ($0 == heading); if (selected) sections++; next }
+# Use bracketed version headings for new notes and accept the older plain form.
+# The section stops at the next level-two heading.
+notes=$(awk -v version="$version" '
+    /^## / {
+        selected = ($0 == "## [" version "]" || $0 == "## " version)
+        if (selected) sections++
+        next
+    }
     selected && !started && /^[[:space:]]*$/ { next }
     selected { started = 1; print }
     END { if (sections != 1) exit 1 }
-' CHANGELOG.md) || fail "CHANGELOG.md must have one exact section heading \"## $version\""
-printf '%s\n' "$notes" | grep -q '[^[:space:]]' || fail "CHANGELOG.md section \"## $version\" is empty"
+' CHANGELOG.md) || fail "CHANGELOG.md must have exactly one heading for $version: \"## [$version]\" or \"## $version\""
+printf '%s\n' "$notes" | grep -q '[^[:space:]]' || fail "CHANGELOG.md section for $version is empty"
 printf '%s\n' "$notes"

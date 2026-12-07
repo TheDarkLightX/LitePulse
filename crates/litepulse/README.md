@@ -3,7 +3,7 @@
 LitePulse is a PulseChain light JSON-RPC client. Give it a trusted Beacon
 REST endpoint and a writable working directory. It discovers execution peers
 and verifies state before serving a wallet. See the repository
-[changelog](../../CHANGELOG.md#010) for 0.1.0 release notes.
+[changelog](../../CHANGELOG.md#020) for 0.2.0 release notes.
 
 ```sh
 cargo build --locked --release -p litepulse
@@ -24,8 +24,8 @@ heads. Use a Beacon node you trust to follow PulseChain. Its optimistic
 execution status is visible in `consensus.isOptimistic`.
 
 LitePulse checks the byte-for-byte hash of an execution header against the
-Beacon nomination. It checks each older header against its checked child's
-parent hash. A proof for a state query must match the checked header's state
+Beacon nomination. Each older header must match its checked child's
+parent hash and the preceding height. A proof for a state query must match the checked header's state
 root. A storage proof must also match the account's checked storage root.
 
 LitePulse verifies code against the code hash in the checked account. It
@@ -36,14 +36,16 @@ verified reads.
 LitePulse validates the signature, chain ID, nonce, and maximum cost of a
 submitted transaction against verified state, then sends it to peers; see
 [Transaction submission](#transaction-submission). RPC-mode Engine payloads
-remain optimistic.
+remain optimistic. The [checked Rust decisions](RELIABILITY.md#checked-rust-decisions)
+section lists the Verus contracts, their trust boundaries and the checker command.
 
 ## Flags
 
 `litepulse --help` prints the same defaults. Each flag takes its value as the
 next argument, as in `--listen 127.0.0.1:8546`; the form `--listen=...` is
-refused. Byte and connection limits accept positive values. The port in a
-listen address can be zero to let the OS choose a free port. `--http.vhosts`,
+refused. Byte and connection limits accept positive values. Direct
+listeners accept port zero to let the OS choose a free port. The systemd
+installer requires fixed, nonzero ports. `--http.vhosts`,
 `--http.corsdomain` and `--disk.watch` take comma-separated lists. The disk
 limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 `1.5TB`; a plain number is bytes.
@@ -56,15 +58,15 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--http.max-connections` | connections | `6` | Match Chromium and Firefox’s normal HTTP connection group, with one additional status-only connection. |
 | `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
-| `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
+| `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request. A nonloopback listener requires this option or --http.unauthenticated. |
 | `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
-| `--trace-requests` | file path | `unset` | Record JSON-RPC request decisions in a new JSON Lines file. |
-| `--trace-requests-max-bytes` | bytes | `unset` | Stop recording before the trace exceeds this file size. |
-| `--measure-peer-order` | switch | `off` | Measure the second-ranked peer for uncached balance and nonce reads during conformance. |
+| `--trace-requests` | file path | `unset` | Record JSON-RPC request decisions in a new, owner-only JSON Lines file. LITEPULSE_TRACE_REQUESTS supplies the path when the flag is absent. |
+| `--trace-requests-max-bytes` | bytes | `unset` | Stop recording before the trace exceeds this file size. Requires a trace path. |
+| `--measure-peer-order` | switch | `off` | Measure an isolated second-peer attempt for uncached balance and nonce reads. Requires --beacon and tracing. For measurement only. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | A sizing choice. A longer Beacon response is refused, and no head is taken from it (Limits). |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
-| `--no-discovery` | switch | `off` | Discover PulseChain peers by default. |
+| `--no-discovery` | switch | `off` | Disable peer discovery. Requires --peers. |
 | `--no-transaction-relay` | switch | `off` | Send checked transactions to peers by default, as the Go service does. Measurement runs turn relay off. |
 | `--datadir` | directory path | `litepulse-data` | Keep node identity and remembered peers in a writable local directory. |
 | `--headers.window` | blocks | `8192` | Match the Go header window. |
@@ -147,9 +149,46 @@ with `--peers` to confine all connections to that file. With discovery on,
 configured peers come first, followed by remembered hints and discovery.
 
 `LITEPULSE_PEER_POLICY` can select `signed`, `fork`, or `adaptive`.
-`LITEPULSE_DIAL_JOURNAL` can name an existing shared attempt journal. The first
+The default is the adaptive policy in
+[`managed_peers.rs`](src/managed_peers.rs). Leave the override unset for
+ordinary service. `LITEPULSE_DIAL_JOURNAL` can name an existing shared attempt journal. The first
 line of a journal is a positive decimal limit padded to 20 digits. Each `+`
 after the newline reserves an attempt before the socket is opened.
+
+### Startup refusals
+
+The option parser prints the offending flag for an unknown name, a missing
+value or an invalid value. Run `litepulse --help` for its accepted format.
+Configuration refusals below occur before binding the RPC or Engine
+listener. The first matching check supplies the message and repair.
+
+| Diagnostic begins with | Repair |
+| --- | --- |
+| `--listen opens public RPC beyond loopback` | Use loopback or set `--http.jwtsecret`. Use `--http.unauthenticated` only behind a port published on loopback. |
+| `Engine options need both --authrpc.listen and --authrpc.jwtsecret` | Supply both options or remove the Engine options, including the Engine cap and nonloopback override. |
+| `--authrpc.listen opens Engine beyond loopback` | Use loopback or set `--authrpc.allow-nonloopback` on an isolated network. |
+| `--authrpc.listen overlaps --listen` | Choose a separate Engine port. |
+| `--beacon needs an HTTP authority` or `--beacon points to a LitePulse listener` | Use the consensus client's HTTP Beacon REST authority without a path. |
+| `--no-discovery requires --peers` | Supply a peer roster or enable discovery. |
+| `--trace-requests-max-bytes requires --trace-requests` | Set a fresh trace path or remove the file limit. |
+| `--measure-peer-order requires --trace-requests and --beacon` | Provide a trace path and Beacon source for the measurement, or omit the switch. |
+| `--datadir is in use` | Stop the other LitePulse process or choose a separate directory. |
+| `--network differs from the network recorded in --datadir` | Use the recorded network or choose a separate directory. |
+| `--datadir has an unreadable network record` | Use a new directory or restore the record from a backup. |
+
+An unreadable or malformed JWT key produces `could not load a JWT secret`
+with the affected flag. Use a readable file holding a 32-byte hexadecimal
+key. If the operating system reports `cannot bind`, choose an available
+address and port with the flag named in the message.
+
+A configured chain source also checks the data directory, peer roster and
+disk at startup. A `disk limit exceeded` refusal names the exceeded budget.
+Free space or adjust the relevant limit before restarting. The diagnostics
+and order are in
+[`startup.rs`](src/startup.rs) and [`main.rs`](src/main.rs), with
+[CLI fixtures](tests/network.rs) that check refusals before listening.
+For systemd installation see the
+[install diagnostics](QUICKSTART.md#install-refusals).
 
 ## Limits
 
@@ -438,6 +477,16 @@ omitted until they can be reported.
 | `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest and highest canonical blocks with a held body (`bodiesFrom`/`bodiesThrough`) or held receipts (`receiptsFrom`/`receiptsThrough`). Bounds are null when coverage is unavailable or no such block is held. Use the held counts in `historyCoverage` to distinguish gaps within the bounds. |
 | `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
 | `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
+| `requestTrace` | `dropped` counts records lost since startup. The object is omitted when tracing is off. |
+
+Open `/dashboard` or navigate to the wallet RPC URL in a browser. The
+overview shows verified readiness, blockers and the next step, head
+freshness, peers by kind, held history bounds and trace drops. The page
+uses the same-origin status endpoint. It can pause updates and offers a
+raw-status link when JavaScript is blocked. Wallet setup, recent blocks
+and the detailed readiness checks are in separate disclosures. See
+[`dashboard.rs`](src/dashboard.rs) and the
+[shipped page](assets/dashboard.html).
 
 The service prints the retained-memory ceiling at startup. It is the sum of
 the cap for each reported store. A request can retain checked objects after
@@ -514,9 +563,9 @@ Use `--trace-requests PATH` to record one JSON Lines entry per dispatched
 JSON-RPC item on the public or Engine listener. A batch has one entry per
 dispatched item. Items rejected by HTTP or the JSON-RPC envelope before
 dispatch are outside the trace. `LITEPULSE_TRACE_REQUESTS` supplies the path
-when the flag is absent, including for an installed service. The writer
-creates a new file with owner-only permissions. Choose a fresh path outside
-the watched chain directories for each service run.
+when the flag is absent, including in the environment of an installed
+service. The writer creates a new file with owner-only permissions.
+Choose a fresh path outside the watched chain directories for each run.
 
 Each request entry has a service-local request ID, method, optional SHA-256 of the
 wire RPC ID and parameters, cache verdict, and ordered events. Pin events
@@ -558,7 +607,8 @@ also requires outcomes for the actions that policy would take.
 For a dedicated conformance run, select **Record a verified shadow attempt
 for peer-order measurement** in the workflow. The equivalent service
 switch is `--measure-peer-order`, which requires request tracing and a
-consensus source. Leave it off during regular service. For an uncached
+consensus source. The switch defaults to off and is for measurement
+only. Leave it off during regular service. For an uncached
 balance or nonce read with at least two eligible SNAP peers, the recorder
 can ask rank 1 for the same pinned account after the primary response is
 determined. A separate session and node identity run the same account
