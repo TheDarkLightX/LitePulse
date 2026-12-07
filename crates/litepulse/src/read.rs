@@ -2,6 +2,8 @@
 
 mod group;
 mod proof;
+#[cfg(test)]
+pub(crate) use proof::fixture_singleton_root;
 
 pub(crate) use group::Witness;
 mod store;
@@ -13,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+use litepulse_proof_core::path::for_pinned_root;
 use litepulse_verify::{
     consensus::{TrustedRoot, Verified},
     state::{Account, Address, Word},
@@ -160,6 +163,19 @@ pub enum StateValue<'a> {
 }
 
 impl StateValue<'_> {
+    /// Only a checked token for the pinned root may reach the RPC renderer.
+    pub(crate) fn quantity_or_data_at(&self, pinned: &Digest) -> Result<String, Error> {
+        let root = match self {
+            Self::Balance(account) | Self::Nonce(account) => account.root(),
+            Self::Storage(word) => word.root(),
+            Self::Code(code) => code.root(),
+        };
+        let checked = for_pinned_root(pinned, &root, self).ok_or(proof::Error::Kernel(
+            litepulse_verify::consensus::Error::DifferentRoot,
+        ))?;
+        Ok(checked.quantity_or_data())
+    }
+
     pub fn quantity_or_data(&self) -> String {
         match self {
             Self::Balance(account) => {
@@ -275,12 +291,7 @@ impl Reader {
             requester,
             deadline,
             counts,
-            |replies| {
-                let [reply] = replies else {
-                    return Err(ReplyError::Shape);
-                };
-                Ok(proof::account(root, &address, reply)?)
-            },
+            |replies| checked_account(root, &address, replies),
         )?;
         self.remember_account(address, account)
     }
@@ -477,7 +488,18 @@ impl Reader {
     }
 }
 
-fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {
+pub(crate) fn checked_account(
+    root: &TrustedRoot<Keccak>,
+    address: &Address,
+    replies: &[Snap<'_>],
+) -> Result<Verified<Option<Account>>, ReplyError> {
+    let [reply] = replies else {
+        return Err(ReplyError::Shape);
+    };
+    Ok(proof::account(root, address, reply)?)
+}
+
+pub(crate) fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {
     let key = Keccak.hash(&address);
     Snap::GetAccountRange {
         id: 0,
@@ -532,6 +554,24 @@ fn code_bytes<'a>(reply: &Snap<'a>) -> Result<Option<&'a [u8]>, ReplyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_renderer_refuses_a_checked_value_for_a_different_pinned_root() {
+        let (_, root) = crate::head::fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let token = root.verify_account(&[0; 20], &[]).unwrap();
+        let value = StateValue::Balance(&token);
+        let pinned = root.digest();
+        assert_eq!(value.quantity_or_data_at(&pinned).unwrap(), "0x0");
+
+        let mut foreign = pinned;
+        *foreign.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            value.quantity_or_data_at(&foreign),
+            Err(Error::Proof(ReplyError::Verification(
+                proof::Error::Kernel(litepulse_verify::consensus::Error::DifferentRoot)
+            )))
+        ));
+    }
 
     #[test]
     fn predicted_code_is_used_only_for_the_current_accounts_hash() {

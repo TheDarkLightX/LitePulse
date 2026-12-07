@@ -39,9 +39,11 @@ use crate::{
     managed_peers,
     read::Keccak,
     request_trace::{self as trace, Event},
-    schedule::{Delays, attempt_deadline},
+    schedule::{Delays, attempt_deadline, start_attempt},
     submit::AdmittedTransaction,
 };
+
+pub(crate) mod shadow;
 
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // go-pulse p2p/dial.go:43 retains dial history for 35 s, beyond the
@@ -786,6 +788,9 @@ fn remembered_path(datadir: &Path, network: Network) -> PathBuf {
 
 /// Each admitted node identity owns one session slot. Independent callers
 /// can use independent peers, with a busy slot skipped without a lock wait.
+#[cfg(test)]
+type FixtureSnap = Box<dyn Fn(&mut [SnapExchange<'_>], Head, Instant) + Send + Sync>;
+
 pub struct PeerPool {
     // Only library callers that select the fixed dial-on-demand constructor
     // have a key here. Managed service sockets enter through admit_managed.
@@ -796,6 +801,8 @@ pub struct PeerPool {
     remembered: Option<RememberedPeers>,
     releases: Releases,
     verified: Mutex<Option<VerifiedRead>>,
+    #[cfg(test)]
+    fixture_snap: Option<FixtureSnap>,
 }
 
 /// A caller's state read that a peer answered during the read and that the reader verified
@@ -886,6 +893,8 @@ impl PeerPool {
             remembered,
             releases: Releases::default(),
             verified: Mutex::default(),
+            #[cfg(test)]
+            fixture_snap: None,
         })
     }
 
@@ -951,6 +960,8 @@ impl PeerPool {
                 remembered: None,
                 releases: Releases::default(),
                 verified: Mutex::default(),
+                #[cfg(test)]
+                fixture_snap: None,
             },
             managed_peers::Config {
                 fixed: roster,
@@ -1533,21 +1544,38 @@ impl PeerPool {
             messages: requests.len(),
             deadline_ns: trace::ns(origin, deadline),
         });
+        let protocol = Protocol::Snap { timeout };
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture_snap {
+            let result = self.exchange_with(
+                protocol,
+                requester,
+                deadline,
+                MAX_OUTBOUND,
+                Instant::now,
+                |_, _, head, until| {
+                    let wire = (Instant::now() + timeout).min(until);
+                    trace::event(|origin| Event::WireDeadline {
+                        until_ns: trace::ns(origin, wire),
+                    });
+                    snap_wave(requests, counts, &mut verify, |entries| {
+                        fixture(entries, head, wire);
+                        Ok(())
+                    })
+                    .map(|(value, _)| value)
+                },
+            );
+            return trace_exchange_end(result);
+        }
         self.exchange(
-            Protocol::Snap { timeout },
+            protocol,
             requester,
             deadline,
             MAX_OUTBOUND,
             |session, until| {
-                let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
-                let started = Instant::now();
-                let exchanged = session.exchange_snap_batch(&mut entries, until);
-                let elapsed = started.elapsed();
-                counts.record_wave(&entries);
-                exchanged.map_err(AttemptError::Wire)?;
-                let replies = snap_replies(&entries)?;
-                let value = verify(&replies).map_err(AttemptError::Invalid)?;
-                Ok((value, elapsed))
+                snap_wave(requests, counts, &mut verify, |entries| {
+                    session.exchange_snap_batch(entries, until)
+                })
             },
         )
     }
@@ -1570,12 +1598,7 @@ impl PeerPool {
                 self.attempt(peer, slot, head, protocol, until, &mut exchange)
             },
         );
-        trace::event(|_| Event::ExchangeEnd {
-            outcome: result
-                .as_ref()
-                .map_or_else(PoolError::trace_reason, |_| "accepted"),
-        });
-        result
+        trace_exchange_end(result)
     }
 
     /// A caller's request or a head fetch that finds every serving slot held by another exchange
@@ -1785,6 +1808,12 @@ impl PeerPool {
         if eligible.is_empty() {
             return Err(unavailable(held));
         }
+        let mut shadow =
+            if traced && matches!(protocol, Protocol::Snap { .. }) && trace::take_shadow_scan() {
+                eligible.get(1).map(|(_, peer)| Arc::clone(peer))
+            } else {
+                None
+            };
         let bootstrap = !self.is_managed()
             && matches!(protocol, Protocol::Eth)
             && !self.bootstrapped.swap(true, Ordering::Relaxed);
@@ -1815,9 +1844,9 @@ impl PeerPool {
             // another.
             drop(waiting.take());
             let started = now();
-            if started >= deadline {
+            let Some(until) = start_attempt(started, deadline, untried) else {
                 break;
-            }
+            };
             if !slot.can_exchange(started) {
                 trace::event(|origin| Event::Skip {
                     peer: peer.id(),
@@ -1826,7 +1855,7 @@ impl PeerPool {
                 });
                 continue;
             }
-            let until = attempt_deadline(started, deadline, untried);
+            let warm = shadow.is_some() && slot.session.is_some();
             let answer = attempt(&peer, &mut slot, head, until);
             trace::event(|origin| {
                 let finished = Instant::now();
@@ -1848,6 +1877,12 @@ impl PeerPool {
             // Release the slot before handing shutdown the control lock.
             drop(slot);
             drop(control);
+            if let Some(target) = shadow.take()
+                && untried == count
+                && warm
+            {
+                trace::shadow_target(shadow::ProbeTarget::new(&target, head, deadline));
+            }
             match answer {
                 Ok(answer) if !bootstrap => return Ok((answer, peer)),
                 Ok(answer) => {
@@ -2099,6 +2134,34 @@ fn check_snap_requests(requests: &[Snap<'_>]) -> Result<Duration, SnapRefusal> {
         }
     }
     Ok(timeout)
+}
+
+fn trace_exchange_end<T, E>(
+    result: Result<(T, Arc<Peer>), PoolError<E>>,
+) -> Result<(T, Arc<Peer>), PoolError<E>> {
+    trace::event(|_| Event::ExchangeEnd {
+        outcome: result
+            .as_ref()
+            .map_or_else(PoolError::trace_reason, |_| "accepted"),
+    });
+    result
+}
+
+fn snap_wave<T, E>(
+    requests: &[Snap<'_>],
+    counts: &mut WaveCounts,
+    verify: &mut impl FnMut(&[Snap<'_>]) -> Result<T, E>,
+    send: impl FnOnce(&mut [SnapExchange<'_>]) -> Result<(), session::Error>,
+) -> Result<(T, Duration), AttemptError<E>> {
+    let mut entries: Vec<_> = requests.iter().cloned().map(SnapExchange::new).collect();
+    let started = Instant::now();
+    let exchanged = send(&mut entries);
+    let elapsed = started.elapsed();
+    counts.record_wave(&entries);
+    exchanged.map_err(AttemptError::Wire)?;
+    let replies = snap_replies(&entries)?;
+    let value = verify(&replies).map_err(AttemptError::Invalid)?;
+    Ok((value, elapsed))
 }
 
 fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>, AttemptError<E>> {
@@ -2398,15 +2461,7 @@ fn load_key_with_guard(
         Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let key = loop {
-        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(ConfigError::Random)?;
-        if let Ok(key) = SecretKey::from_slice(&bytes) {
-            break key;
-        }
-    };
+    let key = generate_key()?;
     let publish = || publish_key(path, &key);
     let published = if let Some(guard) = guard {
         // The key and staging pathname can coexist during hard-link publish.
@@ -2415,6 +2470,18 @@ fn load_key_with_guard(
         publish()?
     };
     if published { Ok(key) } else { read_key(path) }
+}
+
+fn generate_key() -> Result<SecretKey, ConfigError> {
+    loop {
+        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(ConfigError::Random)?;
+        if let Ok(key) = SecretKey::from_slice(&bytes) {
+            return Ok(key);
+        }
+    }
 }
 
 fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {
@@ -2466,11 +2533,28 @@ pub(crate) fn loopback_pool<const N: usize>(claim: &HeadClaim, ports: [u16; N]) 
         remembered: None,
         releases: Releases::default(),
         verified: Mutex::default(),
+        #[cfg(test)]
+        fixture_snap: None,
     }
 }
 
 #[cfg(test)]
 impl PeerPool {
+    /// Supply decoded-frame contents at the wire seam of the real SNAP path.
+    pub(crate) fn with_fixture_snap(
+        mut self,
+        exchange: impl Fn(&mut [SnapExchange<'_>], Head, Instant) + Send + Sync + 'static,
+    ) -> Self {
+        self.fixture_snap = Some(Box::new(exchange));
+        self
+    }
+
+    pub(crate) fn with_slot_held<R>(&self, index: usize, work: impl FnOnce() -> R) -> R {
+        let peers = self.slots::<()>().unwrap();
+        let _held = self.try_slot(&peers[index]).unwrap();
+        work()
+    }
+
     /// Run WORK with every slot held, as exchanges in progress hold them.
     pub(crate) fn with_slots_held<R>(&self, work: impl FnOnce() -> R) -> R {
         let peers = self.slots::<()>().unwrap();

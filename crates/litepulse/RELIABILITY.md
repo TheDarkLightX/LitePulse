@@ -9,7 +9,7 @@ to run those checks again, and what they do not cover.
 | Promise | Statement |
 | --- | --- |
 | S1, checked answers | Every successful chain-data answer comes from a value the verification kernel checked against the pinned head's root, or from a checked header, body or receipts commitment. A transport success or an empty peer reply is never an answer. |
-| S2, no stale answers | When the checked head is older than 90 seconds, `latest` and `pending` state reads are refused and readiness is false. Age is checked when the reply is formed and when readiness is read, so a head that ages during a slow exchange is refused too. Age is read from the later of the wall clock and the moment the head was accepted (the later of its timestamp and the wall clock then) plus the monotonic time since, so a wall clock stepped back cannot make a held head look younger. The 90 seconds come from [Go readiness](../../pulselite/internal/status/status.go#L34). |
+| S2, no stale answers | When the checked head is older than 90 seconds, `latest` and `pending` state reads are refused and readiness is false. Age is checked when the reply is formed and when readiness is read, so a head that ages during a slow exchange is refused too. Age is read from the later of the wall clock and the moment the head was accepted (the later of its timestamp and the wall clock then) plus the monotonic time since, so a backward wall-clock step cannot move the age below that elapsed-time floor. The 90 seconds come from [Go readiness](../../pulselite/internal/status/status.go#L34). |
 | S3, bounded resources | Memory, open files, threads and the data directory stay within their limits under every fault below. Retained stores are charged against the [retained-memory ceiling](README.md#status), connections against `--http.max-connections`, and the data directory against the configured disk limit. Sampled maxima are observations, not lifetime peaks. |
 | P1, recovery | Once a fault clears and an honest peer and a Beacon node with a fresh head are reachable, readiness and a checked answer return on the same process, with no restart. |
 | P2, timely replies | Every accepted request ends with an answer or a typed refusal by its deadline: 25 seconds for chain RPC (the Go service's `RPCEVMTimeout` plus its 5-second handler margin), and the same budget for reading a request body and for writing each reply. A process that is paused or killed cannot reply while it is stopped; that case is reported apart. |
@@ -19,6 +19,32 @@ A service that refuses everything would keep S1 and S2 and could keep P2. It
 fails P1 and P3, because both require a checked answer. Every fault check
 below therefore ends with a correct answer through the service, not only with
 the absence of a wrong one.
+
+## Checked Rust decisions
+
+The [proof cores](../litepulse-proof-core/src) use Verus contracts and
+ordinary Rust bodies. The standard Cargo build uses the upstream Verus
+erasure macros and compiles those bodies into LitePulse. The proof job
+checks the same files with the pinned checker. To run it locally, set
+`VERUS` to the installed checker and run:
+
+```sh
+sh deploy/scripts/check-verus.sh "$VERUS"
+```
+
+The contracts cover pinned-root answer admission and full committed-key
+trie traversal, including canonical nested RLP, embedded children, and
+the distinction between an absent key and a missing witness. Header
+parent admission checks the nomination, hash, and preceding height.
+
+The cache selects the oldest eligible held entry, and a transferred
+lease relinquishes its charge to the new owner. Other contracts cover
+the lowest held block numbers, head-age and deadline arithmetic, and
+HTTP slot selection and counts. The hash adapter and consensus
+nomination supply the cryptographic authority. The service supplies
+clock samples and stable cache observations. Rust's allocator,
+atomics and shared ownership remain runtime boundaries, as do EVM
+execution and network delivery.
 
 ## Evidence labels
 

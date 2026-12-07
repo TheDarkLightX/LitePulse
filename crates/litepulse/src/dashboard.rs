@@ -106,10 +106,64 @@ mod tests {
         ] {
             assert!(!page.contains(loader), "the page uses {loader}");
         }
-        // Its one link is the inline icon.
-        assert_eq!(page.matches(" href=").count(), 1);
+        // The icon is inline. The one navigation is to status with JavaScript off.
+        assert_eq!(page.matches(" href=").count(), 2);
+        let fallback = page
+            .split_once("<noscript>")
+            .unwrap()
+            .1
+            .split_once("</noscript>")
+            .unwrap()
+            .0;
+        assert!(fallback.contains(r#"<a href="api/status">"#));
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml;base64,"));
+        assert_eq!(page.matches("fetch(").count(), 1);
         assert!(page.contains("fetch(\"api/status\""));
+    }
+
+    #[test]
+    fn the_dashboard_shows_readiness_and_the_operator_fields_before_details() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        let overview = page.split_once(r#"<div class="details">"#).unwrap().0;
+        for field in [
+            "serviceState",
+            "blockers",
+            "nextAction",
+            "headAge",
+            "peers",
+            "bodiesRange",
+            "receiptsRange",
+            "traceDrops",
+        ] {
+            assert!(overview.contains(&format!(r#"id="{field}""#)), "{field}");
+        }
+        for binding in [
+            r#"s.nextAction ||"#,
+            r#"peerCounts(s.p2p || {}, c)"#,
+            r#"heldRange(w.bodiesFrom, w.bodiesThrough, coverage.canonicalBodies)"#,
+            r#"heldRange(w.receiptsFrom, w.receiptsThrough, coverage.canonicalReceipts)"#,
+            r#"traceDrops(s.requestTrace)"#,
+        ] {
+            assert!(page.contains(binding), "{binding}");
+        }
+    }
+
+    #[test]
+    fn the_dashboard_exposes_update_and_scroll_controls() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        assert!(page.contains(r#"id="pause" type="button" aria-pressed="false" hidden"#));
+        assert!(page.contains(r#"id="dashboard" hidden"#));
+        assert!(page.contains(r#"class="scroll" tabindex="0" role="region""#));
+        assert!(page.contains(":focus-visible"));
+        assert!(page.contains("prefers-color-scheme: light"));
+        for motion in [
+            "animation:",
+            "@keyframes",
+            "transition:",
+            "scroll-behavior: smooth",
+        ] {
+            assert!(!page.contains(motion), "the page uses {motion}");
+        }
     }
 
     #[test]
@@ -178,8 +232,9 @@ mod tests {
 
     #[test]
     fn the_page_reads_only_fields_the_status_reports() {
-        // Omitted until they can be reported (README, Status).
-        const LATER: [&str; 3] = ["head", "finalized", "p2p"];
+        // Peer and chain observations are conditional. The route adds trace counts
+        // when tracing is enabled.
+        const OPTIONAL: [&str; 4] = ["head", "finalized", "p2p", "requestTrace"];
         let status = Status::new().snapshot(None, Usage::default()).status_json();
         let script = std::str::from_utf8(script(PAGE).unwrap()).unwrap();
         let fields = status_fields(script);
@@ -189,7 +244,7 @@ mod tests {
         );
         for field in fields {
             assert!(
-                status.get(field).is_some() || LATER.contains(&field),
+                status.get(field).is_some() || OPTIONAL.contains(&field),
                 "the page reads `{field}`, which /api/status does not report"
             );
         }

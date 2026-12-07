@@ -3,7 +3,7 @@
 use std::{
     fmt,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv6Addr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
     num::{NonZeroU16, NonZeroUsize},
     time::{Duration, Instant},
 };
@@ -139,6 +139,29 @@ impl Beacon {
             host: host.into(),
             port,
             response_bytes,
+        })
+    }
+
+    /// Detect an authority that names a LitePulse listener directly.
+    /// This check does not resolve external DNS names during startup.
+    pub fn points_at(&self, listener: SocketAddr) -> bool {
+        if self.port != listener.port() {
+            return false;
+        }
+        let bound = listener.ip().to_canonical();
+        if self
+            .host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost")
+        {
+            return bound.is_loopback() || bound.is_unspecified();
+        }
+        self.host.parse::<IpAddr>().is_ok_and(|target| {
+            let target = target.to_canonical();
+            bound == target
+                || (bound.is_unspecified()
+                    && target.is_loopback()
+                    && (!bound.is_ipv4() || target.is_ipv4()))
         })
     }
 
@@ -793,6 +816,19 @@ mod tests {
                 limit + 1
             ),
         )]);
+    }
+
+    #[test]
+    fn beacon_detects_its_own_listener_without_resolving_names() {
+        let beacon = Beacon::new("http://localhost:5052", FIXTURE_BYTES).unwrap();
+        assert!(beacon.points_at("127.0.0.1:5052".parse().unwrap()));
+        assert!(beacon.points_at("[::]:5052".parse().unwrap()));
+        assert!(!beacon.points_at("127.0.0.1:8545".parse().unwrap()));
+        let beacon = Beacon::new("http://[::1]:5052", FIXTURE_BYTES).unwrap();
+        assert!(beacon.points_at("[::1]:5052".parse().unwrap()));
+        assert!(!beacon.points_at("0.0.0.0:5052".parse().unwrap()));
+        let beacon = Beacon::new("http://other:5052", FIXTURE_BYTES).unwrap();
+        assert!(!beacon.points_at("0.0.0.0:5052".parse().unwrap()));
     }
 
     #[test]

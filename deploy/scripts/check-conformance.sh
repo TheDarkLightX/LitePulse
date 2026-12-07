@@ -143,6 +143,9 @@ case $phase in
         if [ "$recovery_enabled" = 1 ]; then
           printf 'Environment=LITEPULSE_CONFORMANCE_RECOVERY=1\n'
         fi
+        if [ "${CONFORMANCE_MEASURE_PEER_ORDER:-0}" = 1 ]; then
+          printf 'Environment=LITEPULSE_MEASURE_PEER_ORDER=1\n'
+        fi
       } | sudo tee "$dropin/conformance-trace.conf" > /dev/null
     fi
     CHECK_DEADLINE=$ready_deadline "$here/check-service-install.sh" root "$archive" "$@"

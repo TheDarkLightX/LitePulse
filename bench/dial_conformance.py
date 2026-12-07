@@ -161,7 +161,8 @@ def read_capture(path):
             require(row["outcome"] == "dropped" or row["dropped"] == 0,
                     "unexpected retired peer count")
             recovery, previous_ns = row, row["at_ns"]
-    return header, batches, recovery, [row for row in rows if "request_id" in row]
+    requests = [row for row in rows if "request_id" in row and row.get("kind") != "shadow"]
+    return header, batches, recovery, requests
 
 
 def total_at(batches, timestamp):

@@ -37,7 +37,8 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener, urlopen
 
 import compare
-from freeze_workload import (QUOTE_ATTEMPTS_PER_REPLICATE, RECENT_BLOCKS, SCENARIO_METHODS, ABI_WORD, NoRedirect,
+from freeze_workload import (QUOTE_ATTEMPTS_PER_REPLICATE, RECENT_BLOCKS, SAMPLE_READ_RETRIES, SCENARIO_METHODS,
+                             ABI_WORD, NoRedirect,
                              normalized, phases, verify_header)
 import report
 from scan_results import sanitize
@@ -156,8 +157,9 @@ CALL_SECONDS = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
 
 def sampling_seconds():
     """The longest freeze_workload.sample can take: the head, then each recent block and its logs,
-    the quote probes, and the head again, each read at its full deadline and pacing."""
-    return CALL_SECONDS * (1 + 2 * RECENT_BLOCKS + REPLICATES * QUOTE_ATTEMPTS_PER_REPLICATE + 1)
+    the quote probes, and the head again, including one paced retry at its full read deadline."""
+    reads = 1 + 2 * RECENT_BLOCKS + REPLICATES * QUOTE_ATTEMPTS_PER_REPLICATE + 1
+    return CALL_SECONDS * (reads + SAMPLE_READ_RETRIES)
 
 
 def driving_seconds(requests, head_changes):
@@ -514,7 +516,7 @@ def sample(args, snapshot, frozen):
     return not any(tool(command, args.deadline) for command in (
         [HERE / "freeze_workload.py", "sample", "--rpc", args.upstream, "--seed", SEED,
          "--replicates", REPLICATES, "--timeout-ms", compare.RPC_TIMEOUT_MS, "--pace-ms", compare.PACE_MS,
-         "--out", snapshot],
+         "--retry-transient-read", "--out", snapshot],
         [HERE / "freeze_workload.py", "freeze", "--snapshot", snapshot, "--out", frozen],
     ))
 

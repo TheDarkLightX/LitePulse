@@ -36,9 +36,10 @@ editing. The installer's own options:
 - `-h` or `--help` prints the installer's usage and exits before any check or
   download. Under `curl ... | sh`, pass options after `sh -s --`.
 
-`LITEPULSE_VERSION` selects the release to download, for example
-`LITEPULSE_VERSION=v0.1.0`. Other options go to `litepulse service install`
-(below).
+`LITEPULSE_VERSION` selects the release to download. The wrapper accepts
+`--network`, `--listen`, `--engine-port`, `--beacon-port` and `--p2p-port`.
+The LitePulse release archive contains one executable named `litepulse`.
+The consensus portable archive contains `lighthouse` at its top level.
 
 To read the installer before running it, download it first:
 
@@ -84,6 +85,21 @@ installer to choose others, and `--network pulsechain-testnet-v4` for the
 testnet. `--listen` must be a loopback address. The install checks that every
 port is free before it writes any file. `--dry-run` prints both unit files and
 changes nothing.
+
+### Install from unpacked archives
+
+Run the following command with the unpacked executables to install and get
+a verified balance in one step. Append a whole number of seconds to
+`--wait` to bound status polling.
+
+```sh
+"$LITEPULSE_BIN" service install --lighthouse "$LIGHTHOUSE_BIN" --wait
+```
+
+Choose different TCP ports for the RPC, Engine, Beacon REST and consensus
+peer-to-peer listeners on the same address. An existing install keeps the
+network in `service.json`. To change networks, back up the data and use
+`service uninstall --purge` before installing the other network.
 
 ### Manage the services
 

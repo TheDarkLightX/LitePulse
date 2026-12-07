@@ -7,6 +7,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use litepulse_proof_core::time::{acceptance_floor, effective_unix_seconds};
+
+#[cfg(test)]
+use litepulse_proof_core::time::MAX_HEAD_AGE;
+pub(crate) use litepulse_proof_core::time::{head_age, head_age_is_fresh};
 use litepulse_verify::{network::Network, state::Address, trie::Digest};
 use litepulse_wire::session::RANGE_TIMEOUT;
 use serde_json::{Map, Value, json};
@@ -24,17 +29,6 @@ use crate::{
 pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
 const RECENT_BLOCKS: usize = 12;
-const MAX_HEAD_AGE: i64 = 90;
-
-pub(crate) fn head_age(now: u64, timestamp: u64) -> i64 {
-    (i128::from(now) - i128::from(timestamp)).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-        as i64
-}
-
-pub(crate) fn head_age_is_fresh(age: i64) -> bool {
-    age <= MAX_HEAD_AGE
-}
-
 /// When the latest head was accepted: the later of its timestamp and the
 /// wall clock then, in Unix milliseconds, and the monotonic instant. Head ages
 /// are read from no earlier than this plus the monotonic time since, so a wall
@@ -57,7 +51,7 @@ pub(crate) struct Acceptance {
 impl Acceptance {
     pub(crate) fn new(timestamp: u64, wall: SystemTime, at: Instant) -> Self {
         Self {
-            unix_ms: unix_millis(wall).max(u128::from(timestamp) * 1000),
+            unix_ms: acceptance_floor(unix_millis(wall), timestamp),
             at,
         }
     }
@@ -70,12 +64,15 @@ impl Acceptance {
 /// Unix seconds for head ages at `now`: the wall clock, but no earlier than
 /// the latest head's acceptance plus the monotonic time since.
 pub(crate) fn unix_seconds(acceptance: Option<Acceptance>, wall: SystemTime, now: Instant) -> u64 {
-    let wall = unix_millis(wall);
-    let since = acceptance.map_or(wall, |acceptance| {
-        let held = now.saturating_duration_since(acceptance.at).as_millis();
-        wall.max(acceptance.unix_ms.saturating_add(held))
-    });
-    u64::try_from(since / 1000).unwrap_or(u64::MAX)
+    effective_unix_seconds(
+        unix_millis(wall),
+        acceptance.map(|acceptance| {
+            (
+                acceptance.unix_ms,
+                now.saturating_duration_since(acceptance.at).as_millis(),
+            )
+        }),
+    )
 }
 
 /// `unix_seconds` on the system clocks.
@@ -135,7 +132,9 @@ pub(crate) struct HistoryCoverage {
     pub(crate) canonical_bodies: u64,
     pub(crate) canonical_receipts: u64,
     pub(crate) bodies_from: Option<u64>,
+    pub(crate) bodies_through: Option<u64>,
     pub(crate) receipts_from: Option<u64>,
+    pub(crate) receipts_through: Option<u64>,
 }
 
 impl HistoryCoverage {
@@ -474,6 +473,7 @@ impl Status {
         );
         let rpc = self.rpc.lock().ok().map(|times| *times);
         Snapshot {
+            source_configured: follower.is_some(),
             chain,
             consensus,
             network_head,
@@ -785,6 +785,7 @@ fn evaluate(
 }
 
 pub struct Snapshot {
+    source_configured: bool,
     probe: Option<StateProbe>,
     chain: ChainStatus,
     consensus: Consensus,
@@ -808,11 +809,47 @@ impl Snapshot {
         Value::Object(self.ready_fields())
     }
 
+    fn next_action(&self) -> &'static str {
+        if !self.source_configured {
+            return "Start LitePulse with --beacon for verified reads, or use the installer to start both services.";
+        }
+        let [consensus, head, peers, state] =
+            self.readiness.checks.each_ref().map(|check| check.state);
+        use CheckState::{Fail, Ok, Pending};
+        match (consensus, head, peers, state) {
+            (Fail, _, _, _) => {
+                "Check the consensus client with litepulse service logs. Verify the --beacon endpoint and network."
+            }
+            (Pending, _, _, _) => {
+                "Wait for the consensus client to sync. Follow progress with litepulse service status --wait."
+            }
+            (Ok, Fail, _, _) => {
+                "Check that --beacon and --network point to the same chain. Review the service logs for head errors."
+            }
+            (Ok, _, Fail, _) => {
+                "Allow execution peer connections or check the configured --peers roster for serving peers."
+            }
+            (Ok, Pending, _, _) => {
+                "Wait for the first linked execution head. If it stalls, check litepulse service logs."
+            }
+            (Ok, Ok, Pending, _) => {
+                "Wait for an execution peer that serves state. Check --peers if discovery is off."
+            }
+            (Ok, Ok, Ok, Fail | Pending) => {
+                "Retry the verified read with litepulse service status --wait."
+            }
+            (Ok, Ok, Ok, Ok) => {
+                "Connect your wallet to the RPC endpoint, or run the verified balance check."
+            }
+        }
+    }
+
     fn ready_fields(&self) -> Map<String, Value> {
         Map::from_iter([
             ("ready".into(), json!(self.is_ready())),
             ("state".into(), json!(self.readiness.state)),
             ("summary".into(), json!(self.readiness.summary)),
+            ("nextAction".into(), json!(self.next_action())),
             (
                 "checks".into(),
                 Value::Array(self.readiness.checks.iter().map(Check::json).collect()),
@@ -883,7 +920,16 @@ impl Snapshot {
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
             ("historyCoverage".into(), coverage.map_or(Value::Null, HistoryCoverage::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
-            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from, "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from), "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from)})),
+            ("window".into(), json!({
+                "headers": self.chain.headers,
+                "txs": self.usage.transactions,
+                "logsFrom": self.chain.logs_from,
+                "stateFrom": self.chain.state_from,
+                "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from),
+                "bodiesThrough": coverage.and_then(|coverage| coverage.bodies_through),
+                "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from),
+                "receiptsThrough": coverage.and_then(|coverage| coverage.receipts_through),
+            })),
             ("rpc".into(), json!({
                 "requests": self.rpc.map(|rpc| rpc.requests),
                 "avgLatencyMs": self.rpc.filter(|rpc| rpc.requests > 0).map(|rpc| rpc.duration.as_secs_f64() * 1000.0 / rpc.requests as f64),
@@ -1097,6 +1143,33 @@ mod tests {
                 network_head: Some(101),
             }),
             ..Consensus::default()
+        }
+    }
+
+    #[test]
+    fn first_blocking_stage_supplies_the_same_action_on_both_endpoints() {
+        use CheckState::{Fail, Ok, Pending};
+
+        let mut snapshot = Status::new().snapshot(None, Usage::default());
+        assert!(snapshot.next_action().contains("--beacon"));
+        snapshot.source_configured = true;
+        for (stages, action) in [
+            ([Fail, Fail, Fail, Fail], "Verify the --beacon endpoint"),
+            ([Pending, Fail, Fail, Fail], "Wait for the consensus client"),
+            ([Ok, Fail, Fail, Fail], "--beacon and --network"),
+            ([Ok, Pending, Fail, Fail], "--peers roster"),
+            ([Ok, Pending, Pending, Fail], "linked execution head"),
+            ([Ok, Ok, Pending, Fail], "serves state"),
+            ([Ok, Ok, Ok, Fail], "Retry the verified read"),
+            ([Ok, Ok, Ok, Ok], "Connect your wallet"),
+        ] {
+            for (check, state) in snapshot.readiness.checks.iter_mut().zip(stages) {
+                check.state = state;
+            }
+            let readiness = snapshot.ready_json();
+            let status = snapshot.status_json();
+            assert!(readiness["nextAction"].as_str().unwrap().contains(action));
+            assert_eq!(readiness["nextAction"], status["nextAction"]);
         }
     }
 
@@ -1476,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_held_history_floors_for_the_sampled_head() {
+    fn status_reports_held_history_bounds_for_the_sampled_head() {
         let mut snapshot = Status::new().snapshot(None, Usage::default());
         let mut head = block(0);
         let hash = [7; 32];
@@ -1489,16 +1562,29 @@ mod tests {
             canonical_bodies: 4,
             canonical_receipts: 2,
             bodies_from: Some(97),
+            bodies_through: Some(100),
             receipts_from: Some(99),
+            receipts_through: Some(100),
         });
         snapshot.chain.recent.push(head);
         let status = snapshot.status_json();
         assert_eq!(status["window"]["bodiesFrom"], 97);
+        assert_eq!(status["window"]["bodiesThrough"], 100);
         assert_eq!(status["window"]["receiptsFrom"], 99);
+        assert_eq!(status["window"]["receiptsThrough"], 100);
+        assert_eq!(status["historyCoverage"]["canonicalBodies"], 4);
+        assert_eq!(status["historyCoverage"]["canonicalReceipts"], 2);
         snapshot.chain.recent[0].number += 1;
         let stale = snapshot.status_json();
-        assert_eq!(stale.pointer("/window/bodiesFrom"), Some(&Value::Null));
-        assert_eq!(stale.pointer("/window/receiptsFrom"), Some(&Value::Null));
+        for bound in [
+            "bodiesFrom",
+            "bodiesThrough",
+            "receiptsFrom",
+            "receiptsThrough",
+        ] {
+            assert_eq!(stale["window"].get(bound), Some(&Value::Null));
+        }
+        assert_eq!(stale.get("historyCoverage"), Some(&Value::Null));
     }
 
     #[test]

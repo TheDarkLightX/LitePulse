@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from request_trace import records, validate, check_conformance
+from request_trace import read_trace, records, validate, check_conformance
 
 
 PEER = "aa" * 32
@@ -48,6 +48,21 @@ def recorded_shape():
     }
 
 
+def recorded_pair():
+    parent = recorded_shape()
+    second = "dd" * 32
+    parent["events"][7]["eligible"] = 2
+    parent["events"].insert(9, {"kind": "candidate", "peer": second, "state": "eligible",
+                                "rank": 1, "primary_ns": 5, "secondary_ns": None})
+    shadow = {
+        "kind": "shadow", "schema": 1, "request_id": parent["request_id"], "pin_hash": PIN,
+        "peer": second, "started_ns": 13, "finished_ns": 15, "duration_ns": 2, "deadline_ns": 17,
+        "wire_started_ns": 13, "wire_deadline_ns": 17, "warm": True, "checks_freshness": False,
+        "outcome": "accepted", "result_hash": HASH,
+    }
+    return parent, shadow
+
+
 class TraceReaderTests(unittest.TestCase):
     def test_reads_record_and_checks_its_driver_id(self):
         with TemporaryDirectory() as directory:
@@ -67,6 +82,29 @@ class TraceReaderTests(unittest.TestCase):
             batch = [shape | {"rpc_id_hash": sha256(json.dumps(f"fixture/1/{index}").encode()).hexdigest()}
                      for index in range(2)]
             self.assertEqual(check_conformance(directory, batch), 2)
+
+    def test_checks_shadow_pin_rank_and_parent_budget(self):
+        parent, shadow = recorded_pair()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "request-trace.jsonl"
+
+            def write(row):
+                path.write_text(json.dumps(parent) + "\n" + json.dumps(row) + "\n")
+
+            write(shadow)
+            self.assertEqual(read_trace(path), ([parent], {parent["request_id"]: shadow}))
+            for fields, reason in (
+                ({"pin_hash": HASH}, "pin"),
+                ({"peer": PEER}, "rank"),
+                ({"started_ns": 11}, "completion"),
+                ({"deadline_ns": 31}, "exchange budget"),
+                ({"wire_deadline_ns": None}, "wire budget"),
+                ({"result_hash": None}, "fingerprint"),
+            ):
+                with self.subTest(reason=reason):
+                    write(shadow | fields)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        read_trace(path)
 
     def test_refuses_incomplete_path(self):
         for drop in (0, 1, 2, 4, 6, 8, 10, 11, 12):

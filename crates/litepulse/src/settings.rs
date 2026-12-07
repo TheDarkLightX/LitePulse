@@ -64,10 +64,12 @@ pub(super) enum Flag {
     DiskTotal,
     DiskWatch,
     AuthListen,
+    AuthNonLoopback,
     AuthJwt,
     AuthConnections,
     TraceRequests,
     TraceFileBytes,
+    MeasurePeerOrder,
 }
 
 struct Row {
@@ -161,6 +163,13 @@ fn rows() -> Vec<Row> {
             "bytes",
             none(),
             "Stop recording before the trace exceeds this file size.",
+        ),
+        row(
+            MeasurePeerOrder,
+            "--measure-peer-order",
+            "switch",
+            "off".into(),
+            "Measure the second-ranked peer for uncached balance and nonce reads during conformance.",
         ),
         row(
             Beacon,
@@ -308,6 +317,13 @@ fn rows() -> Vec<Row> {
             "IP:port",
             none(),
             "The authenticated Engine listener is opt-in.",
+        ),
+        row(
+            AuthNonLoopback,
+            "--authrpc.allow-nonloopback",
+            "switch",
+            "off".into(),
+            "Permit authenticated Engine traffic beyond loopback on an isolated network.",
         ),
         row(
             AuthJwt,

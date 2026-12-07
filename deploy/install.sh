@@ -25,8 +25,8 @@ Options:
   --dry-run        download and check both archives, print the two unit
                    files the install would write, and exit; nothing is
                    installed or started
-  Other options go to `litepulse service install`, for example
-  --network pulsechain-testnet-v4 or --listen 127.0.0.1:8546.
+  Service options: --network NAME, --listen IP:PORT, --engine-port PORT,
+                   --beacon-port PORT, and --p2p-port PORT.
 
 Environment: LITEPULSE_VERSION selects the release to download.
 LITEPULSE_WAIT=SECONDS bounds the wait for the verified read; without it the
@@ -60,28 +60,42 @@ archive=""
 lighthouse_local=""
 wait=yes
 dry_run=no
-# The option whose value comes next, if any.
+# Check option names and arity before doing any archive work. Rust checks
+# the service values against the effective install record.
 want=""
 for arg in "$@"; do
   shift
-  case $want in
-    --archive) archive=$arg want="" && continue ;;
-    --lighthouse-archive) lighthouse_local=$arg want="" && continue ;;
-  esac
+  if [ -n "$want" ]; then
+    case $arg in
+      "" | -*)
+        fail "$want needs a value. Run the installer with --help for the accepted format." ;;
+    esac
+    case $want in
+      --archive) archive=$arg ;;
+      --lighthouse-archive) lighthouse_local=$arg ;;
+      *) set -- "$@" "$want" "$arg" ;;
+    esac
+    want=""
+    continue
+  fi
   case $arg in
-    --archive | --lighthouse-archive) want=$arg ;;
-    --archive=*) archive=${arg#--archive=} ;;
-    --lighthouse-archive=*) lighthouse_local=${arg#--lighthouse-archive=} ;;
+    --archive | --lighthouse-archive | --network | --listen | --engine-port | --beacon-port | --p2p-port)
+      want=$arg ;;
+    --archive=*)
+      archive=${arg#--archive=}
+      [ -n "$archive" ] || fail "--archive needs a file. Supply a release archive and its checksum." ;;
+    --lighthouse-archive=*)
+      lighthouse_local=${arg#--lighthouse-archive=}
+      [ -n "$lighthouse_local" ] || fail "--lighthouse-archive needs a file. Supply the portable archive." ;;
     -h | --help) usage && exit 0 ;;
     --no-wait) wait=no ;;
-    # `litepulse service install` prints the units and installs nothing.
     --dry-run) dry_run=yes && set -- "$@" "$arg" ;;
-    *) set -- "$@" "$arg" ;;
+    *) fail "$arg is not an install option. Run the installer with --help." ;;
   esac
 done
-[ -z "$want" ] || fail "$want needs a file"
+[ -z "$want" ] || fail "$want needs a value. Run the installer with --help for the accepted format."
 case $WAIT in
-  *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds" ;;
+  *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds. Set it to a whole number or unset it." ;;
 esac
 
 [ "$(uname -s)" = Linux ] || fail "this installer supports Linux with systemd; for other systems see $REPOSITORY/blob/main/crates/litepulse/QUICKSTART.md#other-systems"
@@ -141,8 +155,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 if [ -n "$archive" ]; then
-  [ -f "$archive" ] && [ -f "$archive.sha256" ] || fail "$archive and $archive.sha256 are required"
-  cp "$archive" "$archive.sha256" "$work/"
+  [ -f "$archive" ] && [ -f "$archive.sha256" ] ||
+    fail "--archive needs the release archive and its adjacent .sha256 file. Supply both files."
+  cp -- "$archive" "$archive.sha256" "$work/"
   archive=$(basename "$archive")
 else
   archive=litepulse-$LITEPULSE_VERSION-$arch-unknown-linux-musl.tar.gz
@@ -153,25 +168,49 @@ else
   fetch "$release/$archive.sha256" "$work/$archive.sha256" \
     || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
 fi
-(cd "$work" && sha256sum -c --quiet "$archive.sha256") || fail "LitePulse archive checksum mismatch"
+# Consume exactly one digest and check the archive selected above. Do not
+# let a checksum sidecar choose a different file to hash.
+expected=$(awk '
+  NR == 1 && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ { digest = tolower($1) }
+  END { if (NR != 1 || digest == "") exit 1; print digest }
+' "$work/$archive.sha256") ||
+  fail "The LitePulse checksum file must contain one SHA-256 digest. Use the checksum for the selected release archive."
+actual=$(sha256sum < "$work/$archive")
+[ "${actual%% *}" = "$expected" ] ||
+  fail "LitePulse archive checksum mismatch. Supply the archive and checksum from the same release."
 mkdir "$work/litepulse"
-tar -xzf "$work/$archive" -C "$work/litepulse"
-litepulse=$(find "$work/litepulse" -type f -name litepulse | head -n 1)
-[ -n "$litepulse" ] || fail "no litepulse program in $archive"
+tar -xzf "$work/$archive" -C "$work/litepulse" ||
+  fail "The LitePulse archive could not be unpacked. Download the release archive again."
+litepulse=$(find "$work/litepulse" -type f -name litepulse)
+case $litepulse in
+  "" | *'
+'*) fail "The release archive must contain exactly one litepulse executable. Use the packaged archive for this architecture." ;;
+esac
+[ -x "$litepulse" ] ||
+  fail "The release archive's litepulse file is not executable. Use the packaged archive for this architecture."
+
+# A planning run catches invalid service values before obtaining the
+# larger consensus archive. It needs no consensus executable.
+"$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@" --dry-run > /dev/null
 
 lighthouse_archive=lighthouse-$LIGHTHOUSE_VERSION-$arch-unknown-linux-gnu-portable.tar.gz
 if [ -n "$lighthouse_local" ]; then
-  [ -f "$lighthouse_local" ] || fail "$lighthouse_local is not a file"
-  cp "$lighthouse_local" "$work/$lighthouse_archive"
+  [ -f "$lighthouse_local" ] ||
+    fail "--lighthouse-archive needs the lighthouse-pulse portable archive. Supply that file."
+  cp -- "$lighthouse_local" "$work/$lighthouse_archive"
 else
   echo "Downloading lighthouse-pulse $LIGHTHOUSE_VERSION"
   fetch "$LIGHTHOUSE_BASE/$lighthouse_archive" "$work/$lighthouse_archive" \
     || fail "could not download $LIGHTHOUSE_BASE/$lighthouse_archive. Run the installer again later, or pass --lighthouse-archive FILE with that file downloaded another way; it is checked against the same checksum"
 fi
 echo "$lighthouse_sha256  $lighthouse_archive" > "$work/lighthouse.sha256"
-(cd "$work" && sha256sum -c --quiet lighthouse.sha256) || fail "lighthouse-pulse archive checksum mismatch"
+(cd "$work" && sha256sum -c --quiet lighthouse.sha256) ||
+  fail "lighthouse-pulse archive checksum mismatch. Supply the portable archive matching this installer."
 mkdir "$work/lighthouse"
-tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse"
+tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse" ||
+  fail "The lighthouse-pulse archive could not be unpacked. Download the portable archive again."
+[ -f "$work/lighthouse/lighthouse" ] && [ -x "$work/lighthouse/lighthouse" ] ||
+  fail "The portable archive needs an executable named lighthouse at its top level. Use the portable archive for this architecture."
 echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
 
 "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@"

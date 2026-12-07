@@ -28,6 +28,10 @@ on:
         description: Measure a verified read after the service drops its serving peers
         type: boolean
         default: false
+      measure_peer_order:
+        description: Record a verified shadow attempt for peer-order measurement
+        type: boolean
+        default: false
       job_minutes:
         description: Minutes the job may run (default GitHub's limit for one job)
         required: false
@@ -66,6 +70,7 @@ jobs:
         env:
           DIAL_MODE: ${{ inputs.dial_mode || 'default' }}
           MEASURE_RECOVERY: ${{ inputs.measure_recovery || false }}
+          MEASURE_PEER_ORDER: ${{ inputs.measure_peer_order || false }}
         run: |
           {
             echo "JOB_START=$(date +%s)"
@@ -74,6 +79,9 @@ jobs:
             echo "CONFORMANCE_DIAL_MODE=$DIAL_MODE"
             if [ "$MEASURE_RECOVERY" = true ]; then
               echo "CONFORMANCE_RECOVERY=1"
+            fi
+            if [ "$MEASURE_PEER_ORDER" = true ]; then
+              echo "CONFORMANCE_MEASURE_PEER_ORDER=1"
             fi
             echo "CONFORMANCE_PRIVATE=$RUNNER_TEMP/conformance-private"
             echo "CHECK_RESULTS=$RUNNER_TEMP/conformance-results/results.txt"
@@ -106,6 +114,7 @@ jobs:
             echo "network: pulsechain"
             echo "dial mode requested: $CONFORMANCE_DIAL_MODE"
             echo "measure recovery: ${CONFORMANCE_RECOVERY:-0}"
+            echo "peer-order measurement: ${CONFORMANCE_MEASURE_PEER_ORDER:-0}"
             echo "job minutes: $JOB_MINUTES"
             echo "image: $ImageOS $ImageVersion, $(uname -srm)"
             echo "systemd: $(systemctl --version | head -n 1)"
@@ -215,7 +224,11 @@ jobs:
           if [ "${CONFORMANCE_RECOVERY:-0}" = 1 ]; then
             args+=(--probe "$CONFORMANCE_OUT/recovery-probe.json")
           fi
-          python3.12 -B bench/dial_conformance.py summarize             --trace "$CONFORMANCE_OUT/request-trace.jsonl"             --status "$CONFORMANCE_OUT/litepulse-status.json"             --mode "$CONFORMANCE_DIAL_MODE" "${args[@]}"             --out "$CONFORMANCE_OUT/dial-conformance.json" | tee -a "$CHECK_RESULTS"
+          python3.12 -B bench/dial_conformance.py summarize \
+            --trace "$CONFORMANCE_OUT/request-trace.jsonl" \
+            --status "$CONFORMANCE_OUT/litepulse-status.json" \
+            --mode "$CONFORMANCE_DIAL_MODE" "${args[@]}" \
+            --out "$CONFORMANCE_OUT/dial-conformance.json" | tee -a "$CHECK_RESULTS"
       - name: Check the results folder for addresses
         id: scan
         if: always()

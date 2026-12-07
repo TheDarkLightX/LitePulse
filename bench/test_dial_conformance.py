@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from dial_conformance import hash_id, observe_recovery, summarize
-from test_request_trace import recorded_shape
+from request_trace import read_trace, records
+from test_request_trace import recorded_pair, recorded_shape
 
 
 def header():
@@ -52,6 +53,16 @@ class DialCaptureTest(unittest.TestCase):
         self.assertEqual(report["header"]["dial_mode"], "signed")
         self.assertEqual((report["startup_read_ns"], report["startup_dials"]), (12, 1))
         self.assertEqual((report["recovery"]["elapsed_ns"], report["recovery"]["dials"]), (22, 1))
+
+    def test_shares_the_stream_with_peer_order_measurement(self):
+        parent, shadow = recorded_pair()
+        replacement = later_balance(40)
+        self.write(header(), dials(1, 1), parent, shadow, recovery(30), dials(35, 2), replacement)
+        self.assertEqual(list(records(self.trace)), [parent, replacement])
+        self.assertEqual(read_trace(self.trace), ([parent, replacement], {parent["request_id"]: shadow}))
+        report = summarize(self.trace, self.status, self.probe, "signed")
+        self.assertEqual(report["startup_read_ns"], parent["completed_ns"])
+        self.assertEqual(report["recovery"]["elapsed_ns"], 22)
 
     def test_refuses_unknown_mode_exposure_gap_and_pre_drop_answer(self):
         for rows, mode, reason in (

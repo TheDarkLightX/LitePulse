@@ -1,5 +1,7 @@
 mod allocations;
 pub(crate) mod envelope;
+#[cfg(test)]
+mod request_path;
 
 use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
@@ -277,6 +279,7 @@ impl Rpc {
             state_params(method, params).ok_or(StateError::InvalidParams)?;
         let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
         let (header, root) = ctx.resolve_state(selector).map_err(StateError::selection)?;
+        let pinned = root.digest();
         trace.pin(header.number(), header.hash());
         let reader = &self
             .state
@@ -285,7 +288,7 @@ impl Rpc {
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
         let deadline = Instant::now() + RPC_DEADLINE;
-        verified_read(peers, &header, &mut trace.counts, |counts| match slot {
+        let answer = verified_read(peers, &header, &mut trace.counts, |counts| match slot {
             Some(slot) => reader
                 .storage(
                     peers,
@@ -296,28 +299,38 @@ impl Rpc {
                     deadline,
                     counts,
                 )
-                .map(|word| StateValue::Storage(&word).quantity_or_data()),
-            None if method == "eth_getCode" => reader.with_code(
-                peers,
-                Requester::Caller,
-                &root,
-                address,
-                deadline,
-                counts,
-                |code| StateValue::Code(code).quantity_or_data(),
-            ),
+                .and_then(|word| StateValue::Storage(&word).quantity_or_data_at(&pinned)),
+            None if method == "eth_getCode" => reader
+                .with_code(
+                    peers,
+                    Requester::Caller,
+                    &root,
+                    address,
+                    deadline,
+                    counts,
+                    |code| StateValue::Code(code).quantity_or_data_at(&pinned),
+                )
+                .flatten(),
             None => reader
                 .account(peers, Requester::Caller, &root, address, deadline, counts)
-                .map(|account| {
+                .and_then(|account| {
                     if method == "eth_getBalance" {
                         StateValue::Balance(&account)
                     } else {
                         StateValue::Nonce(&account)
                     }
-                    .quantity_or_data()
+                    .quantity_or_data_at(&pinned)
                 }),
         })
-        .map_err(StateError::Read)
+        .map_err(StateError::Read);
+        crate::request_trace::shadow_account(|| crate::peers::shadow::AccountRead {
+            root,
+            address,
+            pin_hash: header.hash(),
+            balance: method == "eth_getBalance",
+            checks_freshness: matches!(selector, BlockSelector::Latest | BlockSelector::Pending),
+        });
+        answer
     }
 
     fn call(

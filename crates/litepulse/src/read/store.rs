@@ -9,6 +9,9 @@
 //! }
 //! ```
 
+#[cfg(test)]
+mod moving_head;
+
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use litepulse_verify::{
