@@ -1,6 +1,7 @@
 //! Authority-bearing results for use by consensus ingestion.
 
 use alloc::vec::Vec;
+use litepulse_proof_core::path::same_digest;
 
 use crate::{
     header::{self, Header},
@@ -118,7 +119,7 @@ impl<H: Hasher> TrustedRoot<H> {
         slot: &Word,
         proof: &[&[u8]],
     ) -> Result<Verified<Word>, Error> {
-        if account.root != self.digest {
+        if !same_digest(&account.root, &self.digest) {
             return Err(Error::DifferentRoot);
         }
         let state = match account.value {
@@ -134,7 +135,7 @@ impl<H: Hasher> TrustedRoot<H> {
         account: &Verified<Option<Account>>,
         code: &'a [u8],
     ) -> Result<Verified<&'a [u8]>, Error> {
-        if account.root != self.digest {
+        if !same_digest(&account.root, &self.digest) {
             return Err(Error::DifferentRoot);
         }
         let account = account

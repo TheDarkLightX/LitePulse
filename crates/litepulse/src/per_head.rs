@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use litepulse_proof_core::capacity::{eviction_candidate, lowest_held};
 use litepulse_verify::{
     consensus::TrustedRoot,
     state::Address,
@@ -264,7 +265,7 @@ impl Cache {
         let Some((&key, _)) = self
             .blocks
             .first_key_value()
-            .filter(|(key, _)| key.0 < before)
+            .filter(|(key, _)| eviction_candidate(key.0, before, true))
         else {
             return false;
         };
@@ -280,7 +281,7 @@ impl Cache {
         let key = self
             .blocks
             .from(&(0, [0; 32]))
-            .take_while(|(key, _)| key.0 < before)
+            .take_while(|(key, _)| eviction_candidate(key.0, before, true))
             .find(|(_, held)| held.receipts.is_some())
             .map(|(key, _)| *key);
         let Some(key) = key else { return false };
@@ -555,14 +556,13 @@ impl History {
         };
         for key in window.canonical_blocks_from(floor) {
             coverage.canonical_headers += 1;
-            if let Some(block) = cache.blocks.get(key) {
-                coverage.canonical_bodies += 1;
-                coverage.bodies_from.get_or_insert(key.0);
-                if block.receipts.is_some() {
-                    coverage.canonical_receipts += 1;
-                    coverage.receipts_from.get_or_insert(key.0);
-                }
-            }
+            let block = cache.blocks.get(key);
+            let body_held = block.is_some();
+            let receipts_held = block.is_some_and(|block| block.receipts.is_some());
+            coverage.canonical_bodies += u64::from(body_held);
+            coverage.canonical_receipts += u64::from(receipts_held);
+            coverage.bodies_from = lowest_held(coverage.bodies_from, key.0, body_held);
+            coverage.receipts_from = lowest_held(coverage.receipts_from, key.0, receipts_held);
         }
         Some(coverage)
     }

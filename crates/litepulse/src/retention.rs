@@ -8,6 +8,8 @@ use std::{
     },
 };
 
+use litepulse_proof_core::capacity::{charge, release};
+
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
     pub bytes: usize,
@@ -40,7 +42,7 @@ impl Budget {
     fn add(&self, bytes: usize) -> Option<()> {
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&total| total <= self.cap)
+                charge(used, bytes, self.cap)
             })
             .ok()
             .map(|_| ())
@@ -63,7 +65,12 @@ pub(crate) struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                release(used, self.bytes)
+            })
+            .expect("a retained lease owns its charged bytes");
     }
 }
 

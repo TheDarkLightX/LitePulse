@@ -7,6 +7,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use litepulse_proof_core::time::{acceptance_floor, effective_unix_seconds};
+
+#[cfg(test)]
+use litepulse_proof_core::time::MAX_HEAD_AGE;
+pub(crate) use litepulse_proof_core::time::{head_age, head_age_is_fresh};
 use litepulse_verify::{network::Network, state::Address, trie::Digest};
 use litepulse_wire::session::RANGE_TIMEOUT;
 use serde_json::{Map, Value, json};
@@ -24,17 +29,6 @@ use crate::{
 pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const STATUS_POLL_BUDGET: Duration = Duration::from_secs(4);
 const RECENT_BLOCKS: usize = 12;
-const MAX_HEAD_AGE: i64 = 90;
-
-pub(crate) fn head_age(now: u64, timestamp: u64) -> i64 {
-    (i128::from(now) - i128::from(timestamp)).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-        as i64
-}
-
-pub(crate) fn head_age_is_fresh(age: i64) -> bool {
-    age <= MAX_HEAD_AGE
-}
-
 /// When the latest head was accepted: the later of its timestamp and the
 /// wall clock then, in Unix milliseconds, and the monotonic instant. Head ages
 /// are read from no earlier than this plus the monotonic time since, so a wall
@@ -57,7 +51,7 @@ pub(crate) struct Acceptance {
 impl Acceptance {
     pub(crate) fn new(timestamp: u64, wall: SystemTime, at: Instant) -> Self {
         Self {
-            unix_ms: unix_millis(wall).max(u128::from(timestamp) * 1000),
+            unix_ms: acceptance_floor(unix_millis(wall), timestamp),
             at,
         }
     }
@@ -70,12 +64,15 @@ impl Acceptance {
 /// Unix seconds for head ages at `now`: the wall clock, but no earlier than
 /// the latest head's acceptance plus the monotonic time since.
 pub(crate) fn unix_seconds(acceptance: Option<Acceptance>, wall: SystemTime, now: Instant) -> u64 {
-    let wall = unix_millis(wall);
-    let since = acceptance.map_or(wall, |acceptance| {
-        let held = now.saturating_duration_since(acceptance.at).as_millis();
-        wall.max(acceptance.unix_ms.saturating_add(held))
-    });
-    u64::try_from(since / 1000).unwrap_or(u64::MAX)
+    effective_unix_seconds(
+        unix_millis(wall),
+        acceptance.map(|acceptance| {
+            (
+                acceptance.unix_ms,
+                now.saturating_duration_since(acceptance.at).as_millis(),
+            )
+        }),
+    )
 }
 
 /// `unix_seconds` on the system clocks.

@@ -39,7 +39,7 @@ use crate::{
     managed_peers,
     read::Keccak,
     request_trace::{self as trace, Event},
-    schedule::{Delays, attempt_deadline},
+    schedule::{Delays, attempt_deadline, start_attempt},
     submit::AdmittedTransaction,
 };
 
@@ -1815,9 +1815,9 @@ impl PeerPool {
             // another.
             drop(waiting.take());
             let started = now();
-            if started >= deadline {
+            let Some(until) = start_attempt(started, deadline, untried) else {
                 break;
-            }
+            };
             if !slot.can_exchange(started) {
                 trace::event(|origin| Event::Skip {
                     peer: peer.id(),
@@ -1826,7 +1826,6 @@ impl PeerPool {
                 });
                 continue;
             }
-            let until = attempt_deadline(started, deadline, untried);
             let answer = attempt(&peer, &mut slot, head, until);
             trace::event(|origin| {
                 let finished = Instant::now();

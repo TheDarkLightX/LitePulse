@@ -1,6 +1,7 @@
 //! Verification of Ethereum Merkle Patricia trie paths (Yellow Paper, Appendix D).
 
 use alloc::vec::Vec;
+use litepulse_proof_core::path::{DIGEST_BYTES, descends, same_digest};
 
 use crate::{
     hex_prefix::{self, Nibbles, RADIX},
@@ -8,7 +9,7 @@ use crate::{
 };
 
 /// Width of an Ethereum Keccak-256 commitment and the inline-child threshold.
-pub const HASH_BYTES: usize = 32;
+pub const HASH_BYTES: usize = DIGEST_BYTES;
 pub type Digest = [u8; HASH_BYTES];
 
 /// The hash adapter is expected to be total and deterministic.
@@ -75,7 +76,7 @@ pub fn verify<'a>(
             let Some(bytes) = nodes.next() else {
                 return Ok(None);
             };
-            if hash.hash(bytes) == expected {
+            if same_digest(&hash.hash(bytes), &expected) {
                 Ok(Some(bytes))
             } else {
                 Err(Error::HashMismatch { expected })
@@ -108,7 +109,7 @@ impl<'a, 'h, H: Hasher> NodeStore<'a, 'h, H> {
     /// Idempotent for identical bytes. Conflicting bytes and hash mismatches
     /// leave the existing entry untouched even with a collision-prone hash.
     pub fn admit(&mut self, digest: Digest, bytes: &'a [u8]) -> Result<(), Error> {
-        if self.hash.hash(bytes) != digest {
+        if !same_digest(&self.hash.hash(bytes), &digest) {
             return Err(Error::HashMismatch { expected: digest });
         }
         self.insert(digest, bytes)
@@ -213,7 +214,10 @@ fn traverse<'a, 'k>(
             Step::Done(Some(value)) | Step::Leaf(Some(value)) => return Ok(Walk::Found(value)),
             Step::Done(None) | Step::Leaf(None) => return Ok(Walk::Absent),
             Step::Next(child, tail) => {
-                // Branches consume one nibble and extensions have a nonempty prefix.
+                // Branches and extensions must consume a nonempty prefix.
+                if !descends(remaining.len(), tail.len()) {
+                    return Err(Error::PathOverflow);
+                }
                 reference = child;
                 remaining = tail;
                 at_root = false;
