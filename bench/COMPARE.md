@@ -293,8 +293,8 @@ cohort can take.
 anchor, and sends it. Sampling has one extra attempt for a transient read,
 paced like the original reads. It retries the same method and parameters
 and checks the final anchor as usual. The comparison keeps its own handling
-of unavailable pairs. Two conditions leave pairs of a cohort unjudged
-and send their inputs to the next cohort:
+of unavailable pairs. These conditions leave pairs of a cohort unjudged
+and send their families to the next cohort:
 
 - **A peer-availability refusal** on either side: application error `-32000`
   with one of the Rust service's messages for "no peer or head can serve this
@@ -302,8 +302,13 @@ and send their inputs to the next cohort:
   lists them: `every serving peer is answering another request`,
   `no eligible idle peer slots`, `no verified serving peers`,
   `no head yet: waiting for the consensus client` and
-  `latest verified head is stale`. Any other refusal against an answer is a
-  difference.
+  `latest verified head is stale`.
+- **Reference unavailable.** The Go service returned null, an RPC error or an HTTP error
+  while LitePulse returned a non-null answer supported by block evidence.
+  The next eligible cohort tries that family under the same pace and
+  deadline. An unavailable reference supplies no identical pair. Two
+  unequal non-null answers and a LitePulse null against a reference answer
+  count as differences.
 - **A cohort that stops**, for example when a service loses readiness: its
   pairs not sent, not answered, or answered without block evidence (the anchor
   was not confirmed after the requests) are left. Its judged pairs stand.
