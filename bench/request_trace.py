@@ -100,6 +100,20 @@ RECORD = {
 }
 
 
+DIAL_MODES = ("adaptive", "signed", "fork")
+MEASUREMENTS = {
+    "header": {
+        "schema": RECORD["schema"], "clock": choice("service_entry"), "dial_mode": choice(*DIAL_MODES),
+        "recovery": lambda value: type(value) is bool, "discovery": lambda value: type(value) is bool,
+        **{field: uint for field in ("hold", "max_inflight", "max_launches", "launch_window_ns",
+                                   "retry_ns", "refusal_ns", "connect_ns", "proof_ns")},
+    },
+    "dials": {field: uint for field in ("at_ns", "launched", "total", "inflight", "in_window")},
+    "recovery": {"at_ns": uint, "outcome": choice("dropped", "no_serving_peers", "drain_timeout"),
+                 "dropped": uint, "dials_before": uint},
+}
+
+
 def next_item(events, expected):
     event = next(events, None)
     require(event is not None and event["kind"] == expected, f"missing {expected}")
@@ -228,18 +242,34 @@ def unique_object(pairs):
     return value
 
 
-def records(path):
+def entries(path):
+    """Yield legacy request rows and typed measurement lines."""
     request_ids = set()
+    saw_header = False
     with Path(path).open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             try:
                 require(line.endswith("\n"), "partial line")
-                record = validate(json.loads(line, object_pairs_hook=unique_object))
-                require(record["request_id"] not in request_ids, "duplicate request ID")
-                request_ids.add(record["request_id"])
+                record = json.loads(line, object_pairs_hook=unique_object)
+                kind = record.get("kind") if isinstance(record, dict) else None
+                if isinstance(kind, str) and kind in MEASUREMENTS:
+                    tagged(record, MEASUREMENTS)
+                    if kind == "header":
+                        require(line_number == 1, "trace header must be first")
+                        saw_header = True
+                    else:
+                        require(saw_header, "measurement needs a trace header")
+                else:
+                    validate(record)
+                    require(record["request_id"] not in request_ids, "duplicate request ID")
+                    request_ids.add(record["request_id"])
             except ValueError as error:
                 raise ValueError(f"line {line_number}: {error}") from None
             yield record
+
+
+def records(path):
+    return (row for row in entries(path) if "request_id" in row)
 
 
 def check_conformance(directory, trace):

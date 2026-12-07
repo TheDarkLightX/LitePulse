@@ -10,6 +10,8 @@
 #   check-conformance.sh compare DRIVER
 #       send both services the same block-pinned and constant requests and judge the pairs
 #       (bench/conformance.py run, with the paired driver DRIVER)
+#   check-conformance.sh recover
+#     Ask the service to retire its serving peers and observe a checked read.
 #   check-conformance.sh finish
 #       stop the Go service and the head feed; report LitePulse's memory and restarts; check
 #       LitePulse's logs for other hosts' addresses
@@ -39,6 +41,8 @@ unit=litepulse.service
 record=/var/lib/litepulse/service.json
 trace_file=/var/lib/litepulse/request-trace.jsonl
 trace_enabled=${CONFORMANCE_TRACE_REQUESTS:-0}
+dial_mode=${CONFORMANCE_DIAL_MODE:-default}
+recovery_enabled=${CONFORMANCE_RECOVERY:-0}
 
 say() {
   echo "$phase: $*"
@@ -60,6 +64,14 @@ remaining() {
   local left=$(($1 - $(date +%s)))
   [ "$left" -gt 0 ] || fail "the deadline has passed"
   echo "$left"
+}
+
+comparison_deadline() {
+  local reserve=0
+  if [ "$recovery_enabled" = 1 ]; then
+    reserve=$(python3.12 -B "$bench/dial_conformance.py" reserve) || return
+  fi
+  echo "$((CHECK_DEADLINE - reserve))"
 }
 
 # A limit named in bench/compare.py, where its reason is written.
@@ -98,7 +110,16 @@ case $phase in
     go=$(realpath "${2:?Go service}")
     shift 2
     install -d -m 700 "$private"
-    ready_deadline=$((CHECK_DEADLINE - $(cd "$bench" && python3.12 -B conformance.py reserve)))
+    case $dial_mode in
+      default|adaptive|signed|fork) ;;
+      *) fail "invalid dial mode" ;;
+    esac
+    case $recovery_enabled:$trace_enabled in
+      0:*|1:1) ;;
+      *) fail "recovery measurement requires request tracing" ;;
+    esac
+    compare_until=$(comparison_deadline)
+    ready_deadline=$((compare_until - $(cd "$bench" && python3.12 -B conformance.py reserve)))
     remaining "$ready_deadline" > /dev/null
     # journalctl's --since takes seconds since the epoch after an @.
     date +%s > "$private/started"
@@ -106,12 +127,23 @@ case $phase in
     # readiness polling interval.
     setsid "$0" sample-memory < /dev/null > /dev/null 2>&1 &
     echo $! > "$private/sampler.pid"
-    if [ "$trace_enabled" = 1 ]; then
-      # The installer starts LitePulse. Supply the recorder path before that first start.
+    if [ "$trace_enabled" = 1 ] || [ "$dial_mode" != default ]; then
+      # The installer starts LitePulse. Supply the measurement environment
+      # before that first start.
       dropin=/run/systemd/system/litepulse.service.d
       sudo install -d "$dropin"
-      printf '[Service]\nEnvironment=LITEPULSE_TRACE_REQUESTS=%s\n' "$trace_file" \
-        | sudo tee "$dropin/conformance-trace.conf" > /dev/null
+      {
+        printf '[Service]\n'
+        if [ "$trace_enabled" = 1 ]; then
+          printf 'Environment=LITEPULSE_TRACE_REQUESTS=%s\n' "$trace_file"
+        fi
+        if [ "$dial_mode" != default ]; then
+          printf 'Environment=LITEPULSE_PEER_POLICY=%s\n' "$dial_mode"
+        fi
+        if [ "$recovery_enabled" = 1 ]; then
+          printf 'Environment=LITEPULSE_CONFORMANCE_RECOVERY=1\n'
+        fi
+      } | sudo tee "$dropin/conformance-trace.conf" > /dev/null
     fi
     CHECK_DEADLINE=$ready_deadline "$here/check-service-install.sh" root "$archive" "$@"
 
@@ -158,14 +190,22 @@ case $phase in
   compare)
     driver=$(realpath "${1:?driver}")
     listen=$(sudo jq -r .listen "$record")
+    compare_until=$(comparison_deadline)
     rc=0
     (cd "$bench" && python3.12 -B conformance.py run \
       --upstream "$(jq -r .rpc "$private/listeners.json")" \
       --upstream-ready "$(jq -r .metrics "$private/listeners.json")/ready" \
       --candidate "http://$listen" --candidate-ready "http://$listen/ready" \
-      --driver "$driver" --out "$out/conformance" --deadline "$CHECK_DEADLINE") > "$private/verdict.txt" || rc=$?
+      --driver "$driver" --out "$out/conformance" --deadline "$compare_until") > "$private/verdict.txt" || rc=$?
     while read -r line; do say "$line"; done < "$private/verdict.txt"
     [ "$rc" = 0 ] || fail "the comparison did not pass (exit $rc)"
+    ;;
+  recover)
+    [ "$recovery_enabled" = 1 ] || fail "recovery measurement is not enabled"
+    remaining "$CHECK_DEADLINE" > /dev/null
+    listen=$(sudo jq -r .listen "$record")
+    python3.12 -B "$bench/dial_conformance.py" recover \
+      --candidate "http://$listen" --deadline "$CHECK_DEADLINE" --out "$out/recovery-probe.json"
     ;;
   finish)
     stop head-feed

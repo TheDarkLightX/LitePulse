@@ -6,8 +6,10 @@ import contextlib
 from hashlib import sha256
 import http.server
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench"))
 from request_trace import records as read_trace
+from dial_conformance import summarize
 
 WPLS = "0xa1077a294dde1b09bb078844df40758a5d0f9a27"
 ABSENT = "0x0000000000000000000000000000000000000000"
@@ -175,7 +178,7 @@ def peer(stack, binary, root, identity, timestamp, port=0, transactions=None):
     return process, mode_file, url, head, json.loads(process.stdout.readline())
 
 
-def service(stack, binary, root, beacon, fixed, *flags, instance=""):
+def service(stack, binary, root, beacon, fixed, *flags, instance="", env=None):
     if fixed is not None:
         peers = root / "configured-peers"
         peers.write_text("".join(url + "\n" for url in fixed))
@@ -185,7 +188,7 @@ def service(stack, binary, root, beacon, fixed, *flags, instance=""):
     process = stack.enter_context(subprocess.Popen(
         [binary, "--beacon", beacon.url, "--listen", "127.0.0.1:0",
          "--datadir", root / f"data{instance}", *flags],
-        cwd=root, stdout=diagnostics, stderr=diagnostics,
+        cwd=root, stdout=diagnostics, stderr=diagnostics, env=env,
     ))
     stack.callback(stop, process)
     try:
@@ -389,6 +392,40 @@ def verify_request_trace(args, root):
     record("request-trace", complete=len(by_id))
 
 
+def verify_conformance_recovery(args, root):
+    trace = root / "request-trace.jsonl"
+    with contextlib.ExitStack() as stack:
+        _, _, endpoint, head = peer(stack, args.peer, root, 9, int(time.time()))
+        beacon = stack.enter_context(serve_beacon(head))
+        process, url, _ = service(
+            stack, args.service, root, beacon, [endpoint], "--trace-requests", trace,
+            env=os.environ | {"LITEPULSE_CONFORMANCE_RECOVERY": "1", "LITEPULSE_PEER_POLICY": "signed"},
+        )
+        until(lambda: available(url).get("ready"))
+        assert balance(url).get("result") == "0x2a"
+        assert available(url, "/api/status")["conformanceRecovery"] == "armed"
+        process.send_signal(signal.SIGUSR1)
+        until(lambda: available(url, "/api/status").get("conformanceRecovery") == "dropped")
+        # Duplicate triggers must leave the recovery session and sample intact.
+        process.send_signal(signal.SIGUSR1)
+        until(lambda: available(url).get("ready"))
+        rpc_id = "conformance-recovery/fixture"
+        _, reply = request(url, {"jsonrpc": "2.0", "method": "eth_getBalance",
+                                 "params": [ABSENT, "latest"], "id": rpc_id})
+        assert reply.get("result") == "0x0"
+        assert process.poll() is None
+        status = available(url, "/api/status")
+        stop(process)
+    probe = {"outcome": "verified", "rpc_id_hash": sha256(json.dumps(rpc_id).encode()).hexdigest()}
+    result = summarize(trace, status, probe, "signed")
+    assert result["trace_dropped"] == 0
+    assert result["recovery"]["drop"]["dropped"] == 1
+    assert result["recovery"]["outcome"] == "verified"
+    assert result["recovery"]["dials"] > 0
+    record("conformance-recovery", elapsed_ns=result["recovery"]["elapsed_ns"])
+
+
+
 def verify_bad_exchange(args, root):
     with contextlib.ExitStack() as stack:
         _, mode, endpoint, head = peer(stack, args.peer, root, 2, int(time.time()))
@@ -522,7 +559,8 @@ def main():
         root = Path(temporary)
         failures = []
         for check in (verify_recovery, verify_disconnect, verify_busy_peer, verify_bad_exchange,
-                      verify_request_trace, verify_beacon, verify_relay, verify_disk_at_start, verify_disk_at_runtime):
+                      verify_request_trace, verify_conformance_recovery, verify_beacon, verify_relay,
+                      verify_disk_at_start, verify_disk_at_runtime):
             directory = root / check.__name__
             directory.mkdir()
             if check == verify_disk_at_start:

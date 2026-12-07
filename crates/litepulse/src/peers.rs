@@ -1957,6 +1957,38 @@ impl PeerPool {
         }
     }
 
+    /// An all-or-none reset for the manager's opt-in recovery observation.
+    /// The manager pauses new dials first. A busy exchange can finish before
+    /// the next try, and the control lock gives status a single reset boundary.
+    pub(crate) fn drop_for_recovery(
+        &self,
+    ) -> Result<Option<(Instant, usize)>, PoolError<Infallible>> {
+        let control = self.control.write().map_err(|_| PoolError::Poisoned)?;
+        if control.shutdown.is_some() {
+            return Err(PoolError::Closed);
+        }
+        let peers = self.slots()?;
+        let mut slots = Vec::with_capacity(peers.len());
+        for peer in &peers {
+            match self.try_slot(peer) {
+                Ok(slot) => slots.push(slot),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
+            }
+        }
+        let mut dropped = 0;
+        for (peer, slot) in peers.iter().zip(&mut slots) {
+            if let Some(session) = peer.take_session(slot) {
+                drop(session);
+                dropped += 1;
+            }
+        }
+        let at = Instant::now();
+        drop(slots);
+        drop(control);
+        Ok(Some((at, dropped)))
+    }
+
     /// Refuse new queries and close idle sessions. A busy query closes its
     /// own session on return from the bounded exchange.
     pub fn shutdown(&self, deadline: Instant) -> Result<(), PoolError<Infallible>> {
@@ -2477,6 +2509,19 @@ mod tests {
     /// loop tries them in order: port 1, then port 2.
     fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
         loopback_pool(claim, [1, 2])
+    }
+
+    #[test]
+    fn recovery_drop_waits_for_every_slot_and_keeps_the_pool_open() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = two_peer_pool(&claim);
+        let slots = pool.slots::<Infallible>().unwrap();
+        let held = pool.try_slot(&slots[1]).unwrap();
+        assert!(pool.drop_for_recovery().unwrap().is_none());
+        drop(held);
+        let (_, dropped) = pool.drop_for_recovery().unwrap().unwrap();
+        assert_eq!(dropped, 0);
+        assert!(!pool.status().unwrap().closed);
     }
 
     #[test]

@@ -313,6 +313,23 @@ and one cohort has completed, or until the services are not ready in time for
 the next cohort to finish before the deadline. Its time is the sampling plus
 the driving time of the families it sends, counted as for `reserve`.
 
+**Dial and recovery measurements.** Conformance can select LitePulse's
+execution peer dial mode. The default input uses the service's shipped
+default. The effective mode and exposure ceilings appear in the request
+trace header and the results. The trace records dial launch batches and
+uses the service entry clock for verified request timing.
+
+With recovery measurement selected, the harness checks that the service
+armed its operator control and sends one local service-manager signal
+after a successful comparison. The peer manager pauses new dials, drains
+prior attempts, then retires all serving slots together. The process
+continues with the same dial policy. The harness probes paced, pinned
+wallet reads and joins a checked result to the retirement marker on the
+trace clock. The recovery read window uses the largest observed default
+install-to-read timing in the fit cohort, rounded up. The comparison
+reserves this window and the local control time in advance. Incomplete
+measurements carry an explicit outcome in the dial result artifact.
+
 **Request set.** Every method the Rust service checks is asked on every case
 of the frozen workload ([WORKLOAD.md](WORKLOAD.md)), with one replicate, at
 one anchor block. The workload's 13 scenarios cover the state methods, fee
