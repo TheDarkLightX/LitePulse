@@ -279,6 +279,7 @@ impl Rpc {
             state_params(method, params).ok_or(StateError::InvalidParams)?;
         let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
         let (header, root) = ctx.resolve_state(selector).map_err(StateError::selection)?;
+        let pinned = root.digest();
         trace.pin(header.number(), header.hash());
         let reader = &self
             .state
@@ -298,25 +299,27 @@ impl Rpc {
                     deadline,
                     counts,
                 )
-                .map(|word| StateValue::Storage(&word).quantity_or_data()),
-            None if method == "eth_getCode" => reader.with_code(
-                peers,
-                Requester::Caller,
-                &root,
-                address,
-                deadline,
-                counts,
-                |code| StateValue::Code(code).quantity_or_data(),
-            ),
+                .and_then(|word| StateValue::Storage(&word).quantity_or_data_at(&pinned)),
+            None if method == "eth_getCode" => reader
+                .with_code(
+                    peers,
+                    Requester::Caller,
+                    &root,
+                    address,
+                    deadline,
+                    counts,
+                    |code| StateValue::Code(code).quantity_or_data_at(&pinned),
+                )
+                .flatten(),
             None => reader
                 .account(peers, Requester::Caller, &root, address, deadline, counts)
-                .map(|account| {
+                .and_then(|account| {
                     if method == "eth_getBalance" {
                         StateValue::Balance(&account)
                     } else {
                         StateValue::Nonce(&account)
                     }
-                    .quantity_or_data()
+                    .quantity_or_data_at(&pinned)
                 }),
         })
         .map_err(StateError::Read);

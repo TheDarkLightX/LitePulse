@@ -18,14 +18,14 @@ use signal_hook::{
     iterator::{Handle, Signals},
 };
 
+use litepulse_proof_core::capacity::{connection_slots, first_free, occupied};
+
 use crate::serve::{self, Request, RequestPhase, Response};
 
 // The incumbent shares this grace period across its HTTP listeners in
 // pulselite/cmd/pulselite/main.go:442–447.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-// One dedicated slot lets a status poll finish while all RPC slots are waiting.
-const STATUS_CONNECTIONS: usize = 1;
 pub use crate::limits::HTTP_CONNECTIONS as DEFAULT_HTTP_CONNECTIONS;
 
 // After an accept or connection-registration error, such as running out of
@@ -98,14 +98,7 @@ impl Connections {
     fn bounded(limit: NonZeroUsize, reserve_status: bool) -> io::Result<Self> {
         let overflow =
             || io::Error::new(io::ErrorKind::InvalidInput, "HTTP retained bytes overflow");
-        let slots = limit
-            .get()
-            .checked_add(if reserve_status {
-                STATUS_CONNECTIONS
-            } else {
-                0
-            })
-            .ok_or_else(overflow)?;
+        let slots = connection_slots(limit.get(), reserve_status).ok_or_else(overflow)?;
         (size_of::<Option<Connection>>() + serve::HTTP_READ_BUFFER_BYTES)
             .checked_mul(slots)
             .ok_or_else(overflow)?;
@@ -134,7 +127,7 @@ impl Connections {
     fn len(&self) -> usize {
         match self {
             Self::Dynamic(connections) => connections.len(),
-            Self::Bounded { .. } => self.iter().count(),
+            Self::Bounded { slots, .. } => occupied(slots),
         }
     }
 
@@ -314,7 +307,7 @@ impl Shutdown {
                 (ConnectionId::Dynamic(next_id), false)
             }
             Connections::Bounded { slots, status_slot } => {
-                let Some(index) = slots.iter().position(Option::is_none) else {
+                let Some(index) = first_free(slots) else {
                     return Ok(Admission::Full);
                 };
                 slots[index] = Some(Connection {
@@ -719,7 +712,10 @@ mod tests {
         }
         let full = shutdown.http_retention().unwrap();
         assert_eq!(full.connections, cap.get());
-        assert_eq!(full.connection_cap, cap.get() + STATUS_CONNECTIONS);
+        assert_eq!(
+            full.connection_cap,
+            cap.get() + litepulse_proof_core::capacity::STATUS_SLOTS
+        );
         let answers = ["/ready", "/api/status", "/metrics", "/dashboard"].map(|path| {
             let mut client = TcpStream::connect_timeout(&address, STATUS_DEADLINE)?;
             client.set_read_timeout(Some(STATUS_DEADLINE))?;

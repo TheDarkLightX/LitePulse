@@ -41,6 +41,26 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
+  verus:
+    name: Verus decision cores
+    runs-on: ubuntu-24.04
+    env:
+      VERUS_VERSION: 0.2026.11.29.f823b28
+      VERUS_ARCHIVE_SHA256: 1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the checker toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Download and verify the checker archive
+        run: |
+          archive="verus-$VERUS_VERSION-x86-linux.zip"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_VERSION/$archive"
+          printf '%s  %s\n' "$VERUS_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          unzip -q "$archive"
+      - name: Check the shipped decision cores
+        run: sh deploy/scripts/check-verus.sh "$RUNNER_TEMP/verus-x86-linux/verus"
+
   supply-chain:
     name: Supply chain (licences, advisories, sources)
     runs-on: ubuntu-24.04

@@ -1,13 +1,14 @@
 //! Nibble views and the Ethereum hex-prefix encoding (Yellow Paper, Appendix C).
 
 use alloc::vec::Vec;
+use litepulse_proof_core::{
+    path::{NIBBLES_PER_BYTE, NibbleView, advance, same_path, strip_prefix},
+    trie::{LEAF_PATH as LEAF, NodeError, ODD_PATH as ODD, compact},
+};
 
 const NIBBLE_BITS: u32 = u8::BITS / 2;
 pub(crate) const RADIX: usize = 1 << NIBBLE_BITS;
 const MASK: u8 = (RADIX - 1) as u8;
-const NIBBLES_PER_BYTE: usize = 2;
-const ODD: u8 = 1;
-const LEAF: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -65,22 +66,21 @@ impl<'a> Nibbles<'a> {
         self.len == 0
     }
 
+    pub(crate) fn view(self) -> NibbleView<'a> {
+        let (bytes, packed) = match self.backing {
+            Backing::Packed(bytes) => (bytes, true),
+            Backing::Expanded(nibbles) => (nibbles, false),
+        };
+        NibbleView {
+            bytes,
+            packed,
+            start: self.start,
+            len: self.len,
+        }
+    }
+
     pub fn get(self, index: usize) -> Option<u8> {
-        if index >= self.len {
-            return None;
-        }
-        let index = self.start.checked_add(index)?;
-        match self.backing {
-            Backing::Packed(bytes) => {
-                let byte = *bytes.get(index / NIBBLES_PER_BYTE)?;
-                Some(if index.is_multiple_of(NIBBLES_PER_BYTE) {
-                    byte >> NIBBLE_BITS
-                } else {
-                    byte & MASK
-                })
-            }
-            Backing::Expanded(nibbles) => nibbles.get(index).copied(),
-        }
+        self.view().get(index)
     }
 
     pub fn iter(self) -> impl Iterator<Item = u8> + 'a {
@@ -92,24 +92,19 @@ impl<'a> Nibbles<'a> {
     }
 
     pub fn advance(self, count: usize) -> Option<Self> {
-        let len = self.len.checked_sub(count)?;
-        let start = self.start.checked_add(count)?;
+        let (start, len) = advance(self.start, self.len, count)?;
         Some(Self { start, len, ..self })
     }
 
     pub fn strip_prefix(self, prefix: Nibbles<'_>) -> Option<Self> {
-        let front = self.prefix(prefix.len)?;
-        if front == prefix {
-            self.advance(prefix.len)
-        } else {
-            None
-        }
+        let (start, len) = strip_prefix(&self.view(), &prefix.view())?;
+        Some(Self { start, len, ..self })
     }
 }
 
 impl PartialEq for Nibbles<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().eq(other.iter())
+        same_path(&self.view(), &other.view())
     }
 }
 
@@ -123,22 +118,19 @@ pub struct Compact<'a> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Compact<'_>, Error> {
-    let first = *bytes.first().ok_or(Error::Empty)?;
-    let flag = first >> NIBBLE_BITS;
-    if flag & !(ODD | LEAF) != 0 {
-        return Err(Error::Flag);
-    }
-    let odd = flag & ODD != 0;
-    if !odd && first & MASK != 0 {
-        return Err(Error::Padding);
-    }
-    let offset = if odd { 1 } else { NIBBLES_PER_BYTE };
-    let path = Nibbles::from_bytes(bytes)?
-        .advance(offset)
-        .ok_or(Error::LengthOverflow)?;
+    let (path, leaf) = compact(bytes).map_err(|error| match error {
+        NodeError::EmptyPath => Error::Empty,
+        NodeError::PathFlag => Error::Flag,
+        NodeError::PathPadding => Error::Padding,
+        _ => Error::LengthOverflow,
+    })?;
     Ok(Compact {
-        path,
-        leaf: flag & LEAF != 0,
+        path: Nibbles {
+            backing: Backing::Packed(path.bytes),
+            start: path.start,
+            len: path.len,
+        },
+        leaf,
     })
 }
 

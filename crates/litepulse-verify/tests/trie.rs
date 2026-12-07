@@ -105,3 +105,43 @@ fn extension_must_advance_and_hash_child_must_meet_inline_boundary() {
         Err(Error::InvalidReference)
     );
 }
+
+#[test]
+fn hashed_continuation_distinguishes_missing_absence_and_foreign_nodes() {
+    // A digest-sized value forces the leaf over the inline threshold.
+    let key = Nibbles::from_nibbles(&[1]).unwrap();
+    let wrong_key = Nibbles::from_nibbles(&[2]).unwrap();
+    let value = [7; size_of::<Digest>()];
+    let path = rlp::decode(&[0x20]).unwrap();
+    let value_wire = rlp::encode_bytes(&value).unwrap();
+    let leaf = rlp::encode_list(&[path, rlp::decode(&value_wire).unwrap()]).unwrap();
+    let child_hash = Keccak.hash(&leaf);
+    let child_wire = rlp::encode_bytes(&child_hash).unwrap();
+    let extension = rlp::encode_list(&[
+        rlp::decode(&[0x11]).unwrap(),
+        rlp::decode(&child_wire).unwrap(),
+    ])
+    .unwrap();
+    let root = Keccak.hash(&extension);
+    let mut unrelated = leaf.clone();
+    *unrelated.last_mut().unwrap() ^= 1;
+
+    assert_eq!(
+        trie::verify(&Keccak, root, wrong_key, &[&extension]),
+        Ok(None)
+    );
+    assert_eq!(
+        trie::verify(&Keccak, root, key, &[&extension]),
+        Err(Error::MissingProofNode { hash: child_hash })
+    );
+    assert_eq!(
+        trie::verify(&Keccak, root, key, &[&extension, &unrelated]),
+        Err(Error::HashMismatch {
+            expected: child_hash
+        })
+    );
+    assert_eq!(
+        trie::verify(&Keccak, root, key, &[&extension, &leaf]),
+        Ok(Some(value.as_slice()))
+    );
+}
