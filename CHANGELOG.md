@@ -98,8 +98,10 @@
   before its recovery step, so no challenger qualified. In the second set,
   mean fit startup was 200.5 s for `adaptive`, 205.5 s for `signed` and
   608.7 s for `fork`, against a run-to-run spread of 70.2 s, and neither
-  alternative qualified. Held-out rounds disagreed between the sets, which
-  is within the measured spread.
+  alternative qualified. The held-out rounds ranked the modes differently in
+  the two sets (in the second, `fork` started 220 s sooner than `adaptive`);
+  the rule picks a challenger from the fit rounds only, so a held-out result
+  alone cannot change the default.
   [First set, held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885796303)
   [second set, held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47904783828).
 
