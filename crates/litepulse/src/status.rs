@@ -135,7 +135,9 @@ pub(crate) struct HistoryCoverage {
     pub(crate) canonical_bodies: u64,
     pub(crate) canonical_receipts: u64,
     pub(crate) bodies_from: Option<u64>,
+    pub(crate) bodies_through: Option<u64>,
     pub(crate) receipts_from: Option<u64>,
+    pub(crate) receipts_through: Option<u64>,
 }
 
 impl HistoryCoverage {
@@ -921,7 +923,16 @@ impl Snapshot {
             ("historyPrefetch".into(), self.usage.history_prefetch.map_or(Value::Null, HistoryPrefetch::json)),
             ("historyCoverage".into(), coverage.map_or(Value::Null, HistoryCoverage::json)),
             ("disk".into(), json!({"execution": self.usage.execution_bytes, "consensus": self.usage.watched_bytes, "total": self.total_disk(), "limit": self.usage.disk_limit})),
-            ("window".into(), json!({"headers": self.chain.headers, "txs": self.usage.transactions, "logsFrom": self.chain.logs_from, "stateFrom": self.chain.state_from, "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from), "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from)})),
+            ("window".into(), json!({
+                "headers": self.chain.headers,
+                "txs": self.usage.transactions,
+                "logsFrom": self.chain.logs_from,
+                "stateFrom": self.chain.state_from,
+                "bodiesFrom": coverage.and_then(|coverage| coverage.bodies_from),
+                "bodiesThrough": coverage.and_then(|coverage| coverage.bodies_through),
+                "receiptsFrom": coverage.and_then(|coverage| coverage.receipts_from),
+                "receiptsThrough": coverage.and_then(|coverage| coverage.receipts_through),
+            })),
             ("rpc".into(), json!({
                 "requests": self.rpc.map(|rpc| rpc.requests),
                 "avgLatencyMs": self.rpc.filter(|rpc| rpc.requests > 0).map(|rpc| rpc.duration.as_secs_f64() * 1000.0 / rpc.requests as f64),
@@ -1541,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_held_history_floors_for_the_sampled_head() {
+    fn status_reports_held_history_bounds_for_the_sampled_head() {
         let mut snapshot = Status::new().snapshot(None, Usage::default());
         let mut head = block(0);
         let hash = [7; 32];
@@ -1554,16 +1565,29 @@ mod tests {
             canonical_bodies: 4,
             canonical_receipts: 2,
             bodies_from: Some(97),
+            bodies_through: Some(100),
             receipts_from: Some(99),
+            receipts_through: Some(100),
         });
         snapshot.chain.recent.push(head);
         let status = snapshot.status_json();
         assert_eq!(status["window"]["bodiesFrom"], 97);
+        assert_eq!(status["window"]["bodiesThrough"], 100);
         assert_eq!(status["window"]["receiptsFrom"], 99);
+        assert_eq!(status["window"]["receiptsThrough"], 100);
+        assert_eq!(status["historyCoverage"]["canonicalBodies"], 4);
+        assert_eq!(status["historyCoverage"]["canonicalReceipts"], 2);
         snapshot.chain.recent[0].number += 1;
         let stale = snapshot.status_json();
-        assert_eq!(stale.pointer("/window/bodiesFrom"), Some(&Value::Null));
-        assert_eq!(stale.pointer("/window/receiptsFrom"), Some(&Value::Null));
+        for bound in [
+            "bodiesFrom",
+            "bodiesThrough",
+            "receiptsFrom",
+            "receiptsThrough",
+        ] {
+            assert_eq!(stale["window"].get(bound), Some(&Value::Null));
+        }
+        assert_eq!(stale.get("historyCoverage"), Some(&Value::Null));
     }
 
     #[test]
