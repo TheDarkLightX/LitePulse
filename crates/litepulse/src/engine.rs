@@ -96,7 +96,7 @@ impl Engine {
                 headers: Vec::new(),
             });
         }
-        encode(request.body, |method, params| {
+        encode(rpc.request_trace(), request.body, |method, params| {
             if method.starts_with("engine_") {
                 dispatch_engine(follower, method, params)
             } else if ["eth_", "net_", "web3_"]
@@ -551,6 +551,7 @@ fn payload_bodies(
             .into_iter()
             .map(|header| {
                 let body = header.and_then(|header| {
+                    crate::request_trace::pin(header.number(), header.hash());
                     let deadline = Instant::now().checked_add(BODY_TIMEOUT)?;
                     // A body it cannot fetch is answered null, and each has its own
                     // BODY_TIMEOUT, so waiting would add up across a range: it gives way.
@@ -669,7 +670,7 @@ mod tests {
         let request =
             serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
                 .unwrap();
-        let bytes = encode(&request, |method, params| {
+        let bytes = encode(None, &request, |method, params| {
             dispatch_engine(None, method, params)
         })
         .unwrap();

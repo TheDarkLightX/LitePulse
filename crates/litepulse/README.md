@@ -58,6 +58,8 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
 | `--http.jwtsecret` | file path | `unset` | Require an HS256 bearer token on every request; a nonloopback listen address needs one. |
 | `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
+| `--trace-requests` | file path | `unset` | Record JSON-RPC request decisions in a new JSON Lines file. |
+| `--trace-requests-max-bytes` | bytes | `unset` | Stop recording before the trace exceeds this file size. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | A sizing choice. A longer Beacon response is refused, and no head is taken from it (Limits). |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
@@ -495,6 +497,46 @@ above `--authrpc.max-connections`.
 | `-38003` | `Invalid payload attributes` | Withdrawals in V1 attributes, or a beacon root in V2 attributes. |
 | `-38004` | `Too large request` | `engine_getPayloadBodiesByRangeV1` asks for more than 1024 bodies. |
 | `-38005` | `Unsupported fork` | A V3 method (the service follows Shanghai's rules), or `engine_getPayload` with a payload ID of another version. |
+
+## Request decision trace
+
+Use `--trace-requests PATH` to record one JSON Lines entry per dispatched
+JSON-RPC item on the public or Engine listener. A batch has one entry per
+dispatched item. Items rejected by HTTP or the JSON-RPC envelope before
+dispatch are outside the trace. `LITEPULSE_TRACE_REQUESTS` supplies the path
+when the flag is absent, including for an installed service. The writer
+creates a new file with owner-only permissions. Choose a fresh path outside
+the watched chain directories for each service run.
+
+Each entry has a service-local request ID, method, optional SHA-256 of the
+wire RPC ID and parameters, cache verdict, and ordered events. Pin events
+give the checked block number and hash. Local or unresolved requests can
+have an empty pin history. Each peer scan records its eligibility and rank
+snapshot, request deadline, reply budget and queue position. Waits record
+the release, admission or queue notifications the caller observed. Attempts
+give the node ID, start, deadline, duration through verification and outcome.
+A successful result is represented by the SHA-256 of its encoded JSON
+result, with null identified explicitly. Refusals record a code, a reason
+category and a hash of the emitted message. The trace carries no raw caller
+IDs, parameters, results, error messages, peer IPs or ports.
+
+The background writer owns the file. Request workers submit complete records
+without waiting for it. The queue holds one record per configured RPC or
+Engine connection, and each record's event storage is bounded by the HTTP
+body byte budget. Excess events, missed notifications, a full queue, file
+open or write errors, and exhaustion of the optional file cap drop records.
+`/api/status` reports the number as `requestTrace.dropped`. The optional
+positive file cap uses the same units as the disk flags. It does not rotate
+or replace the file. Instrumentation takes local CPU time. Peer budgets,
+verification and response rules use the same clocks and decisions with
+the trace enabled or disabled.
+
+The conformance artifact includes `request-trace.jsonl`. Run
+`python3.12 -B bench/request_trace.py FILE --require-records` from the
+repository root to check record completeness. The workflow also joins the
+paired driver's candidate replies by RPC ID. The trace captures decisions
+and observations from the path actually taken. Comparing another policy
+also requires outcomes for the actions that policy would take.
 
 ## Metrics and response telemetry
 

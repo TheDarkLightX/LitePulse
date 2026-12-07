@@ -6,7 +6,7 @@ use std::{
     error::Error,
     io,
     net::{SocketAddr, TcpListener},
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::{Arc, RwLock, mpsc},
     thread::{self, JoinHandle},
@@ -17,7 +17,7 @@ use litepulse_verify::{consensus::HeadAuthority, network::Network};
 use serde_json::{Value, json};
 
 use litepulse::{
-    CacheLimits, Rpc,
+    CacheLimits, RequestTrace, Rpc,
     access::{Access, Allowed},
     dashboard,
     disk::{self, DiskGuard, DiskLimits, DiskUsage},
@@ -50,6 +50,8 @@ struct Settings {
     http_connections: NonZeroUsize,
     engine: Option<(SocketAddr, JwtSecret, NonZeroUsize)>,
     cache: Option<CacheLimits>,
+    request_trace: Option<PathBuf>,
+    trace_file_bytes: Option<NonZeroU64>,
 }
 
 struct Source {
@@ -84,6 +86,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut windows = WindowConfig::default();
     let mut disk_limits = DiskLimits::default();
     let mut watched = Vec::new();
+    let mut request_trace = env::var_os("LITEPULSE_TRACE_REQUESTS")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let mut trace_file_bytes = None;
     while let Some(name) = args.next() {
         let name = name.to_str().ok_or(USAGE)?;
         let flag = flags.get(name).ok_or(USAGE)?;
@@ -108,6 +114,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             Flag::DataDir => datadir = value.into(),
             Flag::AuthJwt => jwt_secret = Some(value.into()),
             Flag::HttpJwt => http_secret = Some(value.into()),
+            Flag::TraceRequests => request_trace = Some(value.into()),
             flag => {
                 let value = value.to_str().ok_or(USAGE)?;
                 match flag {
@@ -130,6 +137,9 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                     Flag::AuthListen => auth_address = Some(value.parse()?),
                     Flag::Beacon => beacon = Some(value.to_owned()),
                     Flag::BeaconBytes => response_bytes = value.parse()?,
+                    Flag::TraceFileBytes => {
+                        trace_file_bytes = Some(NonZeroU64::new(disk_size(value)?).ok_or(USAGE)?)
+                    }
                     Flag::HeadersWindow => windows.headers = value.parse()?,
                     Flag::LogsWindow => windows.logs = value.parse()?,
                     Flag::BlocksWindow => windows.blocks = value.parse()?,
@@ -169,6 +179,9 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .into());
     }
     let access = Access::new(hosts, origins, token);
+    if trace_file_bytes.is_some() && request_trace.is_none() {
+        return Err("--trace-requests-max-bytes requires --trace-requests".into());
+    }
     if !discovery && peers.is_none() {
         return Err("--no-discovery requires --peers".into());
     }
@@ -206,6 +219,8 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         engine,
         cache,
         http_connections,
+        request_trace,
+        trace_file_bytes,
     }))
 }
 
@@ -429,6 +444,9 @@ impl Operations {
             } else {
                 let mut status = snapshot.status_json();
                 status["retainedMemory"] = self.retention.json(rpc, source, &self.status);
+                if let Some(trace) = rpc.request_trace() {
+                    status["requestTrace"] = json!({"dropped": trace.dropped()});
+                }
                 Response::json(serde_json::to_vec(&status)?)
             };
             response.headers.push(("Cache-Control", "no-store".into()));
@@ -518,11 +536,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         TcpListener::bind(settings.address)?,
         settings.http_connections,
     )?;
+    let engine_connections = settings
+        .engine
+        .as_ref()
+        .map_or(0, |(_, _, count)| count.get());
     let engine_listener = settings
         .engine
         .map(|(address, secret, connections)| {
             Server::with_connection_limit(TcpListener::bind(address)?, connections)
                 .map(|listener| (listener, Engine::new(secret)))
+        })
+        .transpose()?;
+    let trace = settings
+        .request_trace
+        .map(|path| {
+            let connections = settings
+                .http_connections
+                .get()
+                .checked_add(engine_connections)
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(retention_overflow)?;
+            Ok::<_, io::Error>(RequestTrace::new(
+                path,
+                connections,
+                settings.trace_file_bytes,
+            ))
         })
         .transpose()?;
     let shutdown = server.shutdown_handle();
@@ -532,10 +570,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some(cache) => Rpc::with_cache_limits(cache)?,
             None => Rpc::default(),
         }
-        .with_relay(settings.relay),
+        .with_relay(settings.relay)
+        .with_request_trace(trace),
     );
     let (source, peer_config) = match settings.source {
-        Some((source, config)) => (Some(Arc::new(source)), Some(config)),
+        Some((source, config)) => {
+            if rpc.request_trace().is_some() {
+                source.follower.peers().enable_request_trace();
+            }
+            (Some(Arc::new(source)), Some(config))
+        }
         None => (None, None),
     };
     let usage = source
@@ -618,9 +662,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     eprintln!("LitePulse listening on {}", server.local_addr());
     let connection_source = source.clone();
     let access = settings.access;
+    let connection_rpc = Arc::clone(&rpc);
     let outcome = server.serve(move |request| {
         access.respond(request, |request| {
-            Ok(operations.reply(&rpc, connection_source.as_deref(), request)?)
+            Ok(operations.reply(&connection_rpc, connection_source.as_deref(), request)?)
         })
     });
     let deadline = shutdown.stop();
@@ -632,6 +677,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut background = Ok(());
     for job in jobs {
         background = background.and(job.finish(deadline));
+    }
+    if let Ok(rpc) = Arc::try_unwrap(rpc) {
+        rpc.finish_request_trace(deadline);
     }
     background?;
     report_drain("public HTTP", outcome?);

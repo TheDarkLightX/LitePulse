@@ -23,10 +23,11 @@ ADDRESSES = re.compile(
     r"(?<![\w.])(?:[0-9a-fA-F]{0,4}:){2,8}[0-9a-fA-F:.]*(?![\w:]|\.[0-9])"
     r"|(?<![\w.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?!\w|\.[0-9])"
 )
+REQUEST_TRACE_FILE = "request-trace.jsonl"
 JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(/))")
 
 
-def addresses(text):
+def addresses(text, *, include_loopback=False):
     for match in ADDRESSES.finditer(text):
         candidate = match[0].rstrip(".")
         try:
@@ -35,7 +36,7 @@ def addresses(text):
             continue
         if value.version == 6 and value.ipv4_mapped is not None:
             value = value.ipv4_mapped
-        if not value.is_loopback:
+        if include_loopback or not value.is_loopback:
             yield match.start(), match.start() + len(candidate)
 
 
@@ -79,12 +80,12 @@ def sanitize(text, omit=()):
     return text
 
 
-def categories(text, patterns):
+def categories(text, patterns, *, include_loopback=False):
     decoded = JSON_ESCAPE.sub(lambda match: chr(int(match[1], 16)) if match[1] else "/", unquote(text))
     spellings = (text,) if decoded == text else (text, decoded)
     found = {name for name, pattern in patterns if any(pattern.search(value) for value in spellings)}
-    if any(next(addresses(value), None) is not None for value in spellings):
-        found.add("non-loopback IP address")
+    if any(next(addresses(value, include_loopback=include_loopback), None) is not None for value in spellings):
+        found.add("IP address" if include_loopback else "non-loopback IP address")
     return found
 
 
@@ -130,7 +131,7 @@ def findings(directory, *, names=()):
                         for line in file:
                             if "\x00" in line:
                                 raise ValueError("binary input")
-                            observed.update(categories(line, patterns))
+                            observed.update(categories(line, patterns, include_loopback=name == REQUEST_TRACE_FILE))
                 except (OSError, EOFError, ValueError, GzipError):
                     yield f"{label(path)}: expected readable UTF-8 text"
                 for category in sorted(observed):

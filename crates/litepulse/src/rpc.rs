@@ -33,6 +33,7 @@ pub struct Rpc {
     history: History,
     state: Option<StateRpc>,
     relay: Relay,
+    request_trace: Option<crate::RequestTrace>,
 }
 
 /// Positive caller budgets for the service's verified caches.
@@ -77,7 +78,25 @@ impl Rpc {
                 calls: Calls::new(limits.read_set_bytes)?,
             }),
             relay: Relay::default(),
+            request_trace: None,
         })
+    }
+
+    pub fn with_request_trace(self, request_trace: Option<crate::RequestTrace>) -> Self {
+        Self {
+            request_trace,
+            ..self
+        }
+    }
+
+    pub fn request_trace(&self) -> Option<&crate::RequestTrace> {
+        self.request_trace.as_ref()
+    }
+
+    pub fn finish_request_trace(self, deadline: Instant) {
+        if let Some(trace) = self.request_trace {
+            trace.finish(deadline);
+        }
     }
 
     /// Whether `eth_sendRawTransaction` sends admitted transactions to peers.
@@ -189,7 +208,7 @@ impl Rpc {
         let mut json = Counts::default();
         let mut dispatch = Counts::default();
         let body = json.measure(|| {
-            envelope::encode(request.body, |method, params| {
+            envelope::encode(self.request_trace(), request.body, |method, params| {
                 dispatch.measure(|| self.dispatch_in(context, method, params, &mut trace))
             })
         })?;

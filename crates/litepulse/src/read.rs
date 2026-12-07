@@ -306,9 +306,11 @@ impl Reader {
                 cache.account(root.digest(), address),
             )
         };
+        crate::request_trace::cache("storage", if cached.is_some() { "hit" } else { "miss" });
         if let Some(cached) = cached {
             return Ok(cached);
         }
+        crate::request_trace::cache("account", if account.is_some() { "hit" } else { "miss" });
         let key = Keccak.hash(&slot);
         let request = storage_request(root, address, &key);
         let value = if let Some(account) = account {
@@ -403,6 +405,7 @@ impl Reader {
         };
         let hash = fields.code_hash;
         let code = if let Some(code) = predicted_code {
+            crate::request_trace::cache("code", "miss");
             code
         } else {
             let cached = self
@@ -410,6 +413,7 @@ impl Reader {
                 .lock()
                 .map_err(|_| Error::CacheUnavailable)?
                 .code(hash);
+            crate::request_trace::cache("code", if cached.is_some() { "hit" } else { "miss" });
             if let Some(code) = cached.as_deref() {
                 let code = if code.root() == root.digest() && code.root() == account.root() {
                     CodeValue::Owned(code)
@@ -449,11 +453,13 @@ impl Reader {
         root: &TrustedRoot<Keccak>,
         address: Address,
     ) -> Result<Option<Arc<Verified<Option<Account>>>>, Error> {
-        Ok(self
+        let account = self
             .cache
             .lock()
             .map_err(|_| Error::CacheUnavailable)?
-            .account(root.digest(), address))
+            .account(root.digest(), address);
+        crate::request_trace::cache("account", if account.is_some() { "hit" } else { "miss" });
+        Ok(account)
     }
 
     fn remember_account(

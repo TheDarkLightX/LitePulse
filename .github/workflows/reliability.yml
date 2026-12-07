@@ -72,7 +72,7 @@ jobs:
           cargo build --locked -p litepulse
           (cd pulselite && go build -o "$RUNNER_TEMP/litepulse-fixture" \
             ../crates/litepulse/tests/fixtures/peer.go)
-      - name: Peer, Beacon outage and disk faults
+      - name: Peer, request recording, Beacon outage and disk faults
         run: |
           python3.12 -B crates/litepulse/tests/loopback_faults.py \
             --service target/debug/litepulse --peer "$RUNNER_TEMP/litepulse-fixture" \

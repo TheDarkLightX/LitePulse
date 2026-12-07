@@ -58,6 +58,7 @@ jobs:
           {
             echo "JOB_START=$(date +%s)"
             echo "CONFORMANCE_OUT=$RUNNER_TEMP/conformance-results"
+            echo "CONFORMANCE_TRACE_REQUESTS=1"
             echo "CONFORMANCE_PRIVATE=$RUNNER_TEMP/conformance-private"
             echo "CHECK_RESULTS=$RUNNER_TEMP/conformance-results/results.txt"
           } >> "$GITHUB_ENV"
@@ -189,9 +190,15 @@ jobs:
         id: scan
         if: always()
         run: deploy/scripts/check-conformance.sh scan
+      - name: Check request decision records for replay
+        id: trace
+        if: always() && steps.compare.outcome == 'success' && steps.scan.outcome == 'success'
+        run: >-
+          python3.12 -B bench/request_trace.py "$CONFORMANCE_OUT/request-trace.jsonl" --require-records
+          --conformance "$CONFORMANCE_OUT/conformance"
       - name: Keep the results
         # Only a folder the scan passed is kept.
-        if: always() && steps.scan.outcome == 'success'
+        if: always() && steps.scan.outcome == 'success' && steps.trace.outcome != 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformance-results-${{ github.run_id }}

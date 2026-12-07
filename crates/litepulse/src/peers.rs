@@ -38,6 +38,7 @@ use crate::{
     head::HeadClaim,
     managed_peers,
     read::Keccak,
+    request_trace::{self as trace, Event},
     schedule::{Delays, attempt_deadline},
     submit::AdmittedTransaction,
 };
@@ -137,6 +138,24 @@ pub enum PoolError<E> {
     Persistence(PersistenceError),
     Deadline(Vec<Attempt<E>>),
     Exhausted(Vec<Attempt<E>>),
+}
+
+impl<E> PoolError<E> {
+    pub(crate) fn trace_reason(&self) -> &'static str {
+        match self {
+            Self::NoHead => "no_head",
+            Self::Closed => "pool_closed",
+            Self::Busy => "no_eligible_peer",
+            Self::InUse => "in_use",
+            Self::NoServingPeers => "no_serving_peers",
+            Self::Poisoned => "pool_unavailable",
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidSnap(_) => "invalid_snap_wave",
+            Self::Persistence(_) => "peer_persistence",
+            Self::Deadline(_) => "peer_deadline",
+            Self::Exhausted(_) => "peer_exhausted",
+        }
+    }
 }
 
 impl<E> fmt::Display for PoolError<E> {
@@ -381,11 +400,13 @@ impl Slot {
 struct Releases {
     state: Mutex<Released>,
     changed: Condvar,
+    trace: AtomicBool,
 }
 
 #[derive(Default)]
 struct Released {
     count: u64,
+    notices: VecDeque<Notice>,
     /// The tickets of callers' requests that wait, in the order they first waited. Each request
     /// joins at its first refusal and leaves when it takes a slot or returns, so the queue never
     /// holds more than the requests in progress.
@@ -413,22 +434,124 @@ impl Released {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Notice {
+    at: Instant,
+    generation: u64,
+    change: &'static str,
+    peer: Option<PeerId>,
+}
+
 impl Releases {
-    fn announce(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.count = state.count.wrapping_add(1);
+    fn notice_time(&self) -> Option<Instant> {
+        self.trace.load(Ordering::Relaxed).then(Instant::now)
+    }
+
+    fn advance(
+        state: &mut Released,
+        at: Option<Instant>,
+        change: &'static str,
+        peer: impl FnOnce() -> Option<PeerId>,
+    ) -> Option<Notice> {
+        state.count = state.count.wrapping_add(1);
+        let at = at?;
+        // Retain at most one record's event budget of recent notifications.
+        // A waiter that missed an older generation drops its incomplete record.
+        const NOTICES: usize = trace::EVENT_BYTES / size_of::<Notice>();
+        if state.notices.len() == NOTICES {
+            state.notices.pop_front();
         }
+        if state.notices.len() == state.notices.capacity() {
+            let capacity = state.notices.capacity().saturating_mul(2).clamp(1, NOTICES);
+            if state
+                .notices
+                .try_reserve_exact(capacity - state.notices.len())
+                .is_err()
+            {
+                state.notices.clear();
+                trace::lose();
+                return None;
+            }
+        }
+        let notice = Notice {
+            at,
+            generation: state.count,
+            change,
+            peer: peer(),
+        };
+        state.notices.push_back(notice);
+        Some(notice)
+    }
+
+    fn announce_change(&self, change: &'static str, peer: impl FnOnce() -> Option<PeerId>) {
+        // A slot has been unlocked when its guard calls here. Take its
+        // timestamp before contending for the notification lock.
+        let at = self.notice_time();
+        let notice = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| Self::advance(&mut state, at, change, peer));
         self.changed.notify_all();
+        if let (
+            "slot_release",
+            Some(Notice {
+                peer: Some(peer),
+                at,
+                ..
+            }),
+        ) = (change, notice)
+        {
+            trace::event(|origin| Event::SlotRelease {
+                peer,
+                at_ns: trace::ns(origin, at),
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn announce(&self) {
+        self.announce_change("test", || None);
     }
 
     /// Waits until the count differs from SEEN, for at most TIMEOUT. False when it did not.
     fn wait<E>(&self, seen: u64, timeout: Duration) -> Result<bool, PoolError<E>> {
+        let started = trace::active().then(Instant::now);
         let state = self.state.lock().map_err(|_| PoolError::Poisoned)?;
         let (state, _) = self
             .changed
             .wait_timeout_while(state, timeout, |state| state.count == seen)
             .map_err(|_| PoolError::Poisoned)?;
-        Ok(state.count != seen)
+        let changed = state.count != seen;
+        if let Some(started) = started {
+            let finished = Instant::now();
+            trace::event(|origin| Event::Wait {
+                started_ns: trace::ns(origin, started),
+                finished_ns: trace::ns(origin, finished),
+                budget_ns: trace::duration_ns(timeout),
+                seen,
+                observed: changed.then_some(state.count),
+                outcome: if changed { "notified" } else { "expired" },
+            });
+            let count = state.count.wrapping_sub(seen);
+            if count > state.notices.len() as u64 {
+                trace::lose();
+            } else {
+                for notice in state
+                    .notices
+                    .iter()
+                    .skip(state.notices.len() - count as usize)
+                {
+                    trace::event(|origin| Event::Notification {
+                        generation: notice.generation,
+                        at_ns: trace::ns(origin, notice.at),
+                        change: notice.change,
+                        peer: notice.peer,
+                    });
+                }
+            }
+        }
+        Ok(changed)
     }
 
     /// Enter REQUESTER in the order of waiting requests, under the state lock STATE. Background
@@ -490,7 +613,12 @@ impl Drop for Waiting<'_> {
             Place::Follower => state.followers = state.followers.saturating_sub(1),
         }
         // The next request in order may take a free slot now.
-        state.count = state.count.wrapping_add(1);
+        Releases::advance(
+            &mut state,
+            self.releases.notice_time(),
+            "queue_advance",
+            || None,
+        );
         drop(state);
         self.releases.changed.notify_all();
     }
@@ -503,11 +631,11 @@ struct SlotGuard<'a> {
     _release: Announce<'a>,
 }
 
-struct Announce<'a>(&'a Releases);
+struct Announce<'a>(&'a Releases, &'a Peer);
 
 impl Drop for Announce<'_> {
     fn drop(&mut self) {
-        self.0.announce();
+        self.0.announce_change("slot_release", || Some(self.1.id()));
     }
 }
 
@@ -548,6 +676,16 @@ pub enum Requester {
     Background,
 }
 
+impl Requester {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Caller => "caller",
+            Self::Follower => "follower",
+            Self::Background => "background",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Protocol {
     Eth,
@@ -555,6 +693,13 @@ enum Protocol {
 }
 
 impl Protocol {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Eth => "eth",
+            Self::Snap { .. } => "snap",
+        }
+    }
+
     fn score(self, slot: &Slot) -> ((bool, Duration), (bool, Duration)) {
         let eth = slot.eth_delays.preference();
         match self {
@@ -890,8 +1035,12 @@ impl PeerPool {
         }));
         drop((peers, control));
         // A new serving slot, for a read waiting on held ones.
-        self.releases.announce();
+        self.releases.announce_change("admission", || Some(id));
         Ok(())
+    }
+
+    pub fn enable_request_trace(&self) {
+        self.releases.trace.store(true, Ordering::Relaxed);
     }
 
     fn slots<E>(&self) -> Result<Vec<Arc<Peer>>, PoolError<E>> {
@@ -904,7 +1053,7 @@ impl PeerPool {
         match peer.slot.try_lock() {
             Ok(slot) => Ok(SlotGuard {
                 slot,
-                _release: Announce(&self.releases),
+                _release: Announce(&self.releases, peer),
             }),
             Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
             Err(TryLockError::Poisoned(_)) => Err(TryLockError::Poisoned(PoisonError::new(()))),
@@ -1061,6 +1210,32 @@ impl PeerPool {
         transaction: &AdmittedTransaction<'_>,
         deadline: Instant,
     ) -> Result<usize, BroadcastError> {
+        trace::event(|origin| Event::ExchangeStart {
+            operation: "relay",
+            messages: 1,
+            deadline_ns: trace::ns(origin, deadline),
+        });
+        let result = self.broadcast_inner(transaction, deadline);
+        trace::event(|_| Event::ExchangeEnd {
+            outcome: match &result {
+                Ok(_) => "accepted",
+                Err(BroadcastError::Closed) => "pool_closed",
+                Err(BroadcastError::Deadline) => "deadline",
+                Err(BroadcastError::Unavailable) => "pool_unavailable",
+                Err(BroadcastError::NoPeers) => "no_peers",
+                Err(BroadcastError::Busy) => "in_use",
+                Err(BroadcastError::WriteFailed) => "write_failed",
+                Err(BroadcastError::Packet(_)) => "bad_packet",
+            },
+        });
+        result
+    }
+
+    fn broadcast_inner(
+        &self,
+        transaction: &AdmittedTransaction<'_>,
+        deadline: Instant,
+    ) -> Result<usize, BroadcastError> {
         let open = self
             .control
             .read()
@@ -1068,7 +1243,8 @@ impl PeerPool {
         if open.shutdown.is_some() {
             return Err(BroadcastError::Closed);
         }
-        if Instant::now() >= deadline {
+        let scanned_at = Instant::now();
+        if scanned_at >= deadline {
             return Err(BroadcastError::Deadline);
         }
         let packet =
@@ -1095,6 +1271,39 @@ impl PeerPool {
             return Err(BroadcastError::NoPeers);
         }
         idle.sort_by_key(|(delay, _)| *delay);
+        trace::event(|origin| Event::Scan {
+            at_ns: trace::ns(origin, scanned_at),
+            deadline_ns: trace::ns(origin, deadline),
+            reply_ns: trace::duration_ns(TRANSACTION_WRITE_TIMEOUT),
+            protocol: "relay",
+            requester: "caller",
+            decision: "ranked",
+            generation: None,
+            ticket: None,
+            attempt_limit: idle.len() + held.len(),
+            eligible: idle.len() + held.len(),
+            excluded: 0,
+        });
+        if trace::active() {
+            for (rank, ((unmeasured, duration), peer)) in idle.iter().enumerate() {
+                trace::event(|_| Event::Candidate {
+                    peer: peer.id(),
+                    state: "eligible",
+                    rank: Some(rank),
+                    primary_ns: (!unmeasured).then(|| trace::duration_ns(*duration)),
+                    secondary_ns: None,
+                });
+            }
+            for (rank, peer) in held.iter().enumerate() {
+                trace::event(|_| Event::Candidate {
+                    peer: peer.id(),
+                    state: "relay_busy",
+                    rank: Some(idle.len() + rank),
+                    primary_ns: None,
+                    secondary_ns: None,
+                });
+            }
+        }
         let order: Vec<_> = idle.into_iter().map(|(_, peer)| peer).chain(held).collect();
         let count = u32::try_from(order.len()).map_err(|_| BroadcastError::Unavailable)?;
         relay_transaction(
@@ -1123,11 +1332,23 @@ impl PeerPool {
         }
         let mut slot = match self.try_slot(peer) {
             Ok(slot) => slot,
-            Err(TryLockError::WouldBlock) => return Ok(Delivery::Busy),
+            Err(TryLockError::WouldBlock) => {
+                trace::event(|origin| Event::Skip {
+                    peer: peer.id(),
+                    at_ns: trace::ns(origin, now),
+                    reason: "busy",
+                });
+                return Ok(Delivery::Busy);
+            }
             Err(TryLockError::Poisoned(_)) => return Err(BroadcastError::Unavailable),
         };
         drop(control);
         let Some(session) = slot.session.as_mut() else {
+            trace::event(|origin| Event::Skip {
+                peer: peer.id(),
+                at_ns: trace::ns(origin, now),
+                reason: "gone",
+            });
             return Ok(Delivery::Gone);
         };
         let until = attempt_deadline(now, deadline, remaining).min(now + TRANSACTION_WRITE_TIMEOUT);
@@ -1144,6 +1365,21 @@ impl PeerPool {
                 Delivery::Failed
             }
         };
+        trace::event(|origin| {
+            let finished = Instant::now();
+            Event::Attempt {
+                peer: peer.id(),
+                started_ns: trace::ns(origin, now),
+                finished_ns: trace::ns(origin, finished),
+                duration_ns: trace::duration_ns(finished.saturating_duration_since(now)),
+                deadline_ns: trace::ns(origin, until),
+                outcome: if matches!(sent, Delivery::Written) {
+                    "written"
+                } else {
+                    "write_failed"
+                },
+            }
+        });
         if let Ok(control) = self.control.read() {
             if let Some(shutdown) = control.shutdown {
                 drop(control);
@@ -1217,6 +1453,16 @@ impl PeerPool {
         if max_attempts == 0 {
             return Err(PoolError::Exhausted(Vec::new()));
         }
+        trace::event(|origin| Event::ExchangeStart {
+            operation: match request {
+                Eth::GetBlockHeaders { .. } => "headers",
+                Eth::GetBlockBodies { .. } => "bodies",
+                Eth::GetReceipts { .. } => "receipts",
+                _ => "eth",
+            },
+            messages: 1,
+            deadline_ns: trace::ns(origin, deadline),
+        });
         self.exchange(
             Protocol::Eth,
             requester,
@@ -1282,6 +1528,11 @@ impl PeerPool {
         mut verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let timeout = check_snap_requests(requests).map_err(PoolError::InvalidSnap)?;
+        trace::event(|origin| Event::ExchangeStart {
+            operation: "snap",
+            messages: requests.len(),
+            deadline_ns: trace::ns(origin, deadline),
+        });
         self.exchange(
             Protocol::Snap { timeout },
             requester,
@@ -1309,7 +1560,7 @@ impl PeerPool {
         max_attempts: usize,
         mut exchange: impl FnMut(&mut Session, Instant) -> Result<(T, Duration), AttemptError<E>>,
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
-        self.exchange_with(
+        let result = self.exchange_with(
             protocol,
             requester,
             deadline,
@@ -1318,7 +1569,13 @@ impl PeerPool {
             |peer, slot, head, until| {
                 self.attempt(peer, slot, head, protocol, until, &mut exchange)
             },
-        )
+        );
+        trace::event(|_| Event::ExchangeEnd {
+            outcome: result
+                .as_ref()
+                .map_or_else(PoolError::trace_reason, |_| "accepted"),
+        });
+        result
     }
 
     /// A caller's request or a head fetch that finds every serving slot held by another exchange
@@ -1412,17 +1669,36 @@ impl PeerPool {
     ) -> Result<(T, Arc<Peer>), PoolError<E>> {
         let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
         control.head::<E>()?;
-        if now() >= deadline {
+        let scanned_at = now();
+        if scanned_at >= deadline {
             return Err(PoolError::Deadline(Vec::new()));
         }
+        let scan = |decision, generation, ticket, eligible, excluded| {
+            trace::event(|origin| Event::Scan {
+                at_ns: trace::ns(origin, scanned_at),
+                deadline_ns: trace::ns(origin, deadline),
+                reply_ns: trace::duration_ns(protocol.reply_timeout()),
+                protocol: protocol.label(),
+                requester: requester.label(),
+                decision,
+                generation,
+                ticket,
+                attempt_limit: max_attempts,
+                eligible,
+                excluded,
+            })
+        };
         let peers = self.slots()?;
         if self.is_managed()
             && !peers
                 .iter()
                 .any(|peer| peer.connected.load(Ordering::Relaxed))
         {
+            scan("no_serving_peers", None, None, 0, 0);
             return Err(PoolError::NoServingPeers);
         }
+        let traced = trace::active();
+        let mut excluded = Vec::new();
         let mut eligible = Vec::with_capacity(peers.len());
         // A slot held by another exchange belongs to a peer answering now;
         // a free slot without a session, or waiting to redial, does not.
@@ -1437,6 +1713,9 @@ impl PeerPool {
             if waiting.is_none() {
                 *waiting = self.releases.enter(&mut released, requester);
             }
+            let ticket = waiting.as_ref().and_then(Waiting::ticket);
+            drop(released);
+            scan("queue_blocked", Some(*seen), ticket, 0, 0);
             return Err(PoolError::InUse);
         }
         for peer in &peers {
@@ -1447,8 +1726,22 @@ impl PeerPool {
                 {
                     eligible.push((protocol.score(&slot), Arc::clone(peer)));
                 }
-                Ok(_) => {}
-                Err(TryLockError::WouldBlock) => held = true,
+                Ok(slot) => {
+                    if traced {
+                        let state = if slot.session.is_none() && self.is_managed() {
+                            "gone"
+                        } else {
+                            "cooldown"
+                        };
+                        excluded.push((peer, state));
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    held = true;
+                    if traced {
+                        excluded.push((peer, "busy"));
+                    }
+                }
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
             }
         }
@@ -1458,6 +1751,36 @@ impl PeerPool {
         drop(released);
         drop(control);
         eligible.sort_by_key(|(preference, _)| *preference);
+        scan(
+            "ranked",
+            Some(*seen),
+            waiting.as_ref().and_then(Waiting::ticket),
+            eligible.len(),
+            excluded.len(),
+        );
+        if traced {
+            let sample = |(unmeasured, elapsed): (bool, Duration)| {
+                (!unmeasured).then(|| trace::duration_ns(elapsed))
+            };
+            for (rank, (score, peer)) in eligible.iter().enumerate() {
+                trace::event(|_| Event::Candidate {
+                    peer: peer.id(),
+                    state: "eligible",
+                    rank: Some(rank),
+                    primary_ns: sample(score.0),
+                    secondary_ns: sample(score.1),
+                });
+            }
+            for (peer, state) in excluded {
+                trace::event(|_| Event::Candidate {
+                    peer: peer.id(),
+                    state,
+                    rank: None,
+                    primary_ns: None,
+                    secondary_ns: None,
+                });
+            }
+        }
         eligible.truncate(max_attempts);
         if eligible.is_empty() {
             return Err(unavailable(held));
@@ -1478,6 +1801,11 @@ impl PeerPool {
                 Ok(slot) => slot,
                 Err(TryLockError::WouldBlock) => {
                     held = true;
+                    trace::event(|origin| Event::Skip {
+                        peer: peer.id(),
+                        at_ns: trace::ns(origin, Instant::now()),
+                        reason: "busy",
+                    });
                     continue;
                 }
                 Err(TryLockError::Poisoned(_)) => return Err(PoolError::Poisoned),
@@ -1491,10 +1819,26 @@ impl PeerPool {
                 break;
             }
             if !slot.can_exchange(started) {
+                trace::event(|origin| Event::Skip {
+                    peer: peer.id(),
+                    at_ns: trace::ns(origin, started),
+                    reason: "cooldown",
+                });
                 continue;
             }
             let until = attempt_deadline(started, deadline, untried);
             let answer = attempt(&peer, &mut slot, head, until);
+            trace::event(|origin| {
+                let finished = Instant::now();
+                Event::Attempt {
+                    peer: peer.id(),
+                    started_ns: trace::ns(origin, started),
+                    finished_ns: trace::ns(origin, finished),
+                    duration_ns: trace::duration_ns(finished.saturating_duration_since(started)),
+                    deadline_ns: trace::ns(origin, until),
+                    outcome: answer.as_ref().map_or_else(attempt_outcome, |_| "accepted"),
+                }
+            });
             let control = self.control.read().map_err(|_| PoolError::Poisoned)?;
             if let Some(shutdown) = control.shutdown {
                 drop(control);
@@ -1587,6 +1931,9 @@ impl PeerPool {
         // wire budget within its share of the caller's remaining deadline.
         let now = Instant::now();
         let until = (now + protocol_timeout).min(deadline);
+        trace::event(|origin| Event::WireDeadline {
+            until_ns: trace::ns(origin, until),
+        });
         let session = slot
             .session
             .as_mut()
@@ -1626,7 +1973,7 @@ impl PeerPool {
             }
         }
         // A read waiting on held slots wakes and finds the pool closed.
-        self.releases.announce();
+        self.releases.announce_change("shutdown", || None);
         if busy { Err(PoolError::Busy) } else { Ok(()) }
     }
 }
@@ -1740,6 +2087,34 @@ fn snap_replies<'a, E>(entries: &'a [SnapExchange<'_>]) -> Result<Vec<Snap<'a>>,
 
 /// The refusal when no slot took the request: in use if another exchange
 /// held a slot, otherwise busy.
+fn attempt_outcome<E>(error: &AttemptError<E>) -> &'static str {
+    match error {
+        AttemptError::Empty => "empty",
+        AttemptError::MissingReply(_) => "missing_reply",
+        AttemptError::Invalid(_) => "invalid",
+        AttemptError::Wire(session::Error::Disconnected(_)) => "gone",
+        AttemptError::Wire(error) => {
+            let mut cause: &dyn std::error::Error = error;
+            loop {
+                if let Some(io) = cause.downcast_ref::<io::Error>() {
+                    return match io.kind() {
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+                        io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted => "gone",
+                        _ => "wire_error",
+                    };
+                }
+                let Some(inner) = cause.source() else {
+                    return "wire_error";
+                };
+                cause = inner;
+            }
+        }
+    }
+}
+
 fn unavailable<E>(held: bool) -> PoolError<E> {
     if held {
         PoolError::InUse
@@ -2102,6 +2477,96 @@ mod tests {
     /// loop tries them in order: port 1, then port 2.
     fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
         loopback_pool(claim, [1, 2])
+    }
+
+    #[test]
+    fn recorded_request_decisions_include_wait_release_and_checked_reply() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let pool = two_peer_pool(&claim);
+        pool.enable_request_trace();
+        let custom_path = std::env::var_os("LITEPULSE_TRACE_FIXTURE").map(PathBuf::from);
+        let path = custom_path.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "litepulse-request-decisions-{}.jsonl",
+                std::process::id()
+            ))
+        });
+        let sink = crate::RequestTrace::new(path.clone(), std::num::NonZeroUsize::MIN, None);
+        let slots = pool.slots::<Infallible>().unwrap();
+        let held: Vec<_> = slots
+            .iter()
+            .map(|peer| pool.try_slot(peer).unwrap())
+            .collect();
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut record = sink.begin(Some("\"fixture\""), "eth_getBalance", Some("[]"));
+                let result = record.observe(|| {
+                    trace::pin(claim.number(), claim.hash());
+                    trace::cache("account", "miss");
+                    let deadline = Instant::now() + RPC_DEADLINE;
+                    trace::event(|origin| Event::ExchangeStart {
+                        operation: "snap",
+                        messages: 1,
+                        deadline_ns: trace::ns(origin, deadline),
+                    });
+                    let reply = pool.exchange_with(
+                        Protocol::Snap {
+                            timeout: RANGE_TIMEOUT,
+                        },
+                        Requester::Caller,
+                        deadline,
+                        MAX_OUTBOUND,
+                        Instant::now,
+                        |_, _, _, _| Ok::<_, AttemptError<Infallible>>(42),
+                    );
+                    trace::event(|_| Event::ExchangeEnd {
+                        outcome: reply
+                            .as_ref()
+                            .map_or_else(PoolError::trace_reason, |_| "accepted"),
+                    });
+                    reply.unwrap().0
+                });
+                assert_eq!(result, 42);
+                record.finish(trace::Outcome::Answer {
+                    result_hash: trace::hash("\"0x2a\""),
+                    is_null: false,
+                });
+            });
+            let deadline = Instant::now() + RANGE_TIMEOUT;
+            while pool.waiting_requests().0 == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the fixture caller did not take a wait ticket"
+                );
+                std::thread::yield_now();
+            }
+            drop(held);
+            reader.join().unwrap();
+        });
+        sink.finish(Instant::now() + RANGE_TIMEOUT);
+        let capture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let events = capture["events"].as_array().unwrap();
+        for kind in [
+            "pin",
+            "cache",
+            "scan",
+            "wait",
+            "notification",
+            "candidate",
+            "attempt",
+            "slot_release",
+        ] {
+            assert!(
+                events.iter().any(|event| event["kind"] == kind),
+                "missing {kind}"
+            );
+        }
+        assert_eq!(capture["outcome"]["kind"], "answer");
+        if custom_path.is_none() {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
