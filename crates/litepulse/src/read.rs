@@ -2,6 +2,8 @@
 
 mod group;
 mod proof;
+#[cfg(test)]
+pub(crate) use proof::fixture_singleton_root;
 
 pub(crate) use group::Witness;
 mod store;
