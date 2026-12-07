@@ -1,6 +1,6 @@
 [package]
 name = "litepulse-wire"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Minimal RLPx, eth, snap and discovery wire client for PulseChain"
@@ -12,7 +12,7 @@ crc32fast = "1"
 ctr = "0.9"
 hmac = "0.12"
 k256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
-litepulse-verify = { version = "0.1.0", path = "../litepulse-verify" }
+litepulse-verify = { version = "0.2.0", path = "../litepulse-verify" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 sha3 = "0.10"

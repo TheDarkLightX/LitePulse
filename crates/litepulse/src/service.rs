@@ -80,24 +80,29 @@ const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 
 const USAGE: &str = "\
 Usage: litepulse service COMMAND
+       litepulse service --help | -h
 
 Commands:
-  install --lighthouse FILE [--network NAME] [--listen IP:PORT]
+  install [--lighthouse FILE] [--network NAME] [--listen IP:PORT]
           [--engine-port PORT] [--beacon-port PORT] [--p2p-port PORT] [--dry-run]
           [--wait [SECONDS]]
       Install LitePulse and lighthouse-pulse as two services that start at boot
       (root) or at login (other users), restart on failure, and start now.
-      Running it again upgrades in place and keeps the data; an upgrade
-      without --lighthouse keeps the installed lighthouse. With --wait, return
-      success after a verified balance read. --listen must be a
-      loopback address. --dry-run prints both unit files and changes nothing.
+      A fresh install needs --lighthouse. An upgrade keeps the data and uses
+      the installed lighthouse when --lighthouse is omitted. Use a loopback
+      --listen and distinct nonzero TCP ports. Leave the UDP port after
+      --p2p-port free for QUIC. The recorded network stays fixed.
+      --wait uses the same verified balance check as status --wait.
+      --dry-run validates the plan and prints both unit files without
+      binding ports, writing files or changing the running services.
   start | stop
       Start or stop both services.
   status [--wait [SECONDS]]
       Show both services, lighthouse's sync, LitePulse's readiness and a
       verified balance read. Exits 0 only when both services run, LitePulse is
       ready and the balance read names its verified block. --wait polls until
-      then, until a service fails, or until SECONDS have passed.
+      then, until a service fails, or until the polling budget expires.
+      Set SECONDS to a whole number. Ctrl-C ends the wait.
   logs [JOURNALCTL OPTIONS]
       Show both services' logs, for example `logs -f` to follow them.
   uninstall [--purge]

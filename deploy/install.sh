@@ -23,10 +23,14 @@ Options:
                    machine; it must match the checksum in this installer
   --no-wait        return once the services are started
   --dry-run        download and check both archives, print the two unit
-                   files the install would write, and exit; nothing is
-                   installed or started
+                   files the install would write, and exit without binding
+                   ports, installing or starting services
   Service options: --network NAME, --listen IP:PORT, --engine-port PORT,
                    --beacon-port PORT, and --p2p-port PORT.
+
+The archive options also accept --archive=FILE and --lighthouse-archive=FILE.
+Option names and required values are checked before any download. The
+install plan is checked before the lighthouse-pulse archive is downloaded.
 
 Environment: LITEPULSE_VERSION selects the release to download.
 LITEPULSE_WAIT=SECONDS bounds the wait for the verified read; without it the
@@ -36,7 +40,7 @@ EOF
 }
 set -eu
 
-LITEPULSE_VERSION=${LITEPULSE_VERSION:-v0.1.0}
+LITEPULSE_VERSION=${LITEPULSE_VERSION:-v0.2.0}
 REPOSITORY=https://github.com/TheDarkLightX/LitePulse
 # lighthouse-pulse v2.5.1, the version the Compose stack runs. The release
 # publishes no checksums (its four asset links name only the programs), so

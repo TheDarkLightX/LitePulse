@@ -29,21 +29,29 @@ Two things live in this repository:
 1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with updated
    dependencies, additional tests, and an optional tracing and fixed-peer measurement profile. To run it, see
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
-2. **LitePulse 0.1.0 is the Rust service in `crates/`.** See the [changelog](CHANGELOG.md#010). The aim is the same
-   service, with the same answers and the same verification, in a much smaller and faster program, measured
-   against the Go service on one machine with the same peers. **Measured on 4 December 2026, it was faster in
-   10 of 23 request types, up to 12×, with identical answers;** see [Speed](#speed).
+2. **LitePulse 0.2.0 is the Rust service in `crates/`.** See the [changelog](CHANGELOG.md#020).
+   In a comparison on 4 December 2026, an earlier Rust build answered 10 of 23 request types faster
+   than the Go service, up to 12×, with identical comparable answers. See [Speed](#speed).
    The Rust service follows the head named by the consensus client, finds and checks its own peers, and answers
    from data it has checked: balances, nonces, storage, code, contract calls and gas estimates at recent
    blocks, and block, transaction, receipt, log and fee queries. It checks a transaction you submit against the
    sender's verified account and then sends it to its peers, as the Go service does
    (`--no-transaction-relay` turns sending off). The [service reference](crates/litepulse/README.md) lists
-   its methods, flags, status fields and refusals.
+   its methods, flags, startup refusals and status fields. The [quick start](crates/litepulse/QUICKSTART.md)
+   covers installation and the verified-read wait. The dashboard puts readiness, blockers, next steps,
+   peer counts, held history and trace drops in the overview.
+
+The Rust service can write a local [request decision trace](crates/litepulse/README.md#request-decision-trace)
+with `--trace-requests PATH`. The optional `--measure-peer-order` switch adds isolated second-peer
+observations for conformance. It requires tracing and a Beacon source and defaults to off.
+The [reliability reference](crates/litepulse/RELIABILITY.md#checked-rust-decisions) explains which
+shipped Rust decision cores Verus checks, their trusted boundaries and how to rerun them.
 
 | Crate | What it is |
 |---|---|
-| [`litepulse-verify`](crates/litepulse-verify) | The verification kernel: RLP, hex-prefix paths, Merkle-Patricia proofs, accounts, storage, code, headers and body commitments. Safe Rust, `no_std`, no runtime dependencies. A value checked against a trusted root is carried in a type that code outside the crate cannot construct. |
+| [`litepulse-verify`](crates/litepulse-verify) | The verification kernel: RLP, hex-prefix paths, Merkle-Patricia proofs, accounts, storage, code, headers and body commitments. Safe Rust and `no_std`, with shared checked Rust decision cores. A value checked against a trusted root is carried in a type that code outside the crate cannot construct. |
 | [`litepulse`](crates/litepulse) | The service. It follows the head through the consensus client's Beacon REST interface, checks headers, block bodies and receipts against it, and serves JSON-RPC over HTTP, with readiness, status and metrics endpoints. Balances, storage, code, calls and gas estimates are answered from state the kernel has checked. |
+| [`litepulse-proof-core`](crates/litepulse-proof-core) | The shipped Rust decisions checked by Verus and compiled into the service and verification kernel. |
 | [`litepulse-peers`](crates/litepulse-peers) | Finds and keeps peers that serve state: discovery, a pool of dial slots, a probe whose answer the kernel checks, and peers remembered between starts. |
 | [`litepulse-wire`](crates/litepulse-wire) | A minimal outbound devp2p client: RLPx, `eth/68` and `eth/69`, `snap/1`, discovery v4 and node records. |
 | [`litepulse-bench`](crates/litepulse-bench) and [`bench/`](bench) | The paired benchmark and conformance driver, and the tools that sample and freeze a workload, used to compare two endpoints request by request. |
@@ -87,8 +95,10 @@ The toolchain is pinned in `rust-toolchain.toml` (Rust 1.97.1).
 cargo test --locked --workspace
 ```
 
-Six tests are skipped by default. Each needs input that is produced separately: fixtures from the Go
-implementation, a capture from a live network session, or raw data for a timing harness.
+Tests marked ignored name the separately staged inputs they need, such as Go
+fixtures, live-session captures and raw timing data. The
+[checked Rust decisions](crates/litepulse/RELIABILITY.md#checked-rust-decisions)
+section gives the pinned Verus command separately.
 
 ## Repository layout
 
