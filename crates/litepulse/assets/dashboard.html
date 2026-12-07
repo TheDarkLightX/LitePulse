@@ -98,6 +98,7 @@ tr.new td { animation: arrive 1.8s ease-out; }
   <section id="readyCard" class="card half state" data-state="wait" aria-labelledby="h-ready">
     <h2 id="h-ready">Readiness</h2>
     <p id="summary" class="summary">Waiting for the first status report.</p>
+    <p id="nextAction" aria-live="polite"></p>
     <ul id="checks" class="checks"></ul>
   </section>
 
@@ -165,7 +166,7 @@ tr.new td { animation: arrive 1.8s ease-out; }
   </section>
 </div>
 
-<footer><span id="stale" class="bad" hidden>Status is not updating. </span>LitePulse is open source under the Apache-2.0 licence. This page is served by your own node and loads nothing from elsewhere.</footer>
+<footer><span id="stale" class="bad" hidden>Status is not updating. Check that LitePulse is running, then reload. </span>LitePulse is open source under the Apache-2.0 licence. This page is served by your own node and loads nothing from elsewhere.</footer>
 </main>
 
 <script>
@@ -217,11 +218,12 @@ function showHeadAge() {
 }
 
 function render(s) {
-  const state = s.ready ? "good" : s.state === "starting" ? "wait" : "bad";
+  const state = s.ready ? "good" : s.state === "syncing" ? "wait" : "bad";
   $("pill").className = "pill " + state;
   $("readyCard").dataset.state = state;
-  set("pill", s.ready ? "Ready" : s.state === "starting" ? "Starting" : "Not ready");
+  set("pill", s.ready ? "Ready" : s.state === "syncing" ? "Syncing" : "Not ready");
   set("summary", s.summary || "");
+  set("nextAction", s.nextAction || "Check litepulse service status.");
   set("version", [s.version ? "version " + s.version : "", s.mode ? s.mode + " mode" : ""].filter(Boolean).join(" · "));
   set("uptime", num(s.uptimeSec) ? "up " + age(s.uptimeSec) : "");
   if (num(s.chainId)) set("chainId", String(s.chainId));
@@ -308,6 +310,7 @@ async function tick() {
   } catch (error) {
     if (++misses >= STALE_AFTER_MISSES) {
       $("stale").hidden = false;
+      set("nextAction", "Check litepulse service status, then reload this page.");
       $("pill").className = "pill bad"; set("pill", "No answer");
     }
   }

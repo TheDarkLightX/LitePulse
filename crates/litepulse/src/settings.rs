@@ -64,6 +64,7 @@ pub(super) enum Flag {
     DiskTotal,
     DiskWatch,
     AuthListen,
+    AuthNonLoopback,
     AuthJwt,
     AuthConnections,
     TraceRequests,
@@ -308,6 +309,13 @@ fn rows() -> Vec<Row> {
             "IP:port",
             none(),
             "The authenticated Engine listener is opt-in.",
+        ),
+        row(
+            AuthNonLoopback,
+            "--authrpc.allow-nonloopback",
+            "switch",
+            "off".into(),
+            "Permit authenticated Engine traffic beyond loopback on an isolated network.",
         ),
         row(
             AuthJwt,
