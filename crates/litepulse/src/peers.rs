@@ -43,6 +43,8 @@ use crate::{
     submit::AdmittedTransaction,
 };
 
+pub(crate) mod shadow;
+
 const CLIENT_NAME: &str = concat!("LitePulse/", env!("CARGO_PKG_VERSION"));
 // go-pulse p2p/dial.go:43 retains dial history for 35 s, beyond the
 // inbound throttle in p2p/server.go:53.
@@ -1785,6 +1787,12 @@ impl PeerPool {
         if eligible.is_empty() {
             return Err(unavailable(held));
         }
+        let mut shadow =
+            if traced && matches!(protocol, Protocol::Snap { .. }) && trace::take_shadow_scan() {
+                eligible.get(1).map(|(_, peer)| Arc::clone(peer))
+            } else {
+                None
+            };
         let bootstrap = !self.is_managed()
             && matches!(protocol, Protocol::Eth)
             && !self.bootstrapped.swap(true, Ordering::Relaxed);
@@ -1827,6 +1835,7 @@ impl PeerPool {
                 continue;
             }
             let until = attempt_deadline(started, deadline, untried);
+            let warm = shadow.is_some() && slot.session.is_some();
             let answer = attempt(&peer, &mut slot, head, until);
             trace::event(|origin| {
                 let finished = Instant::now();
@@ -1848,6 +1857,12 @@ impl PeerPool {
             // Release the slot before handing shutdown the control lock.
             drop(slot);
             drop(control);
+            if let Some(target) = shadow.take()
+                && untried == count
+                && warm
+            {
+                trace::shadow_target(shadow::ProbeTarget::new(&target, head, deadline));
+            }
             match answer {
                 Ok(answer) if !bootstrap => return Ok((answer, peer)),
                 Ok(answer) => {
@@ -2366,15 +2381,7 @@ fn load_key_with_guard(
         Err(ConfigError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let key = loop {
-        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(ConfigError::Random)?;
-        if let Ok(key) = SecretKey::from_slice(&bytes) {
-            break key;
-        }
-    };
+    let key = generate_key()?;
     let publish = || publish_key(path, &key);
     let published = if let Some(guard) = guard {
         // The key and staging pathname can coexist during hard-link publish.
@@ -2383,6 +2390,18 @@ fn load_key_with_guard(
         publish()?
     };
     if published { Ok(key) } else { read_key(path) }
+}
+
+fn generate_key() -> Result<SecretKey, ConfigError> {
+    loop {
+        let mut bytes = [0; 32]; // Draw uniformly from valid secp256k1 scalars.
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(ConfigError::Random)?;
+        if let Ok(key) = SecretKey::from_slice(&bytes) {
+            return Ok(key);
+        }
+    }
 }
 
 fn publish_key(path: &Path, key: &SecretKey) -> io::Result<bool> {

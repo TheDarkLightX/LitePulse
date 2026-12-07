@@ -8,6 +8,8 @@
   Record block pins, cache verdicts, peer ranks, waits, checked attempt outcomes
   and final response fingerprints. Report dropped trace records in `/api/status`.
   Conformance saves and checks the trace alongside the paired results.
+- Opt in to peer-order measurement for uncached balance and nonce reads.
+  Conformance can record a second peer's checked result on an isolated session.
 
 ## Unreleased
 

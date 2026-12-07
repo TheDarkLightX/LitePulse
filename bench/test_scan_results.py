@@ -65,7 +65,7 @@ class ResultsScanTests(unittest.TestCase):
         trace = self.directory / "request-trace.jsonl"
         for address in ("192.0.2.6", "127.0.0.1:8545", "[::1]:30303", r"\u0031%32%37.0.0.1"):
             with self.subTest(address=address):
-                trace.write_text('{"peer":"' + address + '"}\n')
+                trace.write_text('{"kind":"shadow","peer":"' + address + '"}\n')
                 self.assertEqual(
                     list(findings(self.directory)),
                     ["'request-trace.jsonl': contents contain IP address"],

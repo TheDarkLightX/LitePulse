@@ -110,8 +110,12 @@ case $phase in
       # The installer starts LitePulse. Supply the recorder path before that first start.
       dropin=/run/systemd/system/litepulse.service.d
       sudo install -d "$dropin"
-      printf '[Service]\nEnvironment=LITEPULSE_TRACE_REQUESTS=%s\n' "$trace_file" \
-        | sudo tee "$dropin/conformance-trace.conf" > /dev/null
+      {
+        printf '[Service]\nEnvironment=LITEPULSE_TRACE_REQUESTS=%s\n' "$trace_file"
+        if [ "${CONFORMANCE_MEASURE_PEER_ORDER:-0}" = 1 ]; then
+          printf 'Environment=LITEPULSE_MEASURE_PEER_ORDER=1\n'
+        fi
+      } | sudo tee "$dropin/conformance-trace.conf" > /dev/null
     fi
     CHECK_DEADLINE=$ready_deadline "$here/check-service-install.sh" root "$archive" "$@"
 

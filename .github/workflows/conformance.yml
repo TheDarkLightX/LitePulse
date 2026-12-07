@@ -19,6 +19,10 @@ on:
     branches: ["conformance-check/**"]
   workflow_dispatch:
     inputs:
+      measure_peer_order:
+        description: Record a verified shadow attempt for peer-order measurement
+        type: boolean
+        default: false
       job_minutes:
         description: Minutes the job may run (default GitHub's limit for one job)
         required: false
@@ -54,11 +58,16 @@ jobs:
       JOB_MINUTES: ${{ matrix.job_minutes }}
     steps:
       - name: Note the start of the job and the result folders
+        env:
+          MEASURE_PEER_ORDER: ${{ inputs.measure_peer_order || false }}
         run: |
           {
             echo "JOB_START=$(date +%s)"
             echo "CONFORMANCE_OUT=$RUNNER_TEMP/conformance-results"
             echo "CONFORMANCE_TRACE_REQUESTS=1"
+            if [ "$MEASURE_PEER_ORDER" = true ]; then
+              echo "CONFORMANCE_MEASURE_PEER_ORDER=1"
+            fi
             echo "CONFORMANCE_PRIVATE=$RUNNER_TEMP/conformance-private"
             echo "CHECK_RESULTS=$RUNNER_TEMP/conformance-results/results.txt"
           } >> "$GITHUB_ENV"
@@ -88,6 +97,7 @@ jobs:
           {
             echo "commit: $GITHUB_SHA"
             echo "network: pulsechain"
+            echo "peer-order measurement: ${CONFORMANCE_MEASURE_PEER_ORDER:-0}"
             echo "job minutes: $JOB_MINUTES"
             echo "image: $ImageOS $ImageVersion, $(uname -srm)"
             echo "systemd: $(systemctl --version | head -n 1)"

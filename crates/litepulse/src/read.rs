@@ -275,12 +275,7 @@ impl Reader {
             requester,
             deadline,
             counts,
-            |replies| {
-                let [reply] = replies else {
-                    return Err(ReplyError::Shape);
-                };
-                Ok(proof::account(root, &address, reply)?)
-            },
+            |replies| checked_account(root, &address, replies),
         )?;
         self.remember_account(address, account)
     }
@@ -477,7 +472,18 @@ impl Reader {
     }
 }
 
-fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {
+pub(crate) fn checked_account(
+    root: &TrustedRoot<Keccak>,
+    address: &Address,
+    replies: &[Snap<'_>],
+) -> Result<Verified<Option<Account>>, ReplyError> {
+    let [reply] = replies else {
+        return Err(ReplyError::Shape);
+    };
+    Ok(proof::account(root, address, reply)?)
+}
+
+pub(crate) fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {
     let key = Keccak.hash(&address);
     Snap::GetAccountRange {
         id: 0,

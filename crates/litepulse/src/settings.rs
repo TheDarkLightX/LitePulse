@@ -68,6 +68,7 @@ pub(super) enum Flag {
     AuthConnections,
     TraceRequests,
     TraceFileBytes,
+    MeasurePeerOrder,
 }
 
 struct Row {
@@ -161,6 +162,13 @@ fn rows() -> Vec<Row> {
             "bytes",
             none(),
             "Stop recording before the trace exceeds this file size.",
+        ),
+        row(
+            MeasurePeerOrder,
+            "--measure-peer-order",
+            "switch",
+            "off".into(),
+            "Measure the second-ranked peer for uncached balance and nonce reads during conformance.",
         ),
         row(
             Beacon,

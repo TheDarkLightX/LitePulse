@@ -60,6 +60,7 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--http.unauthenticated` | switch | `off` | Serve a nonloopback listen address without a token, only behind a port published on loopback. |
 | `--trace-requests` | file path | `unset` | Record JSON-RPC request decisions in a new JSON Lines file. |
 | `--trace-requests-max-bytes` | bytes | `unset` | Stop recording before the trace exceeds this file size. |
+| `--measure-peer-order` | switch | `off` | Measure the second-ranked peer for uncached balance and nonce reads during conformance. |
 | `--beacon` | HTTP URL | `unset` | Select the trusted consensus endpoint. Unset runs without chain data. |
 | `--beacon.max-response-bytes` | bytes | `5242880` | A sizing choice. A longer Beacon response is refused, and no head is taken from it (Limits). |
 | `--peers` | file path | `unset` | Try an operator-supplied roster before network candidates. |
@@ -537,6 +538,29 @@ repository root to check record completeness. The workflow also joins the
 paired driver's candidate replies by RPC ID. The trace captures decisions
 and observations from the path actually taken. Comparing another policy
 also requires outcomes for the actions that policy would take.
+
+For a dedicated conformance run, select **Record a verified shadow attempt
+for peer-order measurement** in the workflow. The equivalent service
+switch is `--measure-peer-order`, which requires request tracing and a
+consensus source. Leave it off during regular service. For an uncached
+balance or nonce read with at least two eligible SNAP peers, the recorder
+can ask rank 1 for the same pinned account after the primary response is
+determined. A separate session and node identity run the same account
+verifier and quantity encoder. The worker has no access to the service's
+peer scores, cache, or response. Network measurements can still affect
+shared CPU and peer resources.
+
+One worker with no queue admits at most one extra attempt per request and
+one in flight for the whole process. A busy worker skips the attempt. The
+measurement uses the earlier of the original request deadline and the
+existing slot hold limit, with the existing SNAP range reply timeout.
+An idle measurement session can be reused until its last slot deadline.
+The worker uses the existing peer redial interval to limit extra dials.
+Each shadow line links the parent request ID and pin to a node ID, measures
+setup and verification, and records its outcome and any verified answer
+fingerprint. The conformance reader checks that the line belongs to the
+second-ranked peer in the parent's first offered SNAP scan.
+
 
 ## Metrics and response telemetry
 
