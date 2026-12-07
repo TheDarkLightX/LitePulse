@@ -551,16 +551,20 @@ impl History {
             canonical_bodies: 0,
             canonical_receipts: 0,
             bodies_from: None,
+            bodies_through: None,
             receipts_from: None,
+            receipts_through: None,
         };
         for key in window.canonical_blocks_from(floor) {
             coverage.canonical_headers += 1;
             if let Some(block) = cache.blocks.get(key) {
                 coverage.canonical_bodies += 1;
                 coverage.bodies_from.get_or_insert(key.0);
+                coverage.bodies_through = Some(key.0);
                 if block.receipts.is_some() {
                     coverage.canonical_receipts += 1;
                     coverage.receipts_from.get_or_insert(key.0);
+                    coverage.receipts_through = Some(key.0);
                 }
             }
         }
@@ -1801,7 +1805,9 @@ mod tests {
         let ctx = Context::from_window(&window, Requester::Caller);
         let coverage = history.coverage(&window.read().unwrap()).unwrap();
         assert_eq!(coverage.bodies_from, Some(1));
+        assert_eq!(coverage.bodies_through, Some(3));
         assert_eq!(coverage.receipts_from, Some(2));
+        assert_eq!(coverage.receipts_through, Some(3));
         let fees = history
             .answer(
                 Some(ctx),
@@ -1812,6 +1818,28 @@ mod tests {
             .unwrap();
         assert_eq!(fees["oldestBlock"], "0x3");
         assert_eq!(fees["reward"], json!([["0x1"]]));
+    }
+
+    #[test]
+    fn history_bounds_keep_holes_and_do_not_extend_receipts_to_the_head() {
+        let (window, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 2, 1);
+        let [(oldest, receipts), _, (head, _)] = blocks;
+        let oldest = history.retain_body(oldest, 0).unwrap();
+        history.retain_receipts(&oldest, receipts).unwrap();
+        history.retain_body(head, 0).unwrap();
+
+        let coverage = history.coverage(&window.read().unwrap()).unwrap();
+        assert_eq!(coverage.canonical_bodies, 2);
+        assert_eq!(
+            (coverage.bodies_from, coverage.bodies_through),
+            (Some(1), Some(3))
+        );
+        assert_eq!(coverage.canonical_receipts, 1);
+        assert_eq!(
+            (coverage.receipts_from, coverage.receipts_through),
+            (Some(1), Some(1))
+        );
     }
 
     #[test]

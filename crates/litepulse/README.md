@@ -434,7 +434,7 @@ omitted until they can be reported.
 | `historyPrefetch` | Last pass `blockNumber`, `blockHash`, `requests`, `exchanges`, `payloadSent`, `payloadReceived`, `frameSent` and `frameReceived`. Payload and frame amounts are bytes. |
 | `historyCoverage` | Scope `headNumber` and `headHash`, `expectedBlocks`, `canonicalHeaders`, `canonicalBodies`, `canonicalReceipts`, and `complete`. |
 | `disk` | `execution`, `consensus` (watched directories), `total`, and execution `limit` in bytes. |
-| `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest canonical blocks with a held body (`bodiesFrom`) and held receipts (`receiptsFrom`). A held floor is null when no such block is held. The floors can have holes above them. |
+| `window` | Retained `headers` and `txs`, configured `logsFrom` and `stateFrom` block floors, and the lowest and highest canonical blocks with a held body (`bodiesFrom`/`bodiesThrough`) or held receipts (`receiptsFrom`/`receiptsThrough`). Bounds are null when coverage is unavailable or no such block is held. Use the held counts in `historyCoverage` to distinguish gaps within the bounds. |
 | `rpc` | Public JSON-RPC `requests` and `avgLatencyMs`. A batch counts as one HTTP request. |
 | `retainedMemory` | Total `ceilingBytes` and named `stores` with their charged `bytes` and `cap`. |
 
