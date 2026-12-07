@@ -290,8 +290,11 @@ and 1 when it fails. `conformance.py reserve` prints the longest one full
 cohort can take.
 
 **Cohorts.** A cohort samples the workload at the current head, so at a new
-anchor, and sends it. Two things leave pairs of a cohort unjudged, and their
-inputs go to the next cohort:
+anchor, and sends it. Sampling has one extra attempt for a transient read,
+paced like the original reads. It retries the same method and parameters
+and checks the final anchor as usual. The comparison keeps its own handling
+of unavailable pairs. Two conditions leave pairs of a cohort unjudged
+and send their inputs to the next cohort:
 
 - **A peer-availability refusal** on either side: application error `-32000`
   with one of the Rust service's messages for "no peer or head can serve this
@@ -403,7 +406,7 @@ and the measured time of its logs check and of keeping the results. The
 readiness waits end `conformance.py reserve` seconds before that deadline, so
 the comparison keeps the longest one full cohort can take: each sampler call,
 request and control read at the 26 s client deadline plus the 500 ms pace,
-each readiness check at the 5 s local timeout, and the 90 s head-change wait.
+including one sampling retry, each readiness check at the 5 s local timeout, and the 90 s head-change wait.
 Later cohorts run only when they fit before the same deadline.
 
 ## Scope of the comparison

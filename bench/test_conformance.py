@@ -198,7 +198,9 @@ class DefinitionTest(unittest.TestCase):
 
     def test_reserve_counts_every_read_and_wait(self):
         call = (compare.RPC_TIMEOUT_MS + compare.PACE_MS) / 1000
-        sampling = 1 + 2 * workload.RECENT_BLOCKS + workload.QUOTE_ATTEMPTS_PER_REPLICATE + 1
+        reads = 1 + 2 * workload.RECENT_BLOCKS + workload.QUOTE_ATTEMPTS_PER_REPLICATE + 1
+        self.assertEqual(conformance.sampling_seconds(), call * (reads + 1))
+        sampling = reads + 1
         # Thirteen scenarios cold and warm, nine added methods cold and warm, one head change, and
         # ten constant cases (five methods, and web3_sha3 with five inputs), cold and warm.
         requests = 2 * 13 + 2 * 9 + 1 + 2 * (5 + 5)
@@ -628,7 +630,9 @@ class StatusTest(unittest.TestCase):
 class RunTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
     def test_run_samples_extends_compares_and_judges(self):
-        with TemporaryDirectory() as directory, server(Chain()) as upstream, server(Chain(plant=True)) as candidate:
+        first_read = Chain(refuse={"eth_getBlockByNumber": "no head yet: waiting for the consensus client"})
+        with (TemporaryDirectory() as directory, server(first_read) as upstream,
+              server(Chain(plant=True)) as candidate):
             out = Path(directory) / "out"
             result = subprocess.run(
                 [sys.executable, "-B", HERE / "conformance.py", "run", "--upstream", upstream,
@@ -637,6 +641,7 @@ class RunTest(unittest.TestCase):
                  "--out", out, "--deadline", str(time.time() + conformance.reserve_seconds())],
                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("retrying transient eth_getBlockByNumber read", result.stderr)
             verdict = json.loads((out / "verdict.json").read_text())
             self.assertEqual(sorted((item["method"], item["phase"], item["kind"]) for item in verdict["differences"]), [
                 ("eth_chainId", "cold", "value"), ("eth_chainId", "warm", "value"),
