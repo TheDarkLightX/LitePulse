@@ -53,6 +53,7 @@ struct Settings {
     cache: Option<CacheLimits>,
     request_trace: Option<PathBuf>,
     trace_file_bytes: Option<NonZeroU64>,
+    measure_peer_order: bool,
 }
 
 struct Source {
@@ -93,6 +94,8 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let mut trace_file_bytes = None;
+    let mut measure_peer_order =
+        env::var_os("LITEPULSE_MEASURE_PEER_ORDER").is_some_and(|value| value == "1");
     while let Some(name) = args.next() {
         let name = name
             .to_str()
@@ -113,6 +116,10 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         }
         if matches!(flag, Flag::HttpUnauthenticated) {
             unauthenticated = true;
+            continue;
+        }
+        if matches!(flag, Flag::MeasurePeerOrder) {
+            measure_peer_order = true;
             continue;
         }
         if matches!(flag, Flag::AuthNonLoopback) {
@@ -235,6 +242,9 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         .map(|path| read_secret("--http.jwtsecret", path))
         .transpose()?;
     let access = Access::new(hosts, origins, token);
+    if measure_peer_order && (request_trace.is_none() || beacon.is_none()) {
+        return Err("--measure-peer-order requires --trace-requests and --beacon".into());
+    }
     let cache = beacon.as_ref().map(|_| cache);
     let source = beacon
         .map(|beacon| {
@@ -273,6 +283,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         http_connections,
         request_trace,
         trace_file_bytes,
+        measure_peer_order,
     }))
 }
 
@@ -646,11 +657,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .checked_add(engine_connections)
                 .and_then(NonZeroUsize::new)
                 .ok_or_else(retention_overflow)?;
-            Ok::<_, io::Error>(RequestTrace::new(
-                path,
-                connections,
-                settings.trace_file_bytes,
-            ))
+            let trace = RequestTrace::new(path, connections, settings.trace_file_bytes);
+            if settings.measure_peer_order {
+                trace.with_shadow()
+            } else {
+                Ok(trace)
+            }
         })
         .transpose()?;
     let shutdown = server.shutdown_handle();

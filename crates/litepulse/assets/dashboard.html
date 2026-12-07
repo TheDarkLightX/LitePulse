@@ -9,167 +9,186 @@
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzBkMTExNyIvPjxwb2x5bGluZSBwb2ludHM9IjMsMTcgMTAsMTcgMTMsOCAxNywyNSAyMCwxMyAyMywxNyAyOSwxNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjM2VjZjhlIiBzdHJva2Utd2lkdGg9IjIuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+">
 <style>
 :root {
-  --bg: #0d1117; --panel: #151b23; --line: #262e3a; --text: #e6eaf0; --dim: #93a0b0;
-  --good: #3ecf8e; --wait: #f2b84b; --bad: #f2666a; --accent: #7aa7ff; --bar: #2b3545;
+  color-scheme: dark;
+  --bg: #0d1117; --panel: #151b23; --line: #303947; --text: #e6eaf0; --dim: #a8b5c5;
+  --good: #52d4a1; --wait: #f4c26b; --bad: #ff8588; --accent: #92baff; --bar: #303c4d;
+  --control: #718198;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* The measured range with its gap label takes 289px at 15px. Add 26px for padding and borders. */
+  --reading-column: 20rem;
+  /* Three reading columns, their two gaps, and the page's two gutters. */
+  --layout-width: calc(3 * var(--reading-column) + 1rem + 2rem);
+  /* WCAG 2.2 AA target-size minimum. Padding gives buttons and disclosures more room. */
+  --target-floor: 24px;
 }
 @media (prefers-color-scheme: light) { :root:not([data-theme=dark]) {
-  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #5b6676;
-  --good: #12804f; --wait: #9a6400; --bad: #c0343a; --accent: #2456c9; --bar: #e6e9ee;
+  color-scheme: light;
+  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #516070;
+  --good: #106b46; --wait: #815000; --bad: #a72133; --accent: #204fba; --bar: #e6e9ee;
+  --control: #64748b;
 } }
 :root[data-theme=light] {
-  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #5b6676;
-  --good: #12804f; --wait: #9a6400; --bad: #c0343a; --accent: #2456c9; --bar: #e6e9ee;
+  color-scheme: light;
+  --bg: #f5f6f8; --panel: #fff; --line: #dfe3e9; --text: #171c24; --dim: #516070;
+  --good: #106b46; --wait: #815000; --bad: #a72133; --accent: #204fba; --bar: #e6e9ee;
+  --control: #64748b;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text);
-  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 40px; }
-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px;
-  padding-bottom: 14px; border-bottom: 1px solid var(--line); }
-h1 { font-size: 20px; margin: 0; letter-spacing: .01em; display: flex; align-items: center; gap: 8px; }
-h1 svg { width: 34px; height: 18px; stroke: var(--good); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 10px; }
-.meta { color: var(--dim); font-size: 13px; margin-left: auto; text-align: right; }
-.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
-  border: 1px solid currentColor; font-size: 13px; font-weight: 600; }
-.pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-.pill { background: color-mix(in srgb, currentColor 12%, transparent); }
-.pill.good::before { animation: beat 2.4s ease-out infinite; }
-@keyframes beat { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 60%, transparent); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
-.good { color: var(--good); } .wait { color: var(--wait); } .bad { color: var(--bad); }
-.grid { display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; grid-column: span 12; min-width: 0; }
-@media (min-width: 760px) { .half { grid-column: span 6; } .third { grid-column: span 4; } }
-.state { border-left-width: 3px; transition: border-color .4s ease; }
-.state[data-state=good] { border-left-color: var(--good); } .state[data-state=wait] { border-left-color: var(--wait); }
-.state[data-state=bad] { border-left-color: var(--bad); }
-.summary { font-size: 17px; margin: 0 0 12px; }
-ul.checks { list-style: none; margin: 0; padding: 0; }
-ul.checks li { display: grid; grid-template-columns: 22px 1fr; gap: 2px 6px; padding: 7px 0; border-top: 1px solid var(--line); }
-ul.checks .mark { font-weight: 700; }
-ul.checks .detail { grid-column: 2; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
-dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; }
-dt { color: var(--dim); } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.big { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.15; }
-.sub { color: var(--dim); font-size: 13px; }
-.meter { height: 6px; border-radius: 3px; background: var(--bar); overflow: hidden; margin: 6px 0 2px; }
-.meter i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width .4s ease; }
-.spark { display: flex; align-items: flex-end; gap: 3px; height: 36px; margin-top: 6px; }
-.spark i { flex: 1; max-width: 28px; min-height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; opacity: .8; }
-.spark i:last-child { opacity: 1; }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: 6px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; }
-th { color: var(--dim); font-weight: 500; font-size: 12px; border-top: 0; }
-th:first-child, td:first-child { text-align: left; padding-left: 0; }
-td.hash { font-family: var(--mono); font-size: 12px; color: var(--dim); text-align: left; }
-td .meter { width: 72px; display: inline-block; vertical-align: middle; margin: 0 0 0 8px; }
-.scroll { overflow-x: auto; }
-.short { display: none; }
-@media (max-width: 560px) { .hash, td .meter, .long { display: none; } .short { display: inline; } table { font-size: 14px; } th, td { padding: 6px 4px; } }
-.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-code, .url { font-family: var(--mono); font-size: 13px; background: var(--bg); border: 1px solid var(--line);
-  border-radius: 6px; padding: 6px 9px; overflow-wrap: anywhere; }
-.codebox { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; }
-pre { flex: 1; min-width: 0; margin: 0; }
-pre code { display: block; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
-button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
-  border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-button:hover { border-color: var(--accent); } button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.note { color: var(--dim); font-size: 13px; margin: 10px 0 0; }
-footer { color: var(--dim); font-size: 13px; margin-top: 18px; }
-a { color: var(--accent); }
-tbody tr:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-tr.new td { animation: arrive 1.8s ease-out; }
-@keyframes arrive { from { background: color-mix(in srgb, var(--good) 24%, transparent); } to { background: transparent; } }
-@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
 [hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 0.9375rem/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-inline-size: var(--layout-width); margin-inline: auto; padding: 1rem 1rem 2rem; }
+header { display: flex; align-items: center; justify-content: space-between; gap: .5rem 1rem;
+  flex-wrap: wrap; margin-block-end: 1rem; }
+h1 { display: flex; align-items: center; gap: .5rem; font-size: 1.25rem; margin: 0; }
+h1 svg { inline-size: 1.75rem; block-size: 1rem; stroke: var(--good); fill: none; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+h2 { margin: 0 0 .5rem; font-size: 1.5rem; line-height: 1.2; }
+.meta, .hint { color: var(--dim); font-size: .8125rem; margin: 0; }
+#refreshState { margin-block-end: .75rem; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: .75rem; }
+#readiness { padding: .875rem 1rem; border-inline-start: .25rem solid var(--accent); }
+#readiness[data-tone=good] { border-inline-start-color: var(--good); }
+#readiness[data-tone=wait] { border-inline-start-color: var(--wait); }
+#readiness[data-tone=bad] { border-inline-start-color: var(--bad); }
+.good { color: var(--good); } .wait { color: var(--wait); } .bad { color: var(--bad); }
+.overview { display: grid; gap: .5rem; margin: .75rem 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--reading-column)), 1fr)); }
+.overview > div { min-inline-size: 0; padding: .5rem .75rem; }
+.guidance { display: grid; gap: .375rem; margin: 0; }
+dt { color: var(--dim); }
+.overview dt, .guidance dt { font-size: .8125rem; }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.overview dd { font-weight: 600; }
+.details { display: grid; gap: .5rem; }
+details { min-inline-size: 0; }
+summary { min-block-size: var(--target-floor); padding: .625rem .875rem; font-weight: 600; cursor: pointer; }
+details[open] summary { border-block-end: 1px solid var(--line); }
+.detail { padding: .75rem .875rem; }
+.checks { list-style: none; padding: 0; margin: 0; }
+.checks li + li { border-block-start: 1px solid var(--line); margin-block-start: .5rem; padding-block-start: .5rem; }
+.checks .hint { overflow-wrap: anywhere; }
+.pairs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .375rem .75rem; margin: 0; }
+.pairs dd { text-align: end; }
+.row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.detail > * + * { margin-block-start: .75rem; }
+code { font: .8125rem/1.45 var(--mono); background: var(--bg); border-radius: .375rem;
+  padding: .375rem .5rem; overflow-wrap: anywhere; }
+pre { margin: 0; }
+pre code { display: block; white-space: pre-wrap; }
+button { min-block-size: var(--target-floor); font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--control); border-radius: .375rem; padding: .3125rem .625rem; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
+button:disabled { cursor: default; color: var(--dim); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a { color: var(--accent); }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: .375rem .5rem; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--dim); font-size: .8125rem; border-top: 0; }
+th:first-child, td:first-child { text-align: start; }
+td.hash { font: .8125rem/1.45 var(--mono); color: var(--dim); text-align: start; }
+.meter { block-size: .375rem; border-radius: .1875rem; background: var(--bar); overflow: hidden; margin: .375rem 0; }
+.meter i { display: block; height: 100%; width: 0; background: var(--accent); }
+.spark { display: flex; align-items: flex-end; gap: .1875rem; height: 2rem; margin-block-start: .375rem; }
+.spark i { flex: 1; max-inline-size: 1.75rem; min-block-size: 2px; background: var(--accent); border-radius: .125rem; }
+footer { color: var(--dim); font-size: .8125rem; margin-block-start: 1rem; }
 </style>
 </head>
 <body>
 <main>
 <header>
-  <h1><svg viewBox="0 0 34 18" aria-hidden="true"><polyline points="1,10 9,10 12,3 16,16 19,7 22,10 33,10"/></svg>LitePulse</h1>
-  <span id="pill" class="pill wait" role="status" aria-live="polite">Connecting</span>
-  <div class="meta"><span id="version"></span><br><span id="uptime"></span></div>
+  <div>
+    <h1><svg viewBox="0 0 34 18" aria-hidden="true"><polyline points="1,10 9,10 12,3 16,16 19,7 22,10 33,10"/></svg>LitePulse status</h1>
+    <p class="meta" id="version"></p>
+  </div>
+  <button id="pause" type="button" aria-pressed="false" hidden>Pause updates</button>
 </header>
 
-<div class="grid">
-  <section id="readyCard" class="card half state" data-state="wait" aria-labelledby="h-ready">
-    <h2 id="h-ready">Readiness</h2>
-    <p id="summary" class="summary">Waiting for the first status report.</p>
-    <p id="nextAction" aria-live="polite"></p>
-    <ul id="checks" class="checks"></ul>
-  </section>
+<noscript>
+  <p>Live updates require JavaScript. <a href="api/status">Read the current status as JSON</a> and reload it for a new sample.</p>
+</noscript>
 
-  <section class="card half" aria-labelledby="h-wallet">
-    <h2 id="h-wallet">Connect a wallet</h2>
-    <div class="row"><span id="rpcUrl" class="url"></span><button id="copy" type="button">Copy</button></div>
-    <dl style="margin-top:12px">
-      <dt>Network name</dt><dd id="networkName">PulseChain</dd>
-      <dt>Chain ID</dt><dd id="chainId">369</dd>
-      <dt>Currency symbol</dt><dd id="currencySymbol">PLS</dd>
-    </dl>
-    <div class="row" style="margin-top:12px"><button id="addChain" type="button">Add to browser wallet</button><span id="walletMsg" class="sub" role="status"></span></div>
-    <p id="hostNote" class="note" hidden>This address works from this computer only. From another device, use this computer's network address and make sure the service listens on it.</p>
-    <div class="codebox"><pre><code id="curl"></code></pre><button id="copyCurl" type="button" aria-label="Copy the command">Copy</button></div>
-  </section>
+<div id="dashboard" hidden>
+<p id="refreshState" class="hint" role="status" hidden></p>
+<section id="readiness" class="panel" aria-labelledby="serviceState" data-tone="wait" role="status" aria-atomic="true">
+  <h2 id="serviceState" class="wait">Waiting for status</h2>
+  <dl class="guidance">
+    <div><dt>What’s blocking</dt><dd id="blockers">Waiting for the first status report.</dd></div>
+    <div><dt>Next step</dt><dd id="nextAction">Wait for the first status report.</dd></div>
+  </dl>
+</section>
 
-  <section class="card third" aria-labelledby="h-head">
-    <h2 id="h-head">Chain head</h2>
-    <div id="head" class="big">&ndash;</div>
-    <div id="headAge" class="sub">&nbsp;</div>
-    <dl style="margin-top:10px">
-      <dt>Network head</dt><dd id="netHead">&ndash;</dd>
-      <dt>Finalized</dt><dd id="finalized">&ndash;</dd>
-      <dt>Base fee</dt><dd id="baseFee">&ndash;</dd>
-      <dt>Gas price</dt><dd id="gasPrice">&ndash;</dd>
-    </dl>
-    <div class="sub" style="margin-top:12px">Gas used, recent blocks</div>
-    <div id="spark" class="spark" role="img" aria-label="No block yet"></div>
-  </section>
+<dl class="overview" aria-label="Service observations">
+  <div class="panel"><dt>Chain head</dt><dd id="headAge">Waiting for status</dd></div>
+  <div class="panel"><dt>Connected peers</dt><dd id="peers">Waiting for status</dd></div>
+  <div class="panel"><dt>Block bodies held</dt><dd id="bodiesRange">Waiting for status</dd></div>
+  <div class="panel"><dt>Receipts held</dt><dd id="receiptsRange">Waiting for status</dd></div>
+  <div class="panel"><dt>Request trace</dt><dd id="traceDrops">Waiting for status</dd></div>
+</dl>
 
-  <section class="card third" aria-labelledby="h-peers">
-    <h2 id="h-peers">Peers and consensus</h2>
-    <div id="peers" class="big">&ndash;</div>
-    <div id="peersSub" class="sub">&nbsp;</div>
-    <div class="meter" role="img" aria-label="Share of connected peers offering state"><i id="peerBar"></i></div>
-    <dl style="margin-top:10px">
-      <dt>Consensus client</dt><dd id="cl">&ndash;</dd>
-      <dt>Head slot</dt><dd id="slot">&ndash;</dd>
-      <dt>Consensus peers</dt><dd id="clPeers">&ndash;</dd>
-      <dt>State check</dt><dd id="probe">&ndash;</dd>
-    </dl>
-  </section>
-
-  <section class="card third" aria-labelledby="h-work">
-    <h2 id="h-work">Work and storage</h2>
-    <dl>
-      <dt>Requests served</dt><dd id="requests">&ndash;</dd>
-      <dt>Average time</dt><dd id="latency">&ndash;</dd>
-    </dl>
-    <div style="margin-top:10px"><span class="sub">Disk</span><div class="meter" role="img" aria-label="Disk in use"><i id="diskBar"></i></div><div id="disk" class="sub">&ndash;</div></div>
-  </section>
-
-  <section class="card" aria-labelledby="h-blocks">
-    <h2 id="h-blocks">Recent blocks</h2>
-    <div class="scroll"><table>
-      <thead><tr><th scope="col">Block</th><th scope="col" class="hash" style="text-align:left">Hash</th><th scope="col">Age</th><th scope="col"><span class="long">Transactions</span><abbr class="short" title="Transactions">Txs</abbr></th><th scope="col">Gas<span class="long"> used</span></th><th scope="col"><span class="long">Base fee</span><span class="short">Fee</span> (gwei)</th></tr></thead>
-      <tbody id="blocks"><tr><td colspan="6" class="sub" style="text-align:left">No block yet.</td></tr></tbody>
-    </table></div>
-  </section>
-
-  <section class="card" aria-labelledby="h-serves">
-    <h2 id="h-serves">What this endpoint serves</h2>
-    <p style="margin:0">Balances, contract calls, gas estimates and sending transactions at recent blocks, and blocks, receipts and logs for <span id="logsWin">a recent window of blocks</span>. It keeps no full copy of the chain's state: each value comes from PulseChain peers and is served only after it has been checked against a state root named by your consensus client.</p>
-    <p class="note">No archive history, no traces. Requests outside the window are refused with an error instead of being answered from an unchecked source.</p>
-  </section>
+<div class="details">
+  <details class="panel">
+    <summary>Readiness checks</summary>
+    <div class="detail"><ul id="checks" class="checks"><li>Waiting for status.</li></ul></div>
+  </details>
+  <details class="panel">
+    <summary>Connect a wallet</summary>
+    <div class="detail">
+      <div class="row"><code id="rpcUrl"></code><button id="copy" type="button">Copy endpoint</button></div>
+      <dl class="pairs">
+        <dt>Network name</dt><dd id="networkName">–</dd>
+        <dt>Chain ID</dt><dd id="chainId">–</dd>
+        <dt>Currency symbol</dt><dd id="currencySymbol">–</dd>
+      </dl>
+      <div class="row"><button id="addChain" type="button" disabled>Add to browser wallet</button><span id="walletMsg" class="hint" role="status"></span></div>
+      <p id="hostNote" class="hint" hidden>This address works from this computer only. From another device, use this computer's network address and make sure the service listens on it.</p>
+      <pre><code id="curl"></code></pre>
+      <div class="row"><button id="copyCurl" type="button">Copy command</button><span id="copyNote" class="hint" role="status"></span></div>
+    </div>
+  </details>
+  <details class="panel">
+    <summary>Chain, requests and storage</summary>
+    <div class="detail">
+      <dl class="pairs">
+        <dt>Network head</dt><dd id="netHead">–</dd>
+        <dt>Finalized</dt><dd id="finalized">–</dd>
+        <dt>Base fee</dt><dd id="baseFee">–</dd>
+        <dt>Gas price</dt><dd id="gasPrice">–</dd>
+        <dt>Consensus client</dt><dd id="cl">–</dd>
+        <dt>Head slot</dt><dd id="slot">–</dd>
+        <dt>State check</dt><dd id="probe">–</dd>
+        <dt>Requests served</dt><dd id="requests">–</dd>
+        <dt>Average time</dt><dd id="latency">–</dd>
+        <dt>Uptime</dt><dd id="uptime">–</dd>
+      </dl>
+      <div><span class="hint">Disk in use</span><div class="meter" aria-hidden="true"><i id="diskBar"></i></div><div id="disk">–</div></div>
+      <div><span class="hint">Gas used, recent blocks</span><div id="spark" class="spark" role="img" aria-label="No blocks yet"></div></div>
+    </div>
+  </details>
+  <details class="panel">
+    <summary>Recent blocks</summary>
+    <div class="detail">
+      <div class="scroll" tabindex="0" role="region" aria-label="Recent blocks table">
+        <table>
+          <thead><tr><th scope="col">Block</th><th scope="col">Hash</th><th scope="col">Age</th><th scope="col">Transactions</th><th scope="col">Gas used</th><th scope="col">Base fee (gwei)</th></tr></thead>
+          <tbody id="blocks"><tr><td colspan="6">No blocks yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </details>
+  <details class="panel">
+    <summary>What this endpoint serves</summary>
+    <div class="detail">Balances, contract calls, gas estimates and transaction submission at recent blocks, plus blocks, receipts and logs for <span id="logsWin">a recent window of blocks</span>. State reads are checked against a root named by the consensus client. Requests outside the window receive a refusal.</div>
+  </details>
 </div>
 
-<footer><span id="stale" class="bad" hidden>Status is not updating. Check that LitePulse is running, then reload. </span>LitePulse is open source under the Apache-2.0 licence. This page is served by your own node and loads nothing from elsewhere.</footer>
+<footer>LitePulse is open source under the Apache-2.0 licence.</footer>
+</div>
 </main>
-
 <script>
+
 "use strict";
 // Poll period: upstream's dashboard asks every 3 s (pulselite/internal/status/dashboard.html); blocks arrive about every 10 s.
 const POLL_MS = 3000;
@@ -208,61 +227,102 @@ function meter(id, used, cap) {
 }
 function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
 
-// The head's age is counted on between polls once a second, because it is shown in whole seconds.
+// The head age is displayed in whole seconds, including between status samples.
 const AGE_TICK_MS = 1000;
-// How long a button says "Copied" before its own label returns: time to read one word.
+// How long a button says "Copied" before its label returns, enough to read one word.
 const COPY_NOTE_MS = 2000;
-let headSeen = null, seenBlocks = null;
-function showHeadAge() {
-  set("headAge", headSeen ? age(headSeen.age + (performance.now() - headSeen.at) / 1000) + " old" : " ");
+const CHECK_NAMES = {
+  consensus: "Consensus sync", head: "Linked chain head", peers: "Peers serving state", state: "Verified reads",
+};
+const count = v => Number.isSafeInteger(v) && v >= 0;
+let headSeen = null;
+let walletChainId = null;
+let paused = false;
+
+function setReadiness(tone, state, blockers, action) {
+  $("readiness").dataset.tone = tone;
+  $("serviceState").className = tone;
+  set("serviceState", state);
+  set("blockers", blockers);
+  set("nextAction", action);
 }
-
+function showHead() {
+  if (!headSeen) { set("headAge", "Unavailable"); return; }
+  const h = headSeen;
+  const ageText = h.age === null ? "Age unavailable" : age(h.age + (performance.now() - h.at) / 1000) + " old";
+  set("headAge", "#" + int(h.number) + " · " + ageText + (h.lag > 0 ? " · " + int(h.lag) + " behind" : ""));
+}
+function peerCounts(p, consensus) {
+  const execution = count(p.eth) ? int(p.eth) + " execution" : "Execution unavailable";
+  const snap = count(p.snap) ? " (" + int(p.snap) + " SNAP)" : count(p.eth) ? " (SNAP unavailable)" : "";
+  return execution + snap + " · " + (count(consensus.peers) ? int(consensus.peers) + " consensus" : "Consensus unavailable");
+}
+function heldRange(from, through, held) {
+  if (held === 0) return "None held";
+  if (!count(held) || !count(from) || !count(through) || from > through || held > through - from + 1) return "Unavailable";
+  return "#" + int(from) + (from === through ? "" : "–#" + int(through)) +
+    " · " + int(held) + " held" + (held < through - from + 1 ? " (gaps)" : "");
+}
+function traceDrops(trace) {
+  if (trace === undefined) return "Tracing off";
+  return count(trace?.dropped) ? int(trace.dropped) + " dropped since start" : "Unavailable";
+}
 function render(s) {
-  const state = s.ready ? "good" : s.state === "syncing" ? "wait" : "bad";
-  $("pill").className = "pill " + state;
-  $("readyCard").dataset.state = state;
-  set("pill", s.ready ? "Ready" : s.state === "syncing" ? "Syncing" : "Not ready");
-  set("summary", s.summary || "");
-  set("nextAction", s.nextAction || "Check litepulse service status.");
-  set("version", [s.version ? "version " + s.version : "", s.mode ? s.mode + " mode" : ""].filter(Boolean).join(" · "));
-  set("uptime", num(s.uptimeSec) ? "up " + age(s.uptimeSec) : "");
-  if (num(s.chainId)) set("chainId", String(s.chainId));
-  if (typeof s.networkName === "string") set("networkName", s.networkName);
-  if (typeof s.currencySymbol === "string") set("currencySymbol", s.currencySymbol);
+  const checks = Array.isArray(s.checks) ? s.checks : [];
+  const blockers = checks.filter(c => !c.ok).map(c =>
+    (c.state === "fail" ? "Failed: " : "Waiting: ") + (CHECK_NAMES[c.id] || c.label || "Readiness check"));
+  const syncing = s.state === "syncing";
+  setReadiness(s.ready ? "good" : syncing ? "wait" : "bad",
+    s.ready ? "Serving verified state" : syncing ? "Waiting for verified state" : "Verified state not ready",
+    s.ready ? "None" : blockers.join(" · ") || s.summary || "Readiness checks unavailable",
+    s.nextAction || "Check litepulse service status.");
+  set("version", [s.networkName, s.version ? "v" + s.version : ""].filter(Boolean).join(" · "));
+  set("uptime", age(s.uptimeSec));
+  walletChainId = count(s.chainId) ? s.chainId : null;
+  const walletReady = walletChainId !== null && typeof s.networkName === "string" && typeof s.currencySymbol === "string";
+  $("addChain").disabled = !walletReady;
+  set("chainId", walletChainId === null ? "–" : String(walletChainId));
+  set("networkName", typeof s.networkName === "string" ? s.networkName : "–");
+  set("currencySymbol", typeof s.currencySymbol === "string" ? s.currencySymbol : "–");
 
-  const checks = $("checks"); checks.replaceChildren();
-  for (const c of Array.isArray(s.checks) ? s.checks : []) {
-    const kind = c.ok ? "good" : c.state === "fail" ? "bad" : "wait";
+  const checkList = $("checks");
+  checkList.replaceChildren();
+  for (const c of checks) {
     const li = document.createElement("li");
-    const mark = document.createElement("span"); mark.className = "mark " + kind;
-    mark.textContent = kind === "good" ? "✓" : kind === "bad" ? "✕" : "…";
-    mark.setAttribute("aria-label", kind === "good" ? "passing" : kind === "bad" ? "failing" : "pending");
-    const label = document.createElement("span"); label.textContent = c.label || c.id || "";
-    const detail = document.createElement("span"); detail.className = "detail"; detail.textContent = c.detail || "";
-    li.append(mark, label, detail); checks.append(li);
+    const mark = document.createElement("strong");
+    mark.className = c.ok ? "good" : c.state === "fail" ? "bad" : "wait";
+    mark.textContent = c.ok ? "Passed" : c.state === "fail" ? "Failed" : "Waiting";
+    const label = document.createElement("span");
+    label.textContent = " · " + (c.label || c.id || "Readiness check");
+    const detail = document.createElement("p");
+    detail.className = "hint"; detail.textContent = c.detail || "";
+    li.append(mark, label, detail); checkList.append(li);
+  }
+  if (!checks.length) {
+    const item = document.createElement("li");
+    item.textContent = "No checks reported."; checkList.append(item);
   }
 
   const h = s.head || {};
-  set("head", num(h.number) ? "#" + int(h.number) : "–");
-  headSeen = num(h.ageSec) ? { age: h.ageSec, at: performance.now() } : null;
-  showHeadAge();
-  const lag = num(s.networkHead) && num(h.number) ? s.networkHead - h.number : null;
-  set("netHead", num(s.networkHead) ? "#" + int(s.networkHead) + (lag > 0 ? " (" + int(lag) + " ahead)" : "") : "–");
-  set("finalized", num(s.finalized) ? "#" + int(s.finalized) : "–");
+  const lag = count(s.networkHead) && count(h.number) ? Math.max(0, s.networkHead - h.number) : 0;
+  headSeen = count(h.number) ? {number: h.number, age: num(h.ageSec) && h.ageSec >= 0 ? h.ageSec : null,
+    lag, at: performance.now()} : null;
+  showHead();
+  set("netHead", count(s.networkHead) && s.networkHead > 0 ? "#" + int(s.networkHead) : "–");
+  set("finalized", count(s.finalized) ? "#" + int(s.finalized) : "–");
   const gas = s.gas || {};
   set("baseFee", fee(num(gas.baseFeeGwei) ? gas.baseFeeGwei : h.baseFeeGwei));
   set("gasPrice", fee(gas.gasPriceGwei));
 
-  const p = s.p2p || {};
-  set("peers", num(p.snap) ? int(p.snap) : "–");
-  set("peersSub", num(p.snap) ? "peers offering state" + (num(p.eth) ? ", " + int(p.eth) + " connected" : "") : " ");
-  $("peerBar").style.width = num(p.snap) && num(p.eth) && p.eth > 0 ? (Math.min(1, p.snap / p.eth) * 100).toFixed(0) + "%" : "0";
   const c = s.consensus || {};
-  set("cl", c.reachable === false ? "unreachable" : c.isSyncing ? "syncing" : c.reachable ? (c.isOptimistic ? "following (optimistic)" : "following") : "–");
+  set("peers", peerCounts(s.p2p || {}, c));
+  set("cl", c.reachable === false ? "Unreachable" : c.isSyncing ? "Syncing" :
+    c.reachable ? (c.isOptimistic ? "Following (optimistic)" : "Following") : "–");
   $("cl").className = c.reachable === false ? "bad" : c.isSyncing ? "wait" : "";
-  set("slot", int(c.headSlot)); set("clPeers", int(c.peers));
+  set("slot", int(c.headSlot));
   const probe = s.stateProbe || {};
-  set("probe", probe.ok === true ? (num(probe.latencyMs) ? Math.round(probe.latencyMs) + " ms" : "passing") : probe.ok === false ? "failing" : "–");
+  set("probe", probe.ok === true ? (num(probe.latencyMs) ? "Passed · " + Math.round(probe.latencyMs) + " ms" : "Passed") :
+    probe.ok === false ? "Failed" : "–");
   $("probe").className = probe.ok === false ? "bad" : "";
 
   const rpc = s.rpc || {};
@@ -272,73 +332,115 @@ function render(s) {
   set("disk", meter("diskBar", disk.total, disk.limit));
 
   const rows = Array.isArray(s.recentBlocks) ? s.recentBlocks : [];
-  if (rows.length) {
-    const body = $("blocks"); body.replaceChildren();
-    const spark = $("spark"), shares = []; spark.replaceChildren();
-    for (const b of rows) {
-      const tr = document.createElement("tr");
-      if (seenBlocks && typeof b.hash === "string" && !seenBlocks.has(b.hash)) tr.className = "new";
-      const used = num(b.gasUsed) && num(b.gasLimit) && b.gasLimit > 0 ? b.gasUsed / b.gasLimit : null;
-      const gasCell = cell(used === null ? "–" : Math.round(used * 100) + "%");
-      if (used !== null) { const m = document.createElement("span"); m.className = "meter"; const i = document.createElement("i"); i.style.width = (used * 100).toFixed(0) + "%"; m.append(i); gasCell.append(m); }
-      const hash = typeof b.hash === "string" ? b.hash.slice(0, 10) + "…" + b.hash.slice(-6) : "";
-      const hashCell = cell(hash, "hash"); if (typeof b.hash === "string") hashCell.title = b.hash;
-      tr.append(cell(num(b.number) ? "#" + int(b.number) : "–"), hashCell, cell(age(b.ageSec)),
-        cell(num(b.txs) && b.txs >= 0 ? int(b.txs) : "–"), gasCell, cell(fee(b.baseFeeGwei, true)));
-      body.append(tr);
-      if (used !== null) {
-        // Rows arrive newest first; the strip reads oldest to newest, left to right.
-        const bar = document.createElement("i"), share = Math.round(used * 100) + "%";
-        bar.style.height = share; bar.title = (num(b.number) ? "#" + int(b.number) + ": " : "") + share;
-        spark.prepend(bar); shares.unshift(share);
-      }
+  const body = $("blocks"), spark = $("spark"), shares = [];
+  body.replaceChildren(); spark.replaceChildren();
+  for (const b of rows) {
+    const tr = document.createElement("tr");
+    const used = num(b.gasUsed) && num(b.gasLimit) && b.gasLimit > 0 ? b.gasUsed / b.gasLimit : null;
+    const gasCell = cell(used === null ? "–" : Math.round(used * 100) + "%");
+    const hash = typeof b.hash === "string" ? b.hash.slice(0, 10) + "…" + b.hash.slice(-6) : "–";
+    const hashCell = cell(hash, "hash"); if (typeof b.hash === "string") hashCell.title = b.hash;
+    tr.append(cell(count(b.number) ? "#" + int(b.number) : "–"), hashCell, cell(age(b.ageSec)),
+      cell(count(b.txs) ? int(b.txs) : "–"), gasCell, cell(fee(b.baseFeeGwei, true)));
+    body.append(tr);
+    if (used !== null) {
+      // Rows arrive newest first. The strip reads oldest to newest.
+      const bar = document.createElement("i"), share = Math.round(used * 100) + "%";
+      bar.style.height = share; bar.title = (count(b.number) ? "#" + int(b.number) + ": " : "") + share;
+      spark.prepend(bar); shares.unshift(share);
     }
-    seenBlocks = new Set(rows.map(b => b.hash).filter(hash => typeof hash === "string"));
-    spark.setAttribute("aria-label", shares.length ? "Gas used in the last " + shares.length + " blocks, oldest first: " + shares.join(", ") : "No block yet");
   }
-  const w = s.window || {};
-  if (num(h.number) && num(w.logsFrom) && h.number >= w.logsFrom) set("logsWin", "the latest " + int(h.number - w.logsFrom + 1) + " blocks");
+  if (!rows.length) {
+    const tr = document.createElement("tr"), message = cell("No blocks yet.");
+    message.colSpan = body.parentElement.tHead.rows[0].cells.length;
+    tr.append(message); body.append(tr);
+  }
+  spark.setAttribute("aria-label", shares.length ? "Gas used, oldest first: " + shares.join(", ") : "No blocks yet");
+
+  const w = s.window || {}, coverage = s.historyCoverage || {};
+  set("bodiesRange", heldRange(w.bodiesFrom, w.bodiesThrough, coverage.canonicalBodies));
+  set("receiptsRange", heldRange(w.receiptsFrom, w.receiptsThrough, coverage.canonicalReceipts));
+  set("traceDrops", traceDrops(s.requestTrace));
+  set("logsWin", count(h.number) && count(w.logsFrom) && h.number >= w.logsFrom
+    ? "the latest " + int(h.number - w.logsFrom + 1) + " blocks" : "a recent window of blocks");
 }
 
-let misses = 0;
+let misses = 0, lastSample = false, activePoll = null;
+function updateNote(text) {
+  set("refreshState", text);
+  $("refreshState").hidden = !text;
+}
 async function tick() {
+  if (paused || activePoll) return;
+  const poll = new AbortController();
+  activePoll = poll;
+  // One response per poll period. A hung request counts as a missed sample.
+  const timeout = setTimeout(() => poll.abort(), POLL_MS);
   try {
-    const answer = await fetch("api/status", { cache: "no-store" });
+    const answer = await fetch("api/status", { cache: "no-store", signal: poll.signal });
     if (!answer.ok && answer.status !== 503) throw new Error("status " + answer.status);
-    render(await answer.json());
-    misses = 0; $("stale").hidden = true;
+    const sample = await answer.json();
+    if (paused || activePoll !== poll) return;
+    render(sample);
+    lastSample = true;
+    misses = 0; updateNote("");
   } catch (error) {
+    if (paused || activePoll !== poll) return;
     if (++misses >= STALE_AFTER_MISSES) {
-      $("stale").hidden = false;
-      set("nextAction", "Check litepulse service status, then reload this page.");
-      $("pill").className = "pill bad"; set("pill", "No answer");
+      setReadiness("bad", "Live status unavailable", "Status requests failed",
+        "Check litepulse service status. This page will keep trying.");
+      updateNote(lastSample ? "Observations are from the last status sample." : "");
+    } else {
+      updateNote(lastSample ? "Retrying status. Observations are from the last sample." : "Retrying status.");
     }
+  } finally {
+    clearTimeout(timeout);
+    if (activePoll === poll) activePoll = null;
   }
 }
+$("pause").addEventListener("click", () => {
+  paused = !paused;
+  $("pause").setAttribute("aria-pressed", String(paused));
+  if (paused) {
+    activePoll?.abort(); activePoll = null;
+    updateNote(lastSample ? "Updates paused. Showing the last sample." : "Updates paused.");
+  } else {
+    updateNote("Resuming status updates.");
+    tick();
+  }
+});
 
 const rpcUrl = location.origin + location.pathname.replace(/[^/]*$/, "");
 set("rpcUrl", rpcUrl);
 set("curl", "curl -s " + rpcUrl + " -H 'content-type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}'");
 $("hostNote").hidden = !/^(localhost|127\.|\[::1\])/.test(location.host);
-function copier(id, text) {
+function copier(id, text, confirmation) {
   const label = $(id).textContent;
   $(id).addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(text); set(id, "Copied"); } catch (error) { set(id, "Select and copy"); }
+    try {
+      await navigator.clipboard.writeText(text);
+      set(id, "Copied"); set("copyNote", confirmation);
+    } catch (error) {
+      set("copyNote", "Select and copy the text above.");
+    }
     setTimeout(() => set(id, label), COPY_NOTE_MS);
   });
 }
-copier("copy", rpcUrl);
-copier("copyCurl", $("curl").textContent);
+copier("copy", rpcUrl, "Endpoint copied.");
+copier("copyCurl", $("curl").textContent, "Command copied.");
 $("addChain").addEventListener("click", async () => {
   if (!window.ethereum || !window.ethereum.request) { set("walletMsg", "No browser wallet found. Enter the values above in your wallet by hand."); return; }
   try {
     await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
-      chainId: "0x" + Number($("chainId").textContent).toString(16), chainName: $("networkName").textContent + " (LitePulse)",
+      chainId: "0x" + walletChainId.toString(16), chainName: $("networkName").textContent + " (LitePulse)",
       nativeCurrency: { name: "Pulse", symbol: $("currencySymbol").textContent, decimals: 18 }, rpcUrls: [rpcUrl] }] });
     set("walletMsg", "Sent to your wallet.");
   } catch (error) { set("walletMsg", "The wallet declined: " + (error && error.message ? error.message : "no reason given")); }
 });
-tick(); setInterval(tick, POLL_MS); setInterval(showHeadAge, AGE_TICK_MS);
+$("dashboard").hidden = false;
+$("pause").hidden = false;
+tick(); setInterval(tick, POLL_MS);
+setInterval(() => { if (!paused && headSeen) showHead(); }, AGE_TICK_MS);
 </script>
 </body>
 </html>

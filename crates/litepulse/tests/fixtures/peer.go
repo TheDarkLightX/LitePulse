@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -161,6 +162,7 @@ func runSnap(modeFile string, key common.Hash, account types.StateAccount, leaf 
 			// The Rust client has already sent its request. Reading again
 			// holds the response until it retires and closes the connection.
 			next, err := stream.ReadMsg()
+			fmt.Fprintln(os.Stderr, "fixture released the stalled SNAP stream")
 			if err == nil {
 				_ = next.Discard()
 			}
@@ -193,6 +195,7 @@ func runSnap(modeFile string, key common.Hash, account types.StateAccount, leaf 
 
 func main() {
 	modeFile := flag.String("mode-file", "", "path containing good, bad, stall or hold DURATION")
+	shadowModeFile := flag.String("shadow-mode-file", "", "mode for the second connection in a shadow measurement")
 	port := flag.Int("port", 0, "loopback port, zero allocates an ephemeral port")
 	timestamp := flag.Uint64("timestamp", 0, "fixed fixture head time in Unix seconds")
 	blocks := flag.Int("blocks", 1, "heads to serve, each a child of the one before it, with the same state")
@@ -235,8 +238,14 @@ func main() {
 		next.ParentHash = previous.Hash()
 		heads = append(heads, next)
 	}
+	maxPeers := 1
+	if *shadowModeFile != "" {
+		// One normal connection and one isolated shadow in this fixture.
+		maxPeers++
+	}
+	var snapSessions atomic.Uint64
 	server := &p2p.Server{Config: p2p.Config{
-		PrivateKey: key, MaxPeers: 1, NoDiscovery: true, NoDial: true,
+		PrivateKey: key, MaxPeers: maxPeers, NoDiscovery: true, NoDial: true,
 		ListenAddr: fmt.Sprintf("127.0.0.1:%d", *port),
 		Name:       "LitePulse loopback fixture",
 		Protocols: []p2p.Protocol{
@@ -244,7 +253,11 @@ func main() {
 				return runEth(append([]*types.Header{parent}, heads...), *transactions, stream)
 			}},
 			{Name: "snap", Version: 1, Length: 8, Run: func(_ *p2p.Peer, stream p2p.MsgReadWriter) error {
-				return runSnap(*modeFile, accountKey, account, leaf, stream)
+				mode := *modeFile
+				if *shadowModeFile != "" && snapSessions.Add(1) > 1 {
+					mode = *shadowModeFile
+				}
+				return runSnap(mode, accountKey, account, leaf, stream)
 			}},
 		},
 	}}

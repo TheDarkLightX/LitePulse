@@ -100,6 +100,65 @@ RECORD = {
 }
 
 
+DIRECT_ACCOUNT_METHODS = frozenset(("eth_getBalance", "eth_getTransactionCount"))
+SHADOW = {
+    "kind": choice("shadow"), "schema": RECORD["schema"], "request_id": uint,
+    "pin_hash": digest, "peer": digest, "started_ns": uint, "finished_ns": uint,
+    "duration_ns": uint, "deadline_ns": uint, "wire_started_ns": optional(uint),
+    "wire_deadline_ns": optional(uint), "warm": lambda value: type(value) is bool,
+    "checks_freshness": lambda value: type(value) is bool,
+    "outcome": choice("accepted", "empty", "missing_reply", "invalid", "timeout", "gone",
+                      "wire_error", "deadline", "no_snap"),
+    "result_hash": optional(digest),
+}
+
+
+def validate_shadow(shadow, parent):
+    object_fields(shadow, SHADOW)
+    require(parent["method"] in DIRECT_ACCOUNT_METHODS, "shadow parent is not a direct account read")
+    require(parent["cache_verdict"] == "miss", "shadow parent is not a cache miss")
+    pins = {event["hash"] for event in parent["events"] if event["kind"] == "pin"}
+    require(pins == {shadow["pin_hash"]}, "shadow pin does not match parent")
+    require(shadow["started_ns"] >= parent["completed_ns"], "shadow preceded parent completion")
+    require(shadow["started_ns"] < shadow["deadline_ns"], "shadow started at or after its deadline")
+    require(shadow["finished_ns"] - shadow["started_ns"] == shadow["duration_ns"],
+            "invalid shadow duration")
+    accepted = shadow["outcome"] == "accepted"
+    require(accepted == (shadow["result_hash"] is not None), "invalid shadow result fingerprint")
+    require(shadow["finished_ns"] <= shadow["deadline_ns"] or shadow["outcome"] == "deadline",
+            "shadow finished after its deadline")
+    start, until = shadow["wire_started_ns"], shadow["wire_deadline_ns"]
+    require((start is None) == (until is None), "incomplete shadow wire budget")
+    require(start is not None or not accepted, "shadow verified without an exchange")
+    if start is not None:
+        require(shadow["started_ns"] <= start <= shadow["finished_ns"]
+                and start < until <= shadow["deadline_ns"], "invalid shadow wire interval")
+
+    events = iter(parent["events"])
+    exchange = next((event for event in events
+                     if event["kind"] == "exchange_start" and event["operation"] == "snap"), None)
+    require(exchange is not None and exchange["messages"] == 1, "missing parent account exchange")
+    require(shadow["deadline_ns"] <= exchange["deadline_ns"], "shadow exceeds parent exchange budget")
+    for event in events:
+        require(event["kind"] != "exchange_end", "no offered parent scan")
+        if event["kind"] == "scan" and event["decision"] == "ranked" and event["eligible"]:
+            roster = list(validate_roster(events, event))
+            require(len(roster) >= 2 and roster[1] == shadow["peer"], "shadow peer was not rank 1")
+            if start is not None:
+                require(until - start <= event["reply_ns"], "shadow exceeds parent protocol budget")
+            require(any(step["kind"] == "attempt" and step["peer"] == roster[0]
+                        for step in first_scan_tail(events)), "parent skipped rank 0")
+            return
+    raise ValueError("no offered parent scan")
+
+
+def first_scan_tail(events):
+    for event in events:
+        if event["kind"] in ("scan", "exchange_end"):
+            break
+        yield event
+
+
 def next_item(events, expected):
     event = next(events, None)
     require(event is not None and event["kind"] == expected, f"missing {expected}")
@@ -228,18 +287,33 @@ def unique_object(pairs):
     return value
 
 
-def records(path):
-    request_ids = set()
+def read_trace(path):
+    parents = {}
+    shadows = {}
     with Path(path).open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             try:
                 require(line.endswith("\n"), "partial line")
-                record = validate(json.loads(line, object_pairs_hook=unique_object))
-                require(record["request_id"] not in request_ids, "duplicate request ID")
-                request_ids.add(record["request_id"])
+                record = json.loads(line, object_pairs_hook=unique_object)
+                if isinstance(record, dict) and record.get("kind") == "shadow":
+                    object_fields(record, SHADOW)
+                    request_id = record["request_id"]
+                    require(request_id in parents, "shadow has no preceding parent")
+                    require(request_id not in shadows, "duplicate shadow")
+                    validate_shadow(record, parents[request_id])
+                    shadows[request_id] = record
+                else:
+                    validate(record)
+                    request_id = record["request_id"]
+                    require(request_id not in parents, "duplicate request ID")
+                    parents[request_id] = record
             except ValueError as error:
                 raise ValueError(f"line {line_number}: {error}") from None
-            yield record
+    return list(parents.values()), shadows
+
+
+def records(path):
+    return iter(read_trace(path)[0])
 
 
 def check_conformance(directory, trace):
@@ -271,14 +345,13 @@ def main():
     parser.add_argument("--conformance", type=Path, help="require traces for candidate HTTP 200 driver replies")
     args = parser.parse_args()
     try:
-        trace = records(args.path)
-        if args.conformance is None:
-            count = sum(1 for _ in trace)
-        else:
-            retained = list(trace)
-            count = len(retained)
-            replies = check_conformance(args.conformance, retained)
+        trace, shadows = read_trace(args.path)
+        count = len(trace)
+        if args.conformance is not None:
+            replies = check_conformance(args.conformance, trace)
             print(f"{replies} candidate replies joined by RPC ID")
+        if shadows:
+            print(f"{len(shadows)} shadow attempts joined by request ID and pin")
         require(not args.require_records or count > 0, "trace has no records")
     except (OSError, ValueError) as error:
         print(f"request trace: {error}", file=sys.stderr)

@@ -16,6 +16,7 @@ use std::{
     time::Instant,
 };
 
+use crate::peers::shadow;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
@@ -24,13 +25,14 @@ use sha2::{Digest as _, Sha256};
 pub(crate) const EVENT_BYTES: usize = crate::serve::BODY_LIMIT;
 
 thread_local! {
-    static ACTIVE: RefCell<Option<Record>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Box<Record>>> = const { RefCell::new(None) };
 }
 
 pub struct RequestTrace {
     origin: Instant,
     next_id: AtomicU64,
-    sender: SyncSender<Record>,
+    sender: SyncSender<Line>,
+    shadow: Option<shadow::Worker>,
     dropped: Arc<AtomicU64>,
     done: std::sync::Mutex<Receiver<()>>,
 }
@@ -61,9 +63,21 @@ impl RequestTrace {
             origin: Instant::now(),
             next_id: AtomicU64::new(0),
             sender,
+            shadow: None,
             dropped,
             done: std::sync::Mutex::new(completion),
         }
+    }
+
+    pub fn with_shadow(mut self) -> std::io::Result<Self> {
+        let sender = self.sender.clone();
+        let dropped = Arc::clone(&self.dropped);
+        self.shadow = Some(shadow::Worker::start(move |record| {
+            if sender.try_send(Line::Shadow(record)).is_err() {
+                dropped.fetch_add(1, Relaxed);
+            }
+        })?);
+        Ok(self)
     }
 
     pub fn dropped(&self) -> u64 {
@@ -71,6 +85,9 @@ impl RequestTrace {
     }
 
     pub fn finish(self, deadline: Instant) {
+        if let Some(shadow) = self.shadow {
+            shadow.finish(deadline);
+        }
         drop(self.sender);
         if let Ok(done) = self.done.into_inner() {
             let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -88,7 +105,7 @@ impl RequestTrace {
             sink: self,
             id,
             params,
-            record: Some(Record {
+            record: Some(Box::new(Record {
                 schema: 1,
                 request_id: self.next_id.fetch_add(1, Relaxed),
                 rpc_id_hash: None,
@@ -102,14 +119,18 @@ impl RequestTrace {
                 lost: false,
                 cache_verdict: "not_checked",
                 outcome: Outcome::Notification,
-            }),
+                shadow_scan: self.shadow.is_some()
+                    && matches!(method_name, "eth_getBalance" | "eth_getTransactionCount"),
+                shadow_target: None,
+                shadow_account: None,
+            })),
         }
     }
 }
 
 fn write_records(
     mut file: Option<File>,
-    records: Receiver<Record>,
+    records: Receiver<Line>,
     dropped: &AtomicU64,
     limit: Option<NonZeroU64>,
 ) {
@@ -145,7 +166,7 @@ pub(crate) struct Pending<'a> {
     sink: &'a RequestTrace,
     id: Option<&'a str>,
     params: Option<&'a str>,
-    record: Option<Record>,
+    record: Option<Box<Record>>,
 }
 
 impl Pending<'_> {
@@ -193,8 +214,87 @@ impl Pending<'_> {
             (false, true) => "miss",
             (false, false) => "not_checked",
         };
-        if self.sink.sender.try_send(record).is_err() {
+        let job = match (record.shadow_target.take(), record.shadow_account.take()) {
+            (Some(target), Some(read)) => Some(shadow::Job {
+                request_id: record.request_id,
+                origin: record.origin,
+                read,
+                target,
+            }),
+            _ => None,
+        };
+        if self.sink.sender.try_send(Line::Request(record)).is_err() {
             self.sink.dropped.fetch_add(1, Relaxed);
+        } else if let (Some(worker), Some(job)) = (&self.sink.shadow, job) {
+            worker.submit(job);
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Line {
+    Request(Box<Record>),
+    Shadow(ShadowRecord),
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShadowRecord {
+    kind: &'static str,
+    schema: u8,
+    request_id: u64,
+    #[serde(serialize_with = "hex_digest")]
+    pin_hash: [u8; 32],
+    #[serde(serialize_with = "hex_digest")]
+    peer: [u8; 32],
+    started_ns: u64,
+    finished_ns: u64,
+    duration_ns: u64,
+    deadline_ns: u64,
+    wire_started_ns: Option<u64>,
+    wire_deadline_ns: Option<u64>,
+    warm: bool,
+    checks_freshness: bool,
+    outcome: &'static str,
+    result_hash: Option<String>,
+}
+
+impl ShadowRecord {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one measured attempt and its trace identity"
+    )]
+    pub(crate) fn new(
+        request_id: u64,
+        pin_hash: [u8; 32],
+        peer: [u8; 32],
+        origin: Instant,
+        started: Instant,
+        finished: Instant,
+        deadline: Instant,
+        wire: Option<(Instant, Instant)>,
+        warm: bool,
+        checks_freshness: bool,
+        result: Result<String, &'static str>,
+    ) -> Self {
+        Self {
+            kind: "shadow",
+            schema: 1,
+            request_id,
+            pin_hash,
+            peer,
+            started_ns: ns(origin, started),
+            finished_ns: ns(origin, finished),
+            duration_ns: ns(started, finished),
+            deadline_ns: ns(origin, deadline),
+            wire_started_ns: wire.map(|(start, _)| ns(origin, start)),
+            wire_deadline_ns: wire.map(|(_, end)| ns(origin, end)),
+            warm,
+            checks_freshness,
+            outcome: result
+                .as_ref()
+                .map_or_else(|reason| *reason, |_| "accepted"),
+            result_hash: result.ok(),
         }
     }
 }
@@ -216,6 +316,12 @@ struct Record {
     origin: Instant,
     #[serde(skip)]
     lost: bool,
+    #[serde(skip)]
+    shadow_scan: bool,
+    #[serde(skip)]
+    shadow_target: Option<shadow::ProbeTarget>,
+    #[serde(skip)]
+    shadow_account: Option<shadow::AccountRead>,
 }
 
 #[derive(Serialize)]
@@ -376,6 +482,32 @@ pub(crate) fn event(build: impl FnOnce(Instant) -> Event) {
     });
 }
 
+pub(crate) fn take_shadow_scan() -> bool {
+    ACTIVE.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .is_some_and(|record| !record.lost && std::mem::take(&mut record.shadow_scan))
+    })
+}
+
+pub(crate) fn shadow_target(target: shadow::ProbeTarget) {
+    ACTIVE.with(|slot| {
+        if let Some(record) = slot.borrow_mut().as_mut() {
+            record.shadow_target = Some(target);
+        }
+    });
+}
+
+pub(crate) fn shadow_account(read: impl FnOnce() -> shadow::AccountRead) {
+    ACTIVE.with(|slot| {
+        if let Some(record) = slot.borrow_mut().as_mut()
+            && record.shadow_target.is_some()
+        {
+            record.shadow_account = Some(read());
+        }
+    });
+}
+
 pub(crate) fn pin(number: u64, hash: [u8; 32]) {
     event(|_| Event::Pin { number, hash });
 }
@@ -500,6 +632,7 @@ mod tests {
             origin: Instant::now(),
             next_id: AtomicU64::new(0),
             sender,
+            shadow: None,
             dropped: Arc::new(AtomicU64::new(0)),
             done: std::sync::Mutex::new(completion),
         };
@@ -510,7 +643,9 @@ mod tests {
         assert_eq!(encode(Some(&sink), body, dispatch).unwrap(), expected);
         assert_eq!(encode(Some(&sink), body, dispatch).unwrap(), expected);
         assert_eq!(sink.dropped(), 1);
-        assert_eq!(receiver.try_recv().unwrap().request_id, 0);
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Line::Request(record) if record.request_id == 0)
+        );
         assert!(receiver.try_recv().is_err());
     }
 
