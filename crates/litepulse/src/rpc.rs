@@ -1,5 +1,7 @@
 mod allocations;
 pub(crate) mod envelope;
+#[cfg(test)]
+mod request_path;
 
 use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
