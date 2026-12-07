@@ -4,13 +4,15 @@ import argparse
 from collections import defaultdict
 from dataclasses import dataclass
 import hashlib
+from http import HTTPStatus
+from http.client import IncompleteRead
 from itertools import islice
 import json
 from pathlib import Path
 import re
 import sys
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
@@ -23,6 +25,9 @@ from urllib.request import (
 VERSION = 1
 # Match the recent-block lookback used by upstream's fee suggestion.
 RECENT_BLOCKS = 20
+# A single transient read stopped an otherwise repeatable conformance sample.
+# One extra read per sample covers that fault without multiplying the cohort budget.
+SAMPLE_READ_RETRIES = 1
 # Allow one failed/unsupported quote probe per requested quote.
 QUOTE_ATTEMPTS_PER_REPLICATE = 2
 # One sampled block keeps fee history within the captured window.
@@ -199,8 +204,37 @@ class RPCError(ValueError):
     pass
 
 
+class TransientRPCError(RPCError):
+    pass
+
+
+def transient_rpc_error(error):
+    # The Go RPC service uses application error -32000 for no head and for a
+    # failed peer fetch. eth_getLogs can attach the block number to a receipt error.
+    return (isinstance(error, dict) and error.get("code") == -32000
+            and isinstance(error.get("message"), str) and re.fullmatch(
+                r"no head yet: waiting for the consensus client"
+                r"|(?:receipts for #[0-9]+: )?(?:no suitable p2p peers connected|context deadline exceeded)",
+                error["message"],
+            ) is not None)
+
+
+def transient_read(error):
+    if isinstance(error, HTTPError):
+        # The sampler uses its regular pacing. A server asking for its own
+        # retry delay can stop this sample without exceeding the cohort budget.
+        retry_after = error.headers is not None and error.headers.get("Retry-After") is not None
+        return not retry_after and error.code in (
+            HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.BAD_GATEWAY,
+            HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT,
+        )
+    if isinstance(error, URLError):
+        error = error.reason
+    return isinstance(error, (TimeoutError, ConnectionError, IncompleteRead, TransientRPCError))
+
+
 class Sampler:
-    def __init__(self, url, timeout_ms, pace_ms, *, loopback_only=True):
+    def __init__(self, url, timeout_ms, pace_ms, *, loopback_only=True, retry_transient_read=False):
         parsed = urlsplit(url)
         if loopback_only and (parsed.scheme != "http"
                 or parsed.hostname not in ("127.0.0.1", "::1", "localhost")
@@ -211,9 +245,20 @@ class Sampler:
         self.pace = pace_ms / 1000
         self.next_start = 0.0
         self.request_id = 0
+        self.read_retries = SAMPLE_READ_RETRIES if retry_transient_read else 0
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def call(self, method, params):
+        while True:
+            try:
+                return self._read(method, params)
+            except (OSError, IncompleteRead, TransientRPCError) as error:
+                if not self.read_retries or not transient_read(error):
+                    raise
+                self.read_retries -= 1
+                print(f"workload: retrying transient {method} read after sampler pacing", file=sys.stderr)
+
+    def _read(self, method, params):
         time.sleep(max(0.0, self.next_start - time.monotonic()))
         self.request_id += 1
         body = {"jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params}
@@ -231,7 +276,9 @@ class Sampler:
         if ("result" in raw) == ("error" in raw):
             raise RPCError(f"{method}: response must carry one result or error")
         if "error" in raw:
-            raise RPCError(f"{method}: {raw['error']}")
+            error = raw["error"]
+            error_type = TransientRPCError if transient_rpc_error(error) else RPCError
+            raise error_type(f"{method}: {error}")
         return raw["result"]
 
 
@@ -495,6 +542,8 @@ def main():
     sample_parser.add_argument("--replicates", type=positive, required=True)
     sample_parser.add_argument("--timeout-ms", type=positive, required=True)
     sample_parser.add_argument("--pace-ms", type=positive, required=True)
+    sample_parser.add_argument("--retry-transient-read", action="store_true",
+                               help="allow one paced retry for a transient sampling read")
     sample_parser.add_argument("--previous-workload", type=Path,
                                help="carry cold-key reservations from the previous cohort")
     sample_parser.add_argument("--out", type=Path, required=True)
@@ -507,7 +556,8 @@ def main():
         if args.command == "sample":
             reserved = (json.loads(args.previous_workload.read_text())["reservations"]
                         if args.previous_workload else None)
-            data = sample(Sampler(args.rpc, args.timeout_ms, args.pace_ms),
+            data = sample(Sampler(args.rpc, args.timeout_ms, args.pace_ms,
+                                  retry_transient_read=args.retry_transient_read),
                           args.seed, args.replicates, reserved)
         else:
             raw = args.snapshot.read_bytes()
@@ -515,7 +565,7 @@ def main():
         with args.out.open("x", encoding="utf-8") as output:
             json.dump(data, output, sort_keys=True, indent=2)
             output.write("\n")
-    except (KeyError, TypeError, ValueError, OSError) as error:
+    except (KeyError, TypeError, ValueError, OSError, IncompleteRead) as error:
         print(f"workload: {error}", file=sys.stderr)
         return 1
     if data.get("unavailable"):
