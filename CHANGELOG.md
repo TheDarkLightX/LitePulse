@@ -92,13 +92,16 @@
   workload; a workload with two eligible peers is needed to decide.
   [Traced runs](https://github.com/TheDarkLightX/LitePulse/actions/runs/47717351666) [held-out run](https://github.com/TheDarkLightX/LitePulse/actions/runs/47755580382)
   [paired run](https://github.com/TheDarkLightX/LitePulse/actions/runs/47873052176).
-- Keep the `adaptive` dial mode. Nine conformance runs (three modes, three
-  rounds, recovery measured) did not qualify a challenger under the
-  registered rule, because one fit run lost readiness before its recovery
-  step. In the held-out round, `signed` reached its first verified read
-  802.5 s sooner and recovered 0.7 s slower than `adaptive`; a second set of
-  nine runs is being measured.
-  [Held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885796303) [held-out signed](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885806610).
+- Keep the `adaptive` dial mode. Two independent sets of nine conformance
+  runs (three modes, three rounds, recovery measured) applied a rule
+  registered before the data. In the first set one fit run lost readiness
+  before its recovery step, so no challenger qualified. In the second set,
+  mean fit startup was 200.5 s for `adaptive`, 205.5 s for `signed` and
+  608.7 s for `fork`, against a run-to-run spread of 70.2 s, and neither
+  alternative qualified. Held-out rounds disagreed between the sets, which
+  is within the measured spread.
+  [First set, held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47885796303)
+  [second set, held-out adaptive](https://github.com/TheDarkLightX/LitePulse/actions/runs/47904783828).
 
 ## 0.1.0
 
