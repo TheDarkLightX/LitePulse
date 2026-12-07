@@ -113,6 +113,14 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_shows_the_next_action_beside_readiness() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        assert!(page.contains(r#"id="nextAction" aria-live="polite""#));
+        assert!(page.contains(r#"set("nextAction", s.nextAction"#));
+        assert!(page.contains(r#"s.state === "syncing""#));
+    }
+
+    #[test]
     fn the_dashboard_omits_unused_verification_counters() {
         let page = std::str::from_utf8(PAGE).unwrap();
         for unused in [

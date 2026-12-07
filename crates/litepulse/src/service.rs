@@ -30,7 +30,7 @@ use litepulse::{
 use litepulse_verify::network::Network;
 use serde_json::{Value, json};
 
-use crate::settings;
+use crate::{settings, startup};
 
 const LITEPULSE_UNIT: &str = "litepulse.service";
 const LIGHTHOUSE_UNIT: &str = "litepulse-lighthouse.service";
@@ -84,10 +84,12 @@ Usage: litepulse service COMMAND
 Commands:
   install --lighthouse FILE [--network NAME] [--listen IP:PORT]
           [--engine-port PORT] [--beacon-port PORT] [--p2p-port PORT] [--dry-run]
+          [--wait [SECONDS]]
       Install LitePulse and lighthouse-pulse as two services that start at boot
       (root) or at login (other users), restart on failure, and start now.
       Running it again upgrades in place and keeps the data; an upgrade
-      without --lighthouse keeps the installed lighthouse. --listen must be a
+      without --lighthouse keeps the installed lighthouse. With --wait, return
+      success after a verified balance read. --listen must be a
       loopback address. --dry-run prints both unit files and changes nothing.
   start | stop
       Start or stop both services.
@@ -308,10 +310,22 @@ impl Record {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let value: Value = serde_json::from_str(&text)?;
+        let invalid = || "service.json is invalid. Restore a valid install record from backup.";
+        let value: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
         Self::parse(&value)
             .map(Some)
-            .ok_or_else(|| format!("{} is not an install record", layout.record().display()).into())
+            .ok_or_else(|| invalid().into())
+    }
+
+    fn validate(&self, changing_network: bool) -> Result<(), startup::Problem> {
+        startup::Install {
+            rpc: self.listen,
+            engine: self.engine_port,
+            beacon: self.beacon_port,
+            p2p: self.p2p_port,
+            changing_network,
+        }
+        .validate()
     }
 
     /// lighthouse's network name and checkpoint server: the Compose stack's for
@@ -478,6 +492,7 @@ struct InstallOptions {
     lighthouse: Option<PathBuf>,
     record: Record,
     dry_run: bool,
+    wait: Option<WaitLimit>,
 }
 
 /// What an install does: the lighthouse program it installs and the choices
@@ -486,6 +501,7 @@ struct Plan {
     lighthouse: PathBuf,
     record: Record,
     dry_run: bool,
+    wait: Option<WaitLimit>,
     /// Whether an earlier install left its record: an upgrade, or an install
     /// after `uninstall`, which keeps the record.
     upgrade: bool,
@@ -511,6 +527,7 @@ fn plan(layout: &Layout, args: &[String]) -> Result<Plan, Box<dyn Error>> {
         lighthouse,
         record: options.record,
         dry_run: options.dry_run,
+        wait: options.wait,
         upgrade,
     })
 }
@@ -519,46 +536,56 @@ fn install_options(
     args: &[String],
     previous: Option<Record>,
 ) -> Result<InstallOptions, Box<dyn Error>> {
+    let saved_network = previous.as_ref().map(|record| record.network);
     let mut options = InstallOptions {
         lighthouse: None,
         record: previous.unwrap_or_default(),
         dry_run: false,
+        wait: None,
     };
-    let mut args = args.iter();
+    let mut args = args.iter().peekable();
     while let Some(name) = args.next() {
-        if name == "--dry-run" {
-            options.dry_run = true;
-            continue;
+        match name.as_str() {
+            "--dry-run" => {
+                options.dry_run = true;
+                continue;
+            }
+            "--wait" => {
+                let seconds = args.next_if(|value| !value.starts_with("--"));
+                options.wait = Some(WaitLimit::parse(seconds.map(String::as_str))?);
+                continue;
+            }
+            "--lighthouse" | "--network" | "--listen" | "--engine-port" | "--beacon-port"
+            | "--p2p-port" => (),
+            _ => {
+                return Err(format!(
+                    "{name} is not an install option. Run litepulse service --help."
+                )
+                .into());
+            }
         }
-        let value = args.next().ok_or(USAGE)?;
-        let port = || value.parse::<u16>().ok().filter(|port| *port != 0);
+        let value = args
+            .next()
+            .filter(|value| !value.is_empty() && !value.starts_with("--"))
+            .ok_or_else(|| format!("{name} needs a value. Run litepulse service --help."))?;
         match name.as_str() {
             "--lighthouse" => options.lighthouse = Some(value.into()),
             "--network" => {
                 options.record.network = Network::from_name(value)
-                    .ok_or("--network: expected pulsechain or pulsechain-testnet-v4")?;
+                    .ok_or("--network is unknown. Use pulsechain or pulsechain-testnet-v4.")?;
             }
-            "--listen" => options.record.listen = value.parse()?,
-            "--engine-port" => {
-                options.record.engine_port = port().ok_or("--engine-port: expected 1 to 65535")?
-            }
-            "--beacon-port" => {
-                options.record.beacon_port = port().ok_or("--beacon-port: expected 1 to 65535")?
-            }
-            "--p2p-port" => {
-                // QUIC takes the next port, so the last port number cannot be used.
-                options.record.p2p_port = port()
-                    .filter(|port| port.checked_add(1).is_some())
-                    .ok_or("--p2p-port: expected 1 to 65534")?;
-            }
-            _ => return Err(USAGE.into()),
+            "--listen" => options.record.listen = value.parse().map_err(|_| {
+                "--listen needs a numeric IP and port. Use a loopback IP and an unused wallet RPC port."
+            })?,
+            "--engine-port" => options.record.engine_port = crate::parse_flag(name, value)?,
+            "--beacon-port" => options.record.beacon_port = crate::parse_flag(name, value)?,
+            "--p2p-port" => options.record.p2p_port = crate::parse_flag(name, value)?,
+            _ => unreachable!("install flag was checked"),
         }
     }
-    if !options.record.listen.ip().is_loopback() {
-        return Err(
-            "--listen: the service listens on loopback only; see the README for remote use".into(),
-        );
-    }
+    options
+        .record
+        .validate(saved_network.is_some_and(|network| network != options.record.network))?;
     Ok(options)
 }
 
@@ -568,6 +595,7 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         lighthouse,
         mut record,
         dry_run,
+        wait,
         upgrade,
     } = plan(&layout, args)?;
     let units = [
@@ -594,9 +622,16 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     {
         return Err("perl is required by the lighthouse launcher and was not found".into());
     }
-    let version = Command::new(&lighthouse).arg("--version").output()?;
-    if !String::from_utf8_lossy(&version.stdout).contains(LIGHTHOUSE_PULSE) {
-        return Err(format!("{} is not lighthouse-pulse", lighthouse.display()).into());
+    let version = Command::new(&lighthouse).arg("--version").output().map_err(|error| {
+        format!("--lighthouse could not run ({error}). Use the executable from a lighthouse-pulse archive for this architecture.")
+    })?;
+    if !version.status.success()
+        || !String::from_utf8_lossy(&version.stdout).contains(LIGHTHOUSE_PULSE)
+    {
+        return Err(
+            "--lighthouse is not lighthouse-pulse. Use the executable from its portable archive."
+                .into(),
+        );
     }
     for name in UNITS {
         let path = layout.unit(name);
@@ -692,7 +727,14 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         params.wallet_name,
         params.chain_id,
     );
-    Ok(0)
+    if let Some(wait) = wait {
+        println!(
+            "Waiting for a verified answer. Ctrl-C ends the wait and leaves the services running."
+        );
+        poll_status(&layout, &record, Some(wait))
+    } else {
+        Ok(0)
+    }
 }
 
 /// Fails if a port the services need is taken: LitePulse's RPC, the Engine and
@@ -1053,7 +1095,7 @@ fn readiness(address: SocketAddr) -> Result<(bool, Vec<String>), String> {
     if ready != (answer.code == 200) {
         return Err(format!("HTTP {} disagrees with ready={ready}", answer.code));
     }
-    let waiting = value["checks"]
+    let mut waiting: Vec<_> = value["checks"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1067,6 +1109,9 @@ fn readiness(address: SocketAddr) -> Result<(bool, Vec<String>), String> {
             )
         })
         .collect();
+    if !ready && let Some(action) = value["nextAction"].as_str() {
+        waiting.push(action.to_owned());
+    }
     Ok((ready, waiting))
 }
 
@@ -1098,26 +1143,43 @@ fn balance(address: SocketAddr) -> Result<String, String> {
     Ok(format!("{quantity} wei at block {number} ({hash})"))
 }
 
-/// How long `status` polls: not at all, until good or failed, or at most
-/// this long.
-fn status_wait(args: &[String]) -> Result<Option<Option<Duration>>, Box<dyn Error>> {
+/// No deadline, or an elapsed-time budget for status polling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WaitLimit(Option<Duration>);
+
+impl WaitLimit {
+    fn parse(seconds: Option<&str>) -> Result<Self, Box<dyn Error>> {
+        seconds.map(|value| value.parse().map(Duration::from_secs)
+            .map_err(|_| "--wait needs a whole number of seconds. Omit the number to wait until a verified read."))
+            .transpose().map(Self).map_err(Into::into)
+    }
+}
+
+fn status_wait(args: &[String]) -> Result<Option<WaitLimit>, Box<dyn Error>> {
     match args {
         [] => Ok(None),
-        [flag] if flag == "--wait" => Ok(Some(None)),
-        [flag, seconds] if flag == "--wait" => {
-            Ok(Some(Some(Duration::from_secs(seconds.parse()?))))
-        }
-        _ => Err(USAGE.into()),
+        [flag] if flag == "--wait" => Ok(Some(WaitLimit(None))),
+        [flag, seconds] if flag == "--wait" => WaitLimit::parse(Some(seconds)).map(Some),
+        _ => Err("Unknown service status option. Use --wait with optional seconds.".into()),
     }
 }
 
 fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let wait = status_wait(args)?;
     let (layout, record) = readable()?;
+    record.validate(false)?;
+    poll_status(&layout, &record, wait)
+}
+
+fn poll_status(
+    layout: &Layout,
+    record: &Record,
+    wait: Option<WaitLimit>,
+) -> Result<i32, Box<dyn Error>> {
     let started = Instant::now();
     let mut last_waiting = String::new();
     loop {
-        let units = UNITS.map(|unit| (unit, unit_state(&layout, unit)));
+        let units = UNITS.map(|unit| (unit, unit_state(layout, unit)));
         let failed = units.iter().any(|(_, state)| state.active == "failed");
         let running = units.iter().all(|(_, state)| state.running());
         let beacon = Beacon::new(&record.beacon_url(), BEACON_BYTES)
@@ -1146,16 +1208,15 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
             _ => None,
         };
         let good = running && matches!(checked, Some(Ok(_)));
-        let in_time = match wait {
-            None => false,
-            Some(None) => true,
-            Some(Some(limit)) => started.elapsed() < limit,
-        };
+        let in_time = wait
+            .is_some_and(|WaitLimit(limit)| limit.is_none_or(|limit| started.elapsed() < limit));
         if !good && !failed && in_time {
             let waiting = match &ready {
                 Ok((_, waiting)) if !waiting.is_empty() => waiting.join("; "),
                 Ok(_) => "the balance check".to_owned(),
-                Err(error) => format!("LitePulse: {error}"),
+                Err(error) => {
+                    format!("LitePulse: {error}. Check the service with litepulse service logs.")
+                }
             };
             if waiting != last_waiting {
                 println!("waiting: {waiting}");
@@ -1184,7 +1245,9 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
         }
         match &checked {
             Some(Ok(line)) => println!("Verified balance of {PROBE_ADDRESS}: {line}"),
-            Some(Err(error)) => println!("Balance check failed: {error}"),
+            Some(Err(error)) => println!(
+                "Balance check failed: {error}. Retry with litepulse service status --wait."
+            ),
             None => (),
         }
         return Ok(if good { 0 } else { 1 });
@@ -1474,18 +1537,28 @@ mod tests {
         let again = plan(&layout, &args(&["--lighthouse", "/tmp/lh"])).unwrap();
         assert_eq!(again.lighthouse, PathBuf::from("/tmp/lh"));
         assert_eq!(again.record, chosen);
-        // An option still changes its own choice only.
-        let mainnet = plan(
+        let changed = plan(
             &layout,
-            &args(&["--lighthouse", "/tmp/lh", "--network", "pulsechain"]),
+            &args(&["--lighthouse", "/tmp/lh", "--beacon-port", "5054"]),
         )
         .unwrap();
         assert_eq!(
-            mainnet.record,
+            changed.record,
             Record {
-                network: Network::PulseChain,
+                beacon_port: 5054,
                 ..chosen
             }
+        );
+        let different_network = plan(
+            &layout,
+            &args(&["--lighthouse", "/tmp/lh", "--network", "pulsechain"]),
+        )
+        .err()
+        .expect("an uninstall preserves the data's network");
+        assert!(
+            different_network
+                .to_string()
+                .contains("--network differs from service.json")
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1494,10 +1567,13 @@ mod tests {
     fn status_waits_never_until_done_or_for_a_bound() {
         let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         assert_eq!(status_wait(&args(&[])).unwrap(), None);
-        assert_eq!(status_wait(&args(&["--wait"])).unwrap(), Some(None));
+        assert_eq!(
+            status_wait(&args(&["--wait"])).unwrap(),
+            Some(WaitLimit(None))
+        );
         assert_eq!(
             status_wait(&args(&["--wait", "90"])).unwrap(),
-            Some(Some(Duration::from_secs(90)))
+            Some(WaitLimit(Some(Duration::from_secs(90))))
         );
         for refused in [
             &["--wait", "soon"][..],
@@ -1566,6 +1642,45 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn install_checks_ports_and_network_before_writing_a_plan() {
+        for (args, previous, reason) in [
+            (&["--listen", "127.0.0.1:0"][..], None, "fixed nonzero port"),
+            (&["--engine-port", "8545"], None, "separate port"),
+            (
+                &["--engine-port", "0"],
+                None,
+                "--engine-port must be nonzero",
+            ),
+            (
+                &["--beacon-port", "0"],
+                None,
+                "--beacon-port must be nonzero",
+            ),
+            (&["--p2p-port", "65535"], None, "next port for QUIC"),
+            (
+                &["--network", "pulsechain-testnet-v4"],
+                Some(Record::default()),
+                "service.json",
+            ),
+        ] {
+            let args: Vec<_> = args.iter().map(|value| (*value).to_owned()).collect();
+            let error = install_options(&args, previous)
+                .err()
+                .expect("invalid plan");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn archive_install_can_wait_for_its_own_verified_read() {
+        let args = ["--lighthouse", "fixture", "--wait", "90", "--dry-run"].map(str::to_owned);
+        let options = install_options(&args, None).unwrap();
+        assert!(options.dry_run);
+        assert_eq!(options.wait, Some(WaitLimit(Some(Duration::from_secs(90)))));
+        assert!(install_options(&["--wait".to_owned(), "soon".to_owned()], None).is_err());
     }
 
     #[test]

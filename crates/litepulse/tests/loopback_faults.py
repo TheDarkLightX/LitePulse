@@ -552,7 +552,7 @@ def verify_disk_at_start(args, root):
              "--datadir", datadir, "--disk.limit", "1B", "--no-discovery", "--peers", root / "peers"],
             capture_output=True, text=True, timeout=GRACE,
         )
-        assert result.returncode != 0 and "Exceeded" in result.stderr, result.stderr
+        assert result.returncode != 0 and "disk limit exceeded" in result.stderr.lower(), result.stderr
         record("disk-limit-at-start", exit=result.returncode)
 
 
@@ -568,7 +568,7 @@ def verify_disk_at_runtime(args, root):
         # Go disk.interval default is one minute. One status polling pass
         # can already be running when the interval elapses.
         code = process.wait(timeout=60 + 2 * GRACE)
-        assert code != 0 and "Exceeded" in log.read_text(), log.read_text()
+        assert code != 0 and "disk limit exceeded" in log.read_text().lower(), log.read_text()
         record("disk-limit-at-runtime", exit=code, seconds=time.monotonic() - started)
 
 

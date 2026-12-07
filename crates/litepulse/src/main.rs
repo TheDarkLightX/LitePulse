@@ -4,10 +4,12 @@ use std::{
     collections::BTreeMap,
     env,
     error::Error,
+    fs::File,
     io,
     net::{SocketAddr, TcpListener},
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
+    str::FromStr,
     sync::{Arc, RwLock, mpsc},
     thread::{self, JoinHandle},
     time::Instant,
@@ -37,10 +39,9 @@ use litepulse::{
 
 mod service;
 mod settings;
+mod startup;
 
 use settings::Flag;
-
-const USAGE: &str = "usage: litepulse [--beacon URL] [OPTIONS], see --help";
 
 struct Settings {
     address: SocketAddr,
@@ -60,6 +61,7 @@ struct Source {
     disk: Arc<DiskGuard>,
     disk_limit: u64,
     peer_discovery_memory: usize,
+    _data_owner: File,
 }
 
 fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dyn Error>> {
@@ -82,6 +84,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut unauthenticated = false;
     let mut engine_connections = limits::AUTH_CONNECTIONS;
     let mut has_engine_connections = false;
+    let mut allow_engine_nonloopback = false;
     let mut header_bytes = limits::HEADER_BYTES;
     let mut cache = settings::cache();
     let mut windows = WindowConfig::default();
@@ -94,8 +97,12 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut measure_peer_order =
         env::var_os("LITEPULSE_MEASURE_PEER_ORDER").is_some_and(|value| value == "1");
     while let Some(name) = args.next() {
-        let name = name.to_str().ok_or(USAGE)?;
-        let flag = flags.get(name).ok_or(USAGE)?;
+        let name = name
+            .to_str()
+            .ok_or("Option names must be text. Run litepulse --help.")?;
+        let flag = flags
+            .get(name)
+            .ok_or_else(|| format!("{name} is not a LitePulse option. Run litepulse --help."))?;
         if matches!(flag, Flag::Help) {
             return Ok(None);
         }
@@ -115,7 +122,22 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             measure_peer_order = true;
             continue;
         }
-        let value = args.next().ok_or(USAGE)?;
+        if matches!(flag, Flag::AuthNonLoopback) {
+            allow_engine_nonloopback = true;
+            continue;
+        }
+        let value = args
+            .next()
+            .filter(|value| {
+                (!value.is_empty()
+                    || matches!(flag, Flag::HttpHosts | Flag::HttpOrigins | Flag::DiskWatch))
+                    && !value
+                        .to_str()
+                        .is_some_and(|value| value.starts_with("--") || value == "-h")
+            })
+            .ok_or_else(|| {
+                format!("{name} needs a value. Run litepulse --help for the accepted format.")
+            })?;
         match flag {
             Flag::Peers => peers = Some(value.into()),
             Flag::DataDir => datadir = value.into(),
@@ -123,39 +145,45 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             Flag::HttpJwt => http_secret = Some(value.into()),
             Flag::TraceRequests => request_trace = Some(value.into()),
             flag => {
-                let value = value.to_str().ok_or(USAGE)?;
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| format!("{name} requires text. Run litepulse --help."))?;
                 match flag {
                     Flag::Network => {
-                        network = Network::from_name(value)
-                            .ok_or("--network: expected pulsechain or pulsechain-testnet-v4")?;
+                        network = Network::from_name(value).ok_or(
+                            "--network is unknown. Use pulsechain or pulsechain-testnet-v4.",
+                        )?;
                     }
-                    Flag::Listen => address = value.parse()?,
-                    Flag::HttpConnections => http_connections = value.parse()?,
+                    Flag::Listen => address = parse_flag(name, value)?,
+                    Flag::HttpConnections => http_connections = parse_positive(name, value)?,
                     Flag::HttpHosts => hosts = Allowed::parse(value),
                     Flag::HttpOrigins => origins = Allowed::parse(value),
                     Flag::AuthConnections => {
-                        engine_connections = value.parse()?;
+                        engine_connections = parse_positive(name, value)?;
                         has_engine_connections = true;
                     }
-                    Flag::HeadersBytes => header_bytes = value.parse()?,
-                    Flag::BodyBytes => cache.body_bytes = value.parse()?,
-                    Flag::ReceiptBytes => cache.receipt_bytes = value.parse()?,
-                    Flag::StateBytes => cache.state_bytes = value.parse()?,
-                    Flag::AuthListen => auth_address = Some(value.parse()?),
+                    Flag::HeadersBytes => header_bytes = parse_positive(name, value)?,
+                    Flag::BodyBytes => cache.body_bytes = parse_positive(name, value)?,
+                    Flag::ReceiptBytes => cache.receipt_bytes = parse_positive(name, value)?,
+                    Flag::StateBytes => cache.state_bytes = parse_positive(name, value)?,
+                    Flag::AuthListen => auth_address = Some(parse_flag(name, value)?),
                     Flag::Beacon => beacon = Some(value.to_owned()),
-                    Flag::BeaconBytes => response_bytes = value.parse()?,
+                    Flag::BeaconBytes => response_bytes = parse_positive(name, value)?,
                     Flag::TraceFileBytes => {
-                        trace_file_bytes = Some(NonZeroU64::new(disk_size(value)?).ok_or(USAGE)?)
+                        trace_file_bytes = Some(
+                            NonZeroU64::new(parse_disk_flag(name, value)?)
+                                .expect("positive disk size"),
+                        )
                     }
-                    Flag::HeadersWindow => windows.headers = value.parse()?,
-                    Flag::LogsWindow => windows.logs = value.parse()?,
-                    Flag::BlocksWindow => windows.blocks = value.parse()?,
-                    Flag::StateWindow => windows.state = value.parse()?,
-                    Flag::StateEntries => cache.state_entries = value.parse()?,
-                    Flag::CodeBytes => cache.code_bytes = value.parse()?,
-                    Flag::ReadSetBytes => cache.read_set_bytes = value.parse()?,
-                    Flag::DiskLimit => disk_limits.execution = disk_size(value)?,
-                    Flag::DiskTotal => disk_limits.total = disk_size(value)?,
+                    Flag::HeadersWindow => windows.headers = parse_flag(name, value)?,
+                    Flag::LogsWindow => windows.logs = parse_flag(name, value)?,
+                    Flag::BlocksWindow => windows.blocks = parse_flag(name, value)?,
+                    Flag::StateWindow => windows.state = parse_flag(name, value)?,
+                    Flag::StateEntries => cache.state_entries = parse_positive(name, value)?,
+                    Flag::CodeBytes => cache.code_bytes = parse_positive(name, value)?,
+                    Flag::ReadSetBytes => cache.read_set_bytes = parse_positive(name, value)?,
+                    Flag::DiskLimit => disk_limits.execution = parse_disk_flag(name, value)?,
+                    Flag::DiskTotal => disk_limits.total = parse_disk_flag(name, value)?,
                     Flag::DiskWatch => watched.extend(
                         value
                             .split(',')
@@ -163,49 +191,72 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                     ),
-                    _ => return Err(USAGE.into()),
+                    _ => unreachable!("switch and path options are handled above"),
                 }
             }
         }
     }
+    let beacon = beacon
+        .map(|value| {
+            Beacon::new(&value, response_bytes).map_err(|_| {
+        "--beacon needs an HTTP authority. Use the consensus client's HTTP URL without a path."
+    })
+        })
+        .transpose()?;
+    startup::Runtime {
+        public: address,
+        public_jwt: http_secret.is_some(),
+        public_opt_in: unauthenticated,
+        engine: auth_address,
+        engine_jwt: jwt_secret.is_some(),
+        engine_limit: has_engine_connections,
+        engine_opt_in: allow_engine_nonloopback,
+        discovery,
+        roster: peers.is_some(),
+        trace: request_trace.is_some(),
+        trace_limit: trace_file_bytes.is_some(),
+        beacon_conflict: beacon.as_ref().is_some_and(|beacon| {
+            beacon.points_at(address)
+                || auth_address.is_some_and(|address| beacon.points_at(address))
+        }),
+    }
+    .validate()?;
     // Fix the network before anything reads it.
-    network
-        .select()
-        .map_err(|current| format!("network {} already in force", current.params().name))?;
-    let engine = match (auth_address, jwt_secret) {
-        (None, None) if !has_engine_connections => None,
-        (Some(address), Some(path)) => Some((address, JwtSecret::read(path)?, engine_connections)),
-        _ => return Err("set --authrpc.listen and --authrpc.jwtsecret together".into()),
-    };
-    let token = http_secret.map(JwtSecret::read).transpose()?;
-    if !address.ip().is_loopback() && token.is_none() && !unauthenticated {
-        return Err(concat!(
-            "a nonloopback --listen address requires --http.jwtsecret, ",
-            "or --http.unauthenticated behind a port published on loopback only"
+    network.select().map_err(|current| {
+        format!(
+            "--network cannot replace {} in this process. Restart with the desired network.",
+            current.params().name
         )
-        .into());
-    }
+    })?;
+    let engine = auth_address
+        .zip(jwt_secret)
+        .map(|(address, path)| {
+            Ok::<_, Box<dyn Error>>((
+                address,
+                read_secret("--authrpc.jwtsecret", path)?,
+                engine_connections,
+            ))
+        })
+        .transpose()?;
+    let token = http_secret
+        .map(|path| read_secret("--http.jwtsecret", path))
+        .transpose()?;
     let access = Access::new(hosts, origins, token);
-    if trace_file_bytes.is_some() && request_trace.is_none() {
-        return Err("--trace-requests-max-bytes requires --trace-requests".into());
-    }
     if measure_peer_order && (request_trace.is_none() || beacon.is_none()) {
         return Err("--measure-peer-order requires --trace-requests and --beacon".into());
-    }
-    if !discovery && peers.is_none() {
-        return Err("--no-discovery requires --peers".into());
     }
     let cache = beacon.as_ref().map(|_| cache);
     let source = beacon
         .map(|beacon| {
-            let beacon = Beacon::new(&beacon, response_bytes)?;
-            let window =
-                HeaderWindow::with_authority(windows, authority)?.with_byte_cap(header_bytes)?;
+            let window = HeaderWindow::with_authority(windows, authority)?
+                .with_byte_cap(header_bytes)
+                .map_err(|error| format!("--headers.cache-bytes cannot hold the header index ({error}). Increase the budget."))?;
             let disk_limit = disk_limits.execution;
-            std::fs::create_dir_all(&datadir)?;
-            let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)?);
-            let (peers, managed) =
-                PeerPool::managed(peers.as_deref(), datadir, discovery, Arc::clone(&disk))?;
+            let data_owner = startup::claim_directory(&datadir, network)?;
+            let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)
+                .map_err(|error| format!("Cannot check --datadir or --disk.watch ({error}). Verify the directory paths and disk limits."))?);
+            let (peers, managed) = PeerPool::managed(peers.as_deref(), datadir, discovery, Arc::clone(&disk))
+                .map_err(|error| format!("Cannot initialize execution peers ({error}). Check --peers and --datadir."))?;
             let peer_discovery_memory = managed
                 .retention_usage()
                 .ok_or_else(retention_overflow)?
@@ -216,6 +267,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                     disk,
                     disk_limit,
                     peer_discovery_memory,
+                    _data_owner: data_owner,
                 },
                 managed,
             ))
@@ -233,6 +285,28 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         trace_file_bytes,
         measure_peer_order,
     }))
+}
+
+fn parse_flag<T: FromStr>(name: &str, value: &str) -> Result<T, String> {
+    value.parse().map_err(|_| {
+        format!("{name} has an invalid value. Run litepulse --help for the accepted format.")
+    })
+}
+
+fn parse_positive(name: &str, value: &str) -> Result<NonZeroUsize, String> {
+    value.parse().map_err(|_| {
+        format!("{name} needs a positive whole number. Run litepulse --help for the default.")
+    })
+}
+
+fn parse_disk_flag(name: &str, value: &str) -> Result<u64, String> {
+    disk_size(value).map_err(|_| {
+        format!("{name} needs a positive byte size. Use bytes or a disk suffix such as MiB.")
+    })
+}
+
+fn read_secret(flag: &str, path: PathBuf) -> Result<JwtSecret, String> {
+    JwtSecret::read(path).map_err(|error| format!("{flag} could not load a JWT secret ({error}). Use a readable file containing a 32-byte hex key."))
 }
 
 fn disk_size(text: &str) -> Result<u64, io::Error> {
@@ -524,7 +598,23 @@ fn report_drain(listener: &str, drain: Drain) {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn bind_listener(address: SocketAddr, flag: &str) -> io::Result<TcpListener> {
+    TcpListener::bind(address).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{flag} cannot bind ({error}). Choose an available local address and port."),
+        )
+    })
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("litepulse: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     if env::args_os()
         .nth(1)
         .is_some_and(|command| command == "service")
@@ -544,7 +634,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let server = Server::with_status_reserve(
-        TcpListener::bind(settings.address)?,
+        bind_listener(settings.address, "--listen")?,
         settings.http_connections,
     )?;
     let engine_connections = settings
@@ -554,7 +644,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let engine_listener = settings
         .engine
         .map(|(address, secret, connections)| {
-            Server::with_connection_limit(TcpListener::bind(address)?, connections)
+            Server::with_connection_limit(bind_listener(address, "--authrpc.listen")?, connections)
                 .map(|listener| (listener, Engine::new(secret)))
         })
         .transpose()?;

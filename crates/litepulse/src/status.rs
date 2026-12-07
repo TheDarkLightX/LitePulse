@@ -474,6 +474,7 @@ impl Status {
         );
         let rpc = self.rpc.lock().ok().map(|times| *times);
         Snapshot {
+            source_configured: follower.is_some(),
             chain,
             consensus,
             network_head,
@@ -785,6 +786,7 @@ fn evaluate(
 }
 
 pub struct Snapshot {
+    source_configured: bool,
     probe: Option<StateProbe>,
     chain: ChainStatus,
     consensus: Consensus,
@@ -808,11 +810,47 @@ impl Snapshot {
         Value::Object(self.ready_fields())
     }
 
+    fn next_action(&self) -> &'static str {
+        if !self.source_configured {
+            return "Start LitePulse with --beacon for verified reads, or use the installer to start both services.";
+        }
+        let [consensus, head, peers, state] =
+            self.readiness.checks.each_ref().map(|check| check.state);
+        use CheckState::{Fail, Ok, Pending};
+        match (consensus, head, peers, state) {
+            (Fail, _, _, _) => {
+                "Check the consensus client with litepulse service logs. Verify the --beacon endpoint and network."
+            }
+            (Pending, _, _, _) => {
+                "Wait for the consensus client to sync. Follow progress with litepulse service status --wait."
+            }
+            (Ok, Fail, _, _) => {
+                "Check that --beacon and --network point to the same chain. Review the service logs for head errors."
+            }
+            (Ok, _, Fail, _) => {
+                "Allow execution peer connections or check the configured --peers roster for serving peers."
+            }
+            (Ok, Pending, _, _) => {
+                "Wait for the first linked execution head. If it stalls, check litepulse service logs."
+            }
+            (Ok, Ok, Pending, _) => {
+                "Wait for an execution peer that serves state. Check --peers if discovery is off."
+            }
+            (Ok, Ok, Ok, Fail | Pending) => {
+                "Retry the verified read with litepulse service status --wait."
+            }
+            (Ok, Ok, Ok, Ok) => {
+                "Connect your wallet to the RPC endpoint, or run the verified balance check."
+            }
+        }
+    }
+
     fn ready_fields(&self) -> Map<String, Value> {
         Map::from_iter([
             ("ready".into(), json!(self.is_ready())),
             ("state".into(), json!(self.readiness.state)),
             ("summary".into(), json!(self.readiness.summary)),
+            ("nextAction".into(), json!(self.next_action())),
             (
                 "checks".into(),
                 Value::Array(self.readiness.checks.iter().map(Check::json).collect()),
@@ -1097,6 +1135,33 @@ mod tests {
                 network_head: Some(101),
             }),
             ..Consensus::default()
+        }
+    }
+
+    #[test]
+    fn first_blocking_stage_supplies_the_same_action_on_both_endpoints() {
+        use CheckState::{Fail, Ok, Pending};
+
+        let mut snapshot = Status::new().snapshot(None, Usage::default());
+        assert!(snapshot.next_action().contains("--beacon"));
+        snapshot.source_configured = true;
+        for (stages, action) in [
+            ([Fail, Fail, Fail, Fail], "Verify the --beacon endpoint"),
+            ([Pending, Fail, Fail, Fail], "Wait for the consensus client"),
+            ([Ok, Fail, Fail, Fail], "--beacon and --network"),
+            ([Ok, Pending, Fail, Fail], "--peers roster"),
+            ([Ok, Pending, Pending, Fail], "linked execution head"),
+            ([Ok, Ok, Pending, Fail], "serves state"),
+            ([Ok, Ok, Ok, Fail], "Retry the verified read"),
+            ([Ok, Ok, Ok, Ok], "Connect your wallet"),
+        ] {
+            for (check, state) in snapshot.readiness.checks.iter_mut().zip(stages) {
+                check.state = state;
+            }
+            let readiness = snapshot.ready_json();
+            let status = snapshot.status_json();
+            assert!(readiness["nextAction"].as_str().unwrap().contains(action));
+            assert_eq!(readiness["nextAction"], status["nextAction"]);
         }
     }
 

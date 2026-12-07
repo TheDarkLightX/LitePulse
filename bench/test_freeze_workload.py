@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -9,7 +10,8 @@ import sys
 import tempfile
 import threading
 import unittest
-
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 import freeze_workload as workload
 
 
@@ -115,6 +117,86 @@ def server(fixture):
         finally:
             httpd.shutdown()
             thread.join()
+
+
+class RetryTest(unittest.TestCase):
+    def sampler(self, *, enabled=True):
+        return workload.Sampler("http://localhost", TEST_TIMEOUT_MS, TEST_PACE_MS,
+                                retry_transient_read=enabled)
+
+    def test_sampling_retries_the_same_pinned_read_and_rechecks_the_anchor(self):
+        sampler = self.sampler()
+        fixture = Fixture()
+        clock = 0.0
+        calls = []
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def open_request(request, *, timeout):
+            call = json.loads(request.data)
+            calls.append((clock, call))
+            if len(calls) == 2:
+                raise URLError(ConnectionResetError("fixture transport interrupted"))
+            return BytesIO(json.dumps({"jsonrpc": "2.0", "id": call["id"],
+                                       "result": fixture.rpc(call["method"], call["params"])}).encode())
+
+        with (patch.object(sampler.opener, "open", side_effect=open_request),
+              patch.object(workload.time, "monotonic", side_effect=lambda: clock),
+              patch.object(workload.time, "sleep", side_effect=sleep),
+              patch.object(sys, "stderr", new_callable=StringIO) as stderr):
+            snapshot = workload.sample(sampler, SEED, PILOT_REPLICATES)
+        prior_at, prior = calls[1]
+        retry_at, retry = calls[2]
+        self.assertEqual(prior["method"], "eth_getBlockByHash")
+        self.assertEqual(retry, prior | {"id": prior["id"] + 1})
+        self.assertAlmostEqual(retry_at - prior_at, sampler.pace)
+        self.assertEqual(calls[-1][1]["params"], [snapshot["head_anchor"]["number"], False])
+        self.assertEqual(stderr.getvalue().count("retrying transient"), 1)
+
+    def test_retry_allowance_is_one_per_sample_and_off_by_default(self):
+        for enabled, attempts in ((True, 2), (False, 1)):
+            sampler = self.sampler(enabled=enabled)
+            with (self.subTest(enabled=enabled),
+                  patch.object(sampler.opener, "open", side_effect=TimeoutError()) as open_request,
+                  patch.object(sys, "stderr", new_callable=StringIO)):
+                with self.assertRaises(TimeoutError):
+                    sampler.call("eth_getLogs", [])
+                self.assertEqual(open_request.call_count, attempts)
+
+    def test_a_recovered_http_failure_uses_the_budget_for_later_reads(self):
+        sampler = self.sampler()
+        unavailable = HTTPError("http://localhost", 503, "fixture", {}, None)
+        with (patch.object(sampler.opener, "open", side_effect=[
+            unavailable, BytesIO(b'{"jsonrpc":"2.0","id":2,"result":[]}'), unavailable,
+        ]) as open_request, patch.object(sys, "stderr", new_callable=StringIO)):
+            self.assertEqual(sampler.call("eth_getLogs", []), [])
+            with self.assertRaises(HTTPError):
+                sampler.call("eth_getBlockByNumber", ["latest", False])
+            self.assertEqual(open_request.call_count, 3)
+
+    def test_permanent_failure_and_retry_after_surface_on_the_first_read(self):
+        for code, headers in ((400, {}), (503, {"Retry-After": "1"})):
+            sampler = self.sampler()
+            failure = HTTPError("http://localhost", code, "fixture", headers, None)
+            with (self.subTest(code=code),
+                  patch.object(sampler.opener, "open", side_effect=failure) as open_request):
+                with self.assertRaises(HTTPError):
+                    sampler.call("eth_getLogs", [])
+                self.assertEqual(open_request.call_count, 1)
+
+    def test_known_rpc_availability_failure_uses_the_allowance(self):
+        sampler = self.sampler()
+        with (patch.object(sampler.opener, "open", side_effect=[
+            BytesIO(b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,'
+                    b'"message":"receipts for #11: no suitable p2p peers connected"}}'),
+            BytesIO(b'{"jsonrpc":"2.0","id":2,"result":[]}'),
+        ]) as open_request,
+            patch.object(sys, "stderr", new_callable=StringIO)):
+            self.assertEqual(sampler.call("eth_getLogs", []), [])
+            self.assertEqual(open_request.call_count, 2)
+        self.assertFalse(workload.transient_rpc_error({"code": -32000, "message": "receipts root mismatch"}))
 
 
 class WorkloadTest(unittest.TestCase):

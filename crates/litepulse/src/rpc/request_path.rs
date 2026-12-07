@@ -1,0 +1,229 @@
+mod contract;
+
+use std::{sync::Mutex, thread};
+
+use litepulse_verify::trie::EMPTY_TRIE;
+use litepulse_wire::{
+    messages::{Account as WireAccount, Snap},
+    rlp::ListItem,
+    session::{RANGE_TIMEOUT, Response as WireResponse},
+};
+use serde_json::json;
+
+use super::*;
+use crate::{
+    head::{HeadClaim, WindowConfig, fixture_advance, fixture_authority},
+    limits::{BODY_BYTES, CODE_BYTES, READ_SET_BYTES, RECEIPT_BYTES, STATE_BYTES, STATE_ENTRIES},
+    peers::loopback_pool,
+    read::fixture_singleton_root,
+};
+
+// Two distinct keys: the retained old entry and the key both queued callers read.
+const RETAINED: Address = [1; 20];
+const QUERIED: Address = [2; 20];
+// SNAP slim account [nonce=0, balance=42, default storage root, default code hash].
+const FUNDED: &[u8] = &[0xc4, 0x80, 0x2a, 0x80, 0x80];
+
+fn rpc(state_bytes: NonZeroUsize) -> Rpc {
+    Rpc::with_cache_limits(CacheLimits {
+        state_entries: STATE_ENTRIES,
+        state_bytes,
+        code_bytes: CODE_BYTES,
+        read_set_bytes: READ_SET_BYTES,
+        body_bytes: BODY_BYTES,
+        receipt_bytes: RECEIPT_BYTES,
+    })
+    .unwrap()
+}
+
+fn balance(
+    rpc: &Rpc,
+    window: &RwLock<HeaderWindow>,
+    pool: &PeerPool,
+    address: Address,
+) -> Response {
+    let mut context = Context::from_window(window, Requester::Caller);
+    context.peers = Some(pool);
+    let request = json!({"jsonrpc": "2.0", "id": "balance", "method": "eth_getBalance",
+        "params": [format!("0x{}", hex::encode(address)), "latest"]});
+    rpc.respond(
+        Request {
+            method: "POST",
+            target: "/",
+            body: &serde_json::to_vec(&request).unwrap(),
+            authorization: None,
+            accepts_html: false,
+            access: Default::default(),
+        },
+        Some(context),
+    )
+    .unwrap()
+}
+
+fn assert_balance(reply: Response, head: HeadClaim, expected: &str, waves: &str) {
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap()["result"],
+        expected
+    );
+    assert!(reply.headers.contains(&(
+        "x-litepulse-state-block-hash",
+        format!("0x{}", hex::encode(head.hash()))
+    )));
+    assert!(
+        reply
+            .headers
+            .contains(&("x-litepulse-round-trips", waves.into()))
+    );
+}
+
+fn wait_for_callers(pool: &PeerPool, callers: usize) {
+    // Reuse the SNAP range budget as the test's bound on local synchronization.
+    let deadline = Instant::now() + RANGE_TIMEOUT;
+    while pool.waiting_requests().0 != callers {
+        assert!(Instant::now() < deadline, "fixture callers did not queue");
+        thread::yield_now();
+    }
+}
+
+fn replay(evict_before_second: bool, wrong_old_proof: bool) {
+    let mut authority = fixture_authority();
+    let window = RwLock::new(
+        HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap()).unwrap(),
+    );
+    let old_root = Keccak.hash(EMPTY_TRIE);
+    let new_root = fixture_singleton_root(QUERIED, FUNDED);
+    let first = fixture_advance(&mut window.write().unwrap(), old_root);
+    let attempts = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let observed = std::sync::Arc::clone(&attempts);
+    let pool = loopback_pool(&first, [1, 2]).with_fixture_snap(move |entries, head, _| {
+        let [entry] = entries else {
+            panic!("fixture only serves singleton SNAP requests")
+        };
+        let Snap::GetAccountRange {
+            id, root, origin, ..
+        } = entry.request
+        else {
+            panic!("fixture only serves account ranges");
+        };
+        observed.lock().unwrap().push((root, head.number));
+        let funded = origin == Keccak.hash(&QUERIED) && (root == new_root || wrong_old_proof);
+        let accounts = if funded {
+            vec![WireAccount {
+                hash: origin,
+                body: ListItem::decode(FUNDED).unwrap(),
+            }]
+        } else {
+            assert_eq!(root, old_root);
+            Vec::new()
+        };
+        entry.response = Some(WireResponse {
+            payload: Snap::AccountRange {
+                id,
+                accounts,
+                proof: Vec::new(),
+            }
+            .encode(),
+            empty: !funded,
+        });
+    });
+
+    let measure = rpc(STATE_BYTES);
+    assert_balance(
+        balance(&measure, &window, &pool, RETAINED),
+        first,
+        "0x0",
+        "1",
+    );
+    let one_account = measure
+        .state
+        .as_ref()
+        .unwrap()
+        .reader
+        .cache_usage()
+        .unwrap()
+        .arena
+        .bytes;
+    // This cap equals the native allocation charge for the old checked account
+    // and its indexes. Both the published and retired entry must fit that cap.
+    let rpc = rpc(NonZeroUsize::new(one_account).unwrap());
+    assert_balance(balance(&rpc, &window, &pool, RETAINED), first, "0x0", "1");
+    attempts.lock().unwrap().clear();
+    let reader = &rpc.state.as_ref().unwrap().reader;
+    let root = window
+        .read()
+        .unwrap()
+        .resolve_state(BlockSelector::Latest)
+        .unwrap()
+        .1;
+    let held = reader
+        .account(
+            &pool,
+            Requester::Caller,
+            &root,
+            RETAINED,
+            Instant::now() + RPC_DEADLINE,
+            &mut WaveCounts::default(),
+        )
+        .unwrap();
+    assert_eq!(held.root(), old_root);
+    let evict = || {
+        assert_eq!(reader.evict(old_root).unwrap(), 1);
+        assert_eq!(reader.cache_usage().unwrap().arena.bytes, one_account);
+    };
+
+    let next = thread::scope(|scope| {
+        pool.with_slot_held(0, || {
+            let (old, new, next) = pool.with_slot_held(1, || {
+                let old = scope.spawn(|| balance(&rpc, &window, &pool, QUERIED));
+                wait_for_callers(&pool, 1);
+                let next = fixture_advance(&mut window.write().unwrap(), new_root);
+                pool.set_head_claim(&next).unwrap();
+                if evict_before_second {
+                    evict();
+                }
+                let new = scope.spawn(|| balance(&rpc, &window, &pool, QUERIED));
+                wait_for_callers(&pool, 2);
+                if !evict_before_second {
+                    evict();
+                }
+                assert!(attempts.lock().unwrap().is_empty());
+                (old, new, next)
+            });
+            let old_reply = old.join().unwrap();
+            if wrong_old_proof {
+                let error = &serde_json::from_slice::<Value>(&old_reply.body).unwrap()["error"];
+                assert_eq!(error["code"], -32000);
+                assert_eq!(error["message"], "no verified peer answer after 1 attempts");
+            } else {
+                assert_balance(old_reply, first, "0x0", "1");
+            }
+            assert_balance(new.join().unwrap(), next, "0x2a", "1");
+            assert_eq!(
+                *attempts.lock().unwrap(),
+                [(old_root, next.number()), (new_root, next.number())]
+            );
+            next
+        })
+    });
+
+    // The old pin owns the last free charge while both callers get checked
+    // results. The new read must fetch again until retirement can reap it.
+    assert_eq!(held.root(), old_root);
+    assert_eq!(reader.cache_usage().unwrap().arena.bytes, one_account);
+    assert_balance(balance(&rpc, &window, &pool, QUERIED), next, "0x2a", "1");
+    drop(held);
+    assert_eq!(reader.cache_usage().unwrap().arena.bytes, 0);
+    assert_balance(balance(&rpc, &window, &pool, QUERIED), next, "0x2a", "1");
+    assert_eq!(reader.cache_usage().unwrap().arena.bytes, one_account);
+    assert_balance(balance(&rpc, &window, &pool, QUERIED), next, "0x2a", "0");
+    *authority = window.into_inner().unwrap().take_authority();
+}
+
+#[test]
+fn head_advance_and_pinned_eviction_with_competing_rpc_callers() {
+    for evict_before_second in [false, true] {
+        for wrong_old_proof in [false, true] {
+            replay(evict_before_second, wrong_old_proof);
+        }
+    }
+}

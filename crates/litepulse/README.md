@@ -82,6 +82,7 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--disk.total-limit` | bytes | `8000000000` | Match the Go RPC combined disk allowance. |
 | `--disk.watch` | directory paths | `empty` | Monitor only the execution data directory by default. |
 | `--authrpc.listen` | IP:port | `unset` | The authenticated Engine listener is opt-in. |
+| `--authrpc.allow-nonloopback` | switch | `off` | Permit authenticated Engine traffic beyond loopback on an isolated network. |
 | `--authrpc.jwtsecret` | file path | `unset` | An enabled Engine listener requires a shared JWT secret. |
 | `--authrpc.max-connections` | connections | `4` | Adjust the independent memory and worker bound for overlapping Engine calls. |
 
@@ -132,7 +133,14 @@ LitePulse on loopback and forward the port over SSH
 (see [Limits](#limits)). Engine connections use a separate registry. For the Engine API, set both
 `--authrpc.listen` and `--authrpc.jwtsecret`. The JWT secret file contains a
 32-byte hexadecimal JWT key shared with the consensus client. Engine requests
-require an HS256 bearer token.
+require an HS256 bearer token. Use a distinct loopback address and port for
+Engine. A deployment on an isolated network can explicitly use
+`--authrpc.allow-nonloopback`. Set `--beacon` to the consensus client's REST
+endpoint, separate from both LitePulse listeners.
+
+When a chain source is configured, `--datadir` belongs to one LitePulse process
+at a time and records the selected network. Use a separate directory for
+another instance or network.
 
 A peer file contains one numeric enode URL per line. Use `--no-discovery`
 with `--peers` to confine all connections to that file. With discovery on,
@@ -360,9 +368,10 @@ is the selected network's.
 ## Readiness and failure behavior
 
 `GET /ready` returns 200 when all checks pass and 503 otherwise. Its JSON fields
-are `ready`, `state`, `summary`, and `checks`. Each check has an `id`, `label`,
+are `ready`, `state`, `summary`, `nextAction`, and `checks`. Each check has an `id`, `label`,
 `ok` boolean, `state` and `detail`. Individual states are `ok`, `pending`,
-and `fail`.
+and `fail`. `nextAction` names the earliest blocking stage and a next step.
+The dashboard displays it beside readiness.
 
 | Check | Passing condition |
 | --- | --- |
