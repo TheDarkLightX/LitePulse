@@ -17,3 +17,13 @@ document.querySelectorAll("button[data-copy]").forEach((button) => {
     }, 1600);
   });
 });
+
+// Light and dark: the button flips the theme and remembers the choice.
+const toggle = document.querySelector("button.theme");
+if (toggle) {
+  toggle.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("litepulse-theme", next); } catch { /* storage blocked: choice lasts for this page */ }
+  });
+}

@@ -10,69 +10,86 @@
 <meta property="og:title" content="LitePulse: your own verified PulseChain RPC">
 <meta property="og:description" content="A light JSON-RPC service for PulseChain that checks what peers send against consensus roots. No full node, no RPC provider.">
 <meta property="og:type" content="website">
-<meta name="theme-color" content="#0b0e14">
+<meta property="og:image" content="https://thedarklightx.github.io/LitePulse/icon-512.png">
+<meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 <script src="main.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
+<div class="pulse-rule" aria-hidden="true"></div>
 
 <header class="top">
   <nav class="wrap nav" aria-label="Main">
-    <a class="brand" href="#top" aria-label="LitePulse home">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8"/><path d="M5 17h6l3-8 4 15 3-9 2 2h4"/></svg>
-      LitePulse
+    <a class="brand" href="#top">
+      <img src="favicon.svg" width="26" height="26" alt="">
+      <span>LitePulse</span>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
       <li><a href="#speed">Speed</a></li>
       <li><a href="#checks">Checks</a></li>
       <li><a href="#start">Get started</a></li>
-      <li><a class="gh" href="https://github.com/TheDarkLightX/LitePulse">GitHub</a></li>
+      <li><a href="https://github.com/TheDarkLightX/LitePulse">GitHub</a></li>
     </ul>
+    <button class="theme" type="button" aria-label="Switch between light and dark">
+      <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
   </nav>
 </header>
 
 <main id="main">
 
 <section class="hero" id="top">
-  <div class="wrap hero-grid">
-    <div>
-      <p class="eyebrow">LitePulse 0.2.0 · Apache-2.0</p>
-      <h1>Your own PulseChain RPC.<br><span class="accent">Checked, not trusted.</span></h1>
-      <p class="lede">LitePulse is a light JSON-RPC service for PulseChain wallets, dapps and scripts. It fetches only the
-        accounts, storage and code a request touches from ordinary PulseChain peers, and answers only after checking
-        them against the state root named by an unmodified consensus client. No full node. No RPC provider.</p>
-      <div class="install" aria-label="Install command">
-        <div class="install-head"><span>Linux with systemd: install LitePulse and lighthouse-pulse</span>
-          <button class="copy" type="button" data-copy="install-cmd">Copy</button></div>
-        <pre><code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
+  <div class="wrap">
+    <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
+    <h1>Your own PulseChain RPC.<br> <span class="accent">Checked, not trusted.</span></h1>
+    <p class="lede">LitePulse is a light JSON-RPC service for PulseChain wallets, dapps and scripts. It fetches only the
+      accounts, storage and code a request touches from ordinary PulseChain peers, and answers only after checking
+      them against the state root named by an unmodified consensus client. No full node. No RPC provider.</p>
+
+    <div class="install">
+      <div class="install-head">
+        <span class="label">Linux with systemd · installs LitePulse and lighthouse-pulse</span>
+        <button class="copy" type="button" data-copy="install-cmd">Copy</button>
       </div>
-      <p class="cta">
-        <a class="btn primary" href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">Read the quick start</a>
-        <a class="btn" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">Download v0.2.0</a>
-      </p>
-      <p class="fine">Static binaries for Linux x86-64 and arm64, with published checksums. Experimental and not
-        independently security-audited.</p>
+      <pre><code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
     </div>
+
+    <p class="actions">
+      <a class="button primary" href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">Read the quick start</a>
+      <a class="button" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">Download v0.2.0</a>
+      <a class="button" href="https://github.com/TheDarkLightX/LitePulse">Source</a>
+    </p>
+    <p class="fine">Static binaries for Linux x86-64 and arm64, with published checksums. Experimental and not
+      independently security-audited.</p>
+
     <ul class="facts" aria-label="Recorded results">
       <li>
+        <span class="k">Speed</span>
         <span class="num">12×</span>
         <span class="what">faster than the Go service on a cold <code>eth_feeHistory</code>, the largest of 10 faster
           request types out of 23, on an earlier build (<a href="#speed">details</a>)</span>
       </li>
       <li>
+        <span class="k">Correctness</span>
         <span class="num">61 / 61</span>
         <span class="what">answers identical to the Go service in the 0.2.0 release-candidate comparison on
           PulseChain mainnet, 0 different (<a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909584489">run</a>)</span>
       </li>
       <li>
+        <span class="k">Faults</span>
         <span class="num">100,000</span>
         <span class="what">seeded peer-fault schedules passed on the release candidate, plus loopback fault scripts
           (<a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909572464">run</a>)</span>
       </li>
       <li>
+        <span class="k">Memory</span>
         <span class="num">76.0 MB</span>
         <span class="what">peak memory (VmHWM) of LitePulse in a mainnet conformance run on a 0.1.0 candidate
           (<a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47563225083">run</a>)</span>
@@ -81,260 +98,304 @@
   </div>
 </section>
 
-<section id="how" class="band">
-  <div class="wrap">
-    <h2>How it works</h2>
-    <p class="section-lede">A full node keeps hundreds of gigabytes of state so it can answer any question. LitePulse
-      keeps none of it. It asks peers for the few pieces each request needs and refuses anything that does not check
-      out against the head your own consensus client follows.</p>
-    <figure class="diagram">
-      <svg viewBox="0 0 880 300" role="img" aria-labelledby="dg-title dg-desc" xmlns="http://www.w3.org/2000/svg">
-        <title id="dg-title">Where LitePulse gets its data</title>
-        <desc id="dg-desc">Wallets and dapps send JSON-RPC requests to LitePulse on 127.0.0.1:8545. The lighthouse-pulse
-          consensus client names the trusted head and state roots. PulseChain peers send proofs, headers, bodies and
-          receipts, which LitePulse checks against those roots before answering.</desc>
-        <defs>
-          <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker>
-        </defs>
-        <g class="node"><rect x="20" y="115" width="190" height="70" rx="12"/><text x="115" y="145" text-anchor="middle" class="t1">Wallet, dapp, script</text><text x="115" y="166" text-anchor="middle" class="t2">MetaMask, ethers, viem</text></g>
-        <g class="node core"><rect x="335" y="100" width="210" height="100" rx="14"/><text x="440" y="138" text-anchor="middle" class="t1">LitePulse</text><text x="440" y="160" text-anchor="middle" class="t2">127.0.0.1:8545</text><text x="440" y="180" text-anchor="middle" class="t2">checks, then answers</text></g>
-        <g class="node"><rect x="660" y="20" width="200" height="70" rx="12"/><text x="760" y="50" text-anchor="middle" class="t1">lighthouse-pulse</text><text x="760" y="71" text-anchor="middle" class="t2">unmodified consensus client</text></g>
-        <g class="node"><rect x="660" y="210" width="200" height="70" rx="12"/><text x="760" y="240" text-anchor="middle" class="t1">PulseChain peers</text><text x="760" y="261" text-anchor="middle" class="t2">eth/68, eth/69, snap/1</text></g>
-        <path class="edge" d="M210 142 H333" marker-end="url(#ar)"/><text x="272" y="132" text-anchor="middle" class="t3">JSON-RPC</text>
-        <path class="edge" d="M335 162 H212" marker-end="url(#ar)"/><text x="272" y="180" text-anchor="middle" class="t3">checked answer</text>
-        <path class="edge trust" d="M660 62 C600 62 580 105 547 122" marker-end="url(#ar)"/><text x="600" y="40" text-anchor="end" class="t3 trust-t">trusted head, state roots</text>
-        <path class="edge" d="M660 245 C600 245 580 200 547 180" marker-end="url(#ar)"/><text x="604" y="296" text-anchor="middle" class="t3">proofs, headers, bodies, receipts</text>
-      </svg>
-    </figure>
-    <div class="cards three">
-      <article>
-        <h3>One root of trust</h3>
-        <p>The head and its state root come from lighthouse-pulse, running next to LitePulse on the same machine. A
-          peer can make a request fail. It cannot make LitePulse serve a value that does not match that root.</p>
-      </article>
-      <article>
-        <h3>Proofs before answers</h3>
-        <p>Balances, nonces, storage, code, <code>eth_call</code> and gas estimates are answered from Merkle-Patricia
-          proofs the verification kernel has checked. Blocks, transactions, receipts and logs are checked against the
-          header commitments.</p>
-      </article>
-      <article>
-        <h3>Private by default</h3>
-        <p>The RPC listens on loopback only. No third-party RPC sees your queries. Transactions you send are checked
-          against your verified account, then relayed to peers as a full node would.</p>
-      </article>
+<section id="how" class="section alt">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">01 · How it works</p>
+      <h2>Only what each request needs.</h2>
+    </div>
+    <div class="body">
+      <p class="lead">A full node keeps hundreds of gigabytes of state so it can answer any question. LitePulse keeps
+        none of it. It asks peers for the few pieces each request needs and refuses anything that does not check out
+        against the head your own consensus client follows.</p>
+      <figure class="diagram">
+        <svg viewBox="0 0 880 300" role="img" aria-labelledby="dg-title dg-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="dg-title">Where LitePulse gets its data</title>
+          <desc id="dg-desc">Wallets and dapps send JSON-RPC requests to LitePulse on 127.0.0.1:8545. The lighthouse-pulse
+            consensus client names the trusted head and state roots. PulseChain peers send proofs, headers, bodies and
+            receipts, which LitePulse checks against those roots before answering.</desc>
+          <defs>
+            <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker>
+            <linearGradient id="pulse-g" gradientUnits="userSpaceOnUse" x1="335" y1="0" x2="545" y2="0">
+              <stop offset="0" stop-color="#00EAFF"/><stop offset=".25" stop-color="#0080FF"/><stop offset=".5" stop-color="#8000FF"/><stop offset=".75" stop-color="#E619E6"/><stop offset="1" stop-color="#F00000"/>
+            </linearGradient>
+          </defs>
+          <g class="node"><rect x="20" y="115" width="190" height="70"/><text x="115" y="145" text-anchor="middle" class="t1">Wallet, dapp, script</text><text x="115" y="166" text-anchor="middle" class="t2">MetaMask, ethers, viem</text></g>
+          <g class="node core"><rect x="335" y="100" width="210" height="100"/><rect class="bar" x="335" y="196" width="210" height="4" fill="url(#pulse-g)"/><text x="440" y="138" text-anchor="middle" class="t1">LitePulse</text><text x="440" y="160" text-anchor="middle" class="t2 mono">127.0.0.1:8545</text><text x="440" y="180" text-anchor="middle" class="t2">checks, then answers</text></g>
+          <g class="node"><rect x="660" y="20" width="200" height="70"/><text x="760" y="50" text-anchor="middle" class="t1">lighthouse-pulse</text><text x="760" y="71" text-anchor="middle" class="t2">unmodified consensus client</text></g>
+          <g class="node"><rect x="660" y="210" width="200" height="70"/><text x="760" y="240" text-anchor="middle" class="t1">PulseChain peers</text><text x="760" y="261" text-anchor="middle" class="t2 mono">eth/68 · eth/69 · snap/1</text></g>
+          <path class="edge" d="M210 142 H333" marker-end="url(#ar)"/><text x="272" y="132" text-anchor="middle" class="t3">JSON-RPC</text>
+          <path class="edge" d="M335 162 H212" marker-end="url(#ar)"/><text x="272" y="180" text-anchor="middle" class="t3">checked answer</text>
+          <path class="edge trust" d="M660 62 C600 62 580 105 547 122" marker-end="url(#ar)"/><text x="600" y="40" text-anchor="end" class="t3 trust-t">trusted head, state roots</text>
+          <path class="edge" d="M660 245 C600 245 580 200 547 180" marker-end="url(#ar)"/><text x="604" y="296" text-anchor="middle" class="t3">proofs, headers, bodies, receipts</text>
+        </svg>
+      </figure>
+      <div class="cells three">
+        <article>
+          <p class="k">Trust</p>
+          <h3>One root of trust</h3>
+          <p>The head and its state root come from lighthouse-pulse, running next to LitePulse on the same machine. A
+            peer can make a request fail. It cannot make LitePulse serve a value that does not match that root.</p>
+        </article>
+        <article>
+          <p class="k">Proofs</p>
+          <h3>Proofs before answers</h3>
+          <p>Balances, nonces, storage, code, <code>eth_call</code> and gas estimates come from Merkle-Patricia proofs
+            the verification kernel has checked. Blocks, transactions, receipts and logs are checked against the header
+            commitments.</p>
+        </article>
+        <article>
+          <p class="k">Privacy</p>
+          <h3>Private by default</h3>
+          <p>The RPC listens on loopback only. No third-party RPC sees your queries. Transactions you send are checked
+            against your verified account, then relayed to peers as a full node would.</p>
+        </article>
+      </div>
     </div>
   </div>
 </section>
 
-<section id="speed">
-  <div class="wrap">
-    <h2>Speed</h2>
-    <p class="section-lede"><strong>Faster than the Go service in 10 of 23 request types, at least twice as fast in 7,
-      up to 12×; all 182 comparable answers identical.</strong> Measured on 4 December 2026 at commit
-      <code>b18b238</code>, an earlier build than 0.2.0, against the Go service it was forked from, built from the same
-      commit. Both ran on one core of an AMD Ryzen Threadripper 1950X with the same 13 mainnet peers. Medians of eight
-      runs.</p>
-    <figure class="chart-card">
-<svg class="chart" viewBox="0 0 790 468" role="img" aria-labelledby="chart-title chart-desc" xmlns="http://www.w3.org/2000/svg">
+<section id="speed" class="section">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">02 · Speed</p>
+      <h2>Up to 12× faster than the Go service.</h2>
+    </div>
+    <div class="body">
+      <p class="lead"><strong>Faster than the Go service in 10 of 23 request types, at least twice as fast in 7, up to
+        12×; all 182 comparable answers identical.</strong> Measured on 4 December 2026 at commit <code>b18b238</code>,
+        an earlier build than 0.2.0, against the Go service it was forked from, built from the same commit. Both ran on
+        one core of an AMD Ryzen Threadripper 1950X with the same 13 mainnet peers. Medians of eight runs.</p>
+      <figure class="chart-card">
+<svg class="chart" viewBox="0 0 794 494" role="img" aria-labelledby="chart-title chart-desc" xmlns="http://www.w3.org/2000/svg">
 <title id="chart-title">Median response time, Go service against Rust service</title>
 <desc id="chart-desc">Ten request types where the Rust service was faster, on a logarithmic time axis from 0.3 to 300 milliseconds.</desc>
-<line class="grid" x1="331.9" x2="331.9" y1="26" y2="440"/>
-<text class="tick" x="331.9" y="456" text-anchor="middle">1 ms</text>
-<line class="grid" x1="488.6" x2="488.6" y1="26" y2="440"/>
-<text class="tick" x="488.6" y="456" text-anchor="middle">10 ms</text>
-<line class="grid" x1="645.3" x2="645.3" y1="26" y2="440"/>
-<text class="tick" x="645.3" y="456" text-anchor="middle">100 ms</text>
-<text class="legend" x="250" y="16"><tspan class="lg-go">■</tspan> Go service  <tspan class="lg-rust" dx="10">■</tspan> LitePulse (Rust)</text>
-<text class="tick" x="786" y="16" text-anchor="end">Rust is</text>
-<text class="m" x="238" y="47" text-anchor="end">eth_feeHistory</text>
-<text class="ph" x="238" y="62" text-anchor="end">cold</text>
-<rect class="b-go" x="250" y="38" width="202.0" height="10" rx="2"><title>Go: 5.84 ms</title></rect>
-<text class="v" x="458.0" y="47">5.84 ms</text>
-<rect class="b-rust" x="250" y="52" width="33.0" height="10" rx="2"><title>Rust: 0.487 ms</title></rect>
-<text class="v vr" x="289.0" y="61">0.487 ms</text>
-<text class="ratio" x="786" y="55" text-anchor="end">12×</text>
-<text class="m" x="238" y="87" text-anchor="end">eth_getLogs</text>
-<text class="ph" x="238" y="102" text-anchor="end">cold</text>
-<rect class="b-go" x="250" y="78" width="185.9" height="10" rx="2"><title>Go: 4.61 ms</title></rect>
-<text class="v" x="441.9" y="87">4.61 ms</text>
-<rect class="b-rust" x="250" y="92" width="38.7" height="10" rx="2"><title>Rust: 0.53 ms</title></rect>
-<text class="v vr" x="294.7" y="101">0.53 ms</text>
-<text class="ratio" x="786" y="95" text-anchor="end">8.7×</text>
-<text class="m" x="238" y="127" text-anchor="end">eth_getBlockByHash</text>
-<text class="ph" x="238" y="142" text-anchor="end">warm</text>
-<rect class="b-go" x="250" y="118" width="312.2" height="10" rx="2"><title>Go: 29.5 ms</title></rect>
-<text class="v" x="568.2" y="127">29.5 ms</text>
-<rect class="b-rust" x="250" y="132" width="166.0" height="10" rx="2"><title>Rust: 3.44 ms</title></rect>
-<text class="v vr" x="422.0" y="141">3.44 ms</text>
-<text class="ratio" x="786" y="135" text-anchor="end">8.6×</text>
-<text class="m" x="238" y="167" text-anchor="end">eth_getLogs</text>
-<text class="ph" x="238" y="182" text-anchor="end">warm</text>
-<rect class="b-go" x="250" y="158" width="175.4" height="10" rx="2"><title>Go: 3.95 ms</title></rect>
-<text class="v" x="431.4" y="167">3.95 ms</text>
-<rect class="b-rust" x="250" y="172" width="40.7" height="10" rx="2"><title>Rust: 0.546 ms</title></rect>
-<text class="v vr" x="296.7" y="181">0.546 ms</text>
-<text class="ratio" x="786" y="175" text-anchor="end">7.2×</text>
-<text class="m" x="238" y="207" text-anchor="end">eth_getBlockByHash</text>
-<text class="ph" x="238" y="222" text-anchor="end">cold</text>
-<rect class="b-go" x="250" y="198" width="317.5" height="10" rx="2"><title>Go: 31.9 ms</title></rect>
-<text class="v" x="573.5" y="207">31.9 ms</text>
-<rect class="b-rust" x="250" y="212" width="196.0" height="10" rx="2"><title>Rust: 5.35 ms</title></rect>
-<text class="v vr" x="452.0" y="221">5.35 ms</text>
-<text class="ratio" x="786" y="215" text-anchor="end">6.0×</text>
-<text class="m" x="238" y="247" text-anchor="end">eth_feeHistory</text>
-<text class="ph" x="238" y="262" text-anchor="end">warm</text>
-<rect class="b-go" x="250" y="238" width="171.7" height="10" rx="2"><title>Go: 3.74 ms</title></rect>
-<text class="v" x="427.7" y="247">3.74 ms</text>
-<rect class="b-rust" x="250" y="252" width="62.5" height="10" rx="2"><title>Rust: 0.752 ms</title></rect>
-<text class="v vr" x="318.5" y="261">0.752 ms</text>
-<text class="ratio" x="786" y="255" text-anchor="end">5.0×</text>
-<text class="m" x="238" y="287" text-anchor="end">eth_getTransactionReceipt</text>
-<text class="ph" x="238" y="302" text-anchor="end">warm</text>
-<rect class="b-go" x="250" y="278" width="190.9" height="10" rx="2"><title>Go: 4.96 ms</title></rect>
-<text class="v" x="446.9" y="287">4.96 ms</text>
-<rect class="b-rust" x="250" y="292" width="83.9" height="10" rx="2"><title>Rust: 1.03 ms</title></rect>
-<text class="v vr" x="339.9" y="301">1.03 ms</text>
-<text class="ratio" x="786" y="295" text-anchor="end">4.8×</text>
-<text class="m" x="238" y="327" text-anchor="end">eth_getStorageAt</text>
-<text class="ph" x="238" y="342" text-anchor="end">first read</text>
-<rect class="b-go" x="250" y="318" width="420.5" height="10" rx="2"><title>Go: 145 ms</title></rect>
-<text class="v" x="676.5" y="327">145 ms</text>
-<rect class="b-rust" x="250" y="332" width="328.3" height="10" rx="2"><title>Rust: 37.4 ms</title></rect>
-<text class="v vr" x="584.3" y="341">37.4 ms</text>
-<text class="ratio" x="786" y="335" text-anchor="end">3.9×</text>
-<text class="m" x="238" y="367" text-anchor="end">eth_getBalance</text>
-<text class="ph" x="238" y="382" text-anchor="end">after a new block</text>
-<rect class="b-go" x="250" y="358" width="407.1" height="10" rx="2"><title>Go: 119 ms</title></rect>
-<text class="v" x="663.1" y="367">119 ms</text>
-<rect class="b-rust" x="250" y="372" width="325.4" height="10" rx="2"><title>Rust: 35.8 ms</title></rect>
-<text class="v vr" x="581.4" y="381">35.8 ms</text>
-<text class="ratio" x="786" y="375" text-anchor="end">3.3×</text>
-<text class="m" x="238" y="407" text-anchor="end">eth_getStorageAt</text>
-<text class="ph" x="238" y="422" text-anchor="end">warm</text>
-<rect class="b-go" x="250" y="398" width="100.8" height="10" rx="2"><title>Go: 1.32 ms</title></rect>
-<text class="v" x="356.8" y="407">1.32 ms</text>
-<rect class="b-rust" x="250" y="412" width="46.0" height="10" rx="2"><title>Rust: 0.59 ms</title></rect>
-<text class="v vr" x="302.0" y="421">0.59 ms</text>
-<text class="ratio" x="786" y="415" text-anchor="end">2.2×</text>
+<line class="grid" x1="317.1" x2="317.1" y1="32" y2="466"/>
+<text class="tick" x="317.1" y="482" text-anchor="middle">1 ms</text>
+<line class="grid" x1="483.8" x2="483.8" y1="32" y2="466"/>
+<text class="tick" x="483.8" y="482" text-anchor="middle">10 ms</text>
+<line class="grid" x1="650.5" x2="650.5" y1="32" y2="466"/>
+<text class="tick" x="650.5" y="482" text-anchor="middle">100 ms</text>
+<rect class="b-go" x="230" y="7" width="10" height="10"/><text class="legend" x="246" y="16">Go service</text>
+<rect class="b-rust" x="340" y="7" width="10" height="10"/><text class="legend" x="356" y="16">LitePulse (Rust)</text>
+<text class="tick" x="790" y="16" text-anchor="end">Rust is</text>
+<text class="m" x="218" y="53" text-anchor="end">eth_feeHistory</text>
+<text class="ph" x="218" y="68" text-anchor="end">cold</text>
+<rect class="b-go" x="230" y="44" width="214.9" height="9"><title>Go: 5.84 ms</title></rect>
+<text class="v" x="450.9" y="53">5.84 ms</text>
+<rect class="b-rust" x="230" y="58" width="35.1" height="9"><title>Rust: 0.487 ms</title></rect>
+<text class="v vr" x="271.1" y="67">0.487 ms</text>
+<text class="ratio" x="790" y="61" text-anchor="end">12×</text>
+<text class="m" x="218" y="95" text-anchor="end">eth_getLogs</text>
+<text class="ph" x="218" y="110" text-anchor="end">cold</text>
+<rect class="b-go" x="230" y="86" width="197.8" height="9"><title>Go: 4.61 ms</title></rect>
+<text class="v" x="433.8" y="95">4.61 ms</text>
+<rect class="b-rust" x="230" y="100" width="41.2" height="9"><title>Rust: 0.53 ms</title></rect>
+<text class="v vr" x="277.2" y="109">0.53 ms</text>
+<text class="ratio" x="790" y="103" text-anchor="end">8.7×</text>
+<text class="m" x="218" y="137" text-anchor="end">eth_getBlockByHash</text>
+<text class="ph" x="218" y="152" text-anchor="end">warm</text>
+<rect class="b-go" x="230" y="128" width="332.1" height="9"><title>Go: 29.5 ms</title></rect>
+<text class="v" x="568.1" y="137">29.5 ms</text>
+<rect class="b-rust" x="230" y="142" width="176.6" height="9"><title>Rust: 3.44 ms</title></rect>
+<text class="v vr" x="412.6" y="151">3.44 ms</text>
+<text class="ratio" x="790" y="145" text-anchor="end">8.6×</text>
+<text class="m" x="218" y="179" text-anchor="end">eth_getLogs</text>
+<text class="ph" x="218" y="194" text-anchor="end">warm</text>
+<rect class="b-go" x="230" y="170" width="186.6" height="9"><title>Go: 3.95 ms</title></rect>
+<text class="v" x="422.6" y="179">3.95 ms</text>
+<rect class="b-rust" x="230" y="184" width="43.3" height="9"><title>Rust: 0.546 ms</title></rect>
+<text class="v vr" x="279.3" y="193">0.546 ms</text>
+<text class="ratio" x="790" y="187" text-anchor="end">7.2×</text>
+<text class="m" x="218" y="221" text-anchor="end">eth_getBlockByHash</text>
+<text class="ph" x="218" y="236" text-anchor="end">cold</text>
+<rect class="b-go" x="230" y="212" width="337.8" height="9"><title>Go: 31.9 ms</title></rect>
+<text class="v" x="573.8" y="221">31.9 ms</text>
+<rect class="b-rust" x="230" y="226" width="208.5" height="9"><title>Rust: 5.35 ms</title></rect>
+<text class="v vr" x="444.5" y="235">5.35 ms</text>
+<text class="ratio" x="790" y="229" text-anchor="end">6.0×</text>
+<text class="m" x="218" y="263" text-anchor="end">eth_feeHistory</text>
+<text class="ph" x="218" y="278" text-anchor="end">warm</text>
+<rect class="b-go" x="230" y="254" width="182.6" height="9"><title>Go: 3.74 ms</title></rect>
+<text class="v" x="418.6" y="263">3.74 ms</text>
+<rect class="b-rust" x="230" y="268" width="66.5" height="9"><title>Rust: 0.752 ms</title></rect>
+<text class="v vr" x="302.5" y="277">0.752 ms</text>
+<text class="ratio" x="790" y="271" text-anchor="end">5.0×</text>
+<text class="m" x="218" y="305" text-anchor="end">eth_getTransactionReceipt</text>
+<text class="ph" x="218" y="320" text-anchor="end">warm</text>
+<rect class="b-go" x="230" y="296" width="203.1" height="9"><title>Go: 4.96 ms</title></rect>
+<text class="v" x="439.1" y="305">4.96 ms</text>
+<rect class="b-rust" x="230" y="310" width="89.3" height="9"><title>Rust: 1.03 ms</title></rect>
+<text class="v vr" x="325.3" y="319">1.03 ms</text>
+<text class="ratio" x="790" y="313" text-anchor="end">4.8×</text>
+<text class="m" x="218" y="347" text-anchor="end">eth_getStorageAt</text>
+<text class="ph" x="218" y="362" text-anchor="end">first read</text>
+<rect class="b-go" x="230" y="338" width="447.4" height="9"><title>Go: 145 ms</title></rect>
+<text class="v" x="683.4" y="347">145 ms</text>
+<rect class="b-rust" x="230" y="352" width="349.3" height="9"><title>Rust: 37.4 ms</title></rect>
+<text class="v vr" x="585.3" y="361">37.4 ms</text>
+<text class="ratio" x="790" y="355" text-anchor="end">3.9×</text>
+<text class="m" x="218" y="389" text-anchor="end">eth_getBalance</text>
+<text class="ph" x="218" y="404" text-anchor="end">after a new block</text>
+<rect class="b-go" x="230" y="380" width="433.1" height="9"><title>Go: 119 ms</title></rect>
+<text class="v" x="669.1" y="389">119 ms</text>
+<rect class="b-rust" x="230" y="394" width="346.1" height="9"><title>Rust: 35.8 ms</title></rect>
+<text class="v vr" x="582.1" y="403">35.8 ms</text>
+<text class="ratio" x="790" y="397" text-anchor="end">3.3×</text>
+<text class="m" x="218" y="431" text-anchor="end">eth_getStorageAt</text>
+<text class="ph" x="218" y="446" text-anchor="end">warm</text>
+<rect class="b-go" x="230" y="422" width="107.2" height="9"><title>Go: 1.32 ms</title></rect>
+<text class="v" x="343.2" y="431">1.32 ms</text>
+<rect class="b-rust" x="230" y="436" width="49.0" height="9"><title>Rust: 0.59 ms</title></rect>
+<text class="v vr" x="285.0" y="445">0.59 ms</text>
+<text class="ratio" x="790" y="439" text-anchor="end">2.2×</text>
 </svg>
-      <figcaption>Median time per request on a logarithmic axis. Longer bars are slower.</figcaption>
-    </figure>
-    <div class="cards two">
-      <article>
-        <h3>Where no difference was shown</h3>
-        <p>In the other 13 request types the rule fixed before the runs showed no difference. Six warm reads had Rust
-          medians at 36% to 52% of the Go medians, but eight pairs were too few to show it. In one, a first
-          <code>eth_getCode</code>, the Rust median was slower: <strong>81 ms against 72 ms</strong>.</p>
-      </article>
-      <article>
-        <h3>What was not measured</h3>
-        <p>Later commits, including 0.1.0 and 0.2.0, were not re-measured, and the Go service has since moved to Go
-          1.27 and newer modules. The method, raw data and the command that rebuilds the report are in the
-          <a href="https://github.com/TheDarkLightX/LitePulse/tree/main/bench/results/2026-12-04">benchmark record</a>.</p>
-      </article>
+        <figcaption>Median time per request, logarithmic axis. Shorter bars are faster.</figcaption>
+      </figure>
+      <div class="cells two">
+        <article>
+          <p class="k">Ties</p>
+          <h3>Where no difference was shown</h3>
+          <p>In the other 13 request types the rule fixed before the runs showed no difference. Six warm reads had Rust
+            medians at 36% to 52% of the Go medians, but eight pairs were too few to show it. In one, a first
+            <code>eth_getCode</code>, the Rust median was slower: <strong>81 ms against 72 ms</strong>.</p>
+        </article>
+        <article>
+          <p class="k">Scope</p>
+          <h3>What was not measured</h3>
+          <p>Later commits, including 0.1.0 and 0.2.0, were not re-measured, and the Go service has since moved to Go
+            1.27 and newer modules. The method, raw data and the command that rebuilds the report are in the
+            <a href="https://github.com/TheDarkLightX/LitePulse/tree/main/bench/results/2026-12-04">benchmark record</a>.</p>
+        </article>
+      </div>
     </div>
   </div>
 </section>
 
-<section id="checks" class="band">
-  <div class="wrap">
-    <h2>How it is checked</h2>
-    <p class="section-lede">A light client is only useful if its answers are right. Every check below runs in the
-      public repository, and every result links to its run.</p>
-    <div class="cards two">
-      <article>
-        <h3>Same answers as the Go service</h3>
-        <p>Before each release, a conformance workflow installs both services on PulseChain mainnet, samples real
-          requests, pins them to a block and asks both. On the 0.2.0 candidate all 41 block-pinned and all 20 constant
-          answers were identical, with 0 different, and the scan of results and logs for peer addresses passed.</p>
-        <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909584489">Conformance run 47909584489</a> · <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/bench/COMPARE.md">method</a></p>
-      </article>
-      <article>
-        <h3>Decision cores checked by Verus</h3>
-        <p>The Rust code that admits an answer only for its pinned root, walks a trie along the committed key, links a
-          parent header, bounds head age, evicts the oldest cache entry and reserves a status slot carries Verus
-          contracts. The same bodies compile into the service, and CI checks them with a pinned Verus release.</p>
-        <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/RELIABILITY.md#checked-rust-decisions">Proof scope and trusted boundaries</a></p>
-      </article>
-      <article>
-        <h3>Faults, replayed exactly</h3>
-        <p>Refused connections, silent and stalled peers, empty and oversize replies, invalid proofs, proofs for
-          another root, every ordered pair of two peer faults, peers leaving and returning, and abrupt stops. Each check
-          expects zero wrong answers and ends with a correct one.</p>
-        <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/RELIABILITY.md#faults-and-their-checks">Fault table</a> · <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909572464">reliability run</a></p>
-      </article>
-      <article>
-        <h3>A supply chain you can rebuild</h3>
-        <p>The toolchain is pinned, dependencies are locked and checked for advisories, CI actions are pinned to
-          commits, and the installer checks each archive against its checksum before installing it. Safe Rust
-          throughout the verification kernel, which is <code>no_std</code>.</p>
-        <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/deny.toml">Dependency policy</a> · <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/deploy/install.sh">installer</a></p>
-      </article>
+<section id="checks" class="section alt">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">03 · Checks</p>
+      <h2>Every result links to its run.</h2>
+    </div>
+    <div class="body">
+      <p class="lead">A light client is only useful if its answers are right. Every check below runs in the public
+        repository.</p>
+      <div class="cells two">
+        <article>
+          <p class="k">Conformance</p>
+          <h3>Same answers as the Go service</h3>
+          <p>Before each release, a workflow installs both services on PulseChain mainnet, samples real requests, pins
+            them to a block and asks both. On the 0.2.0 candidate all 41 block-pinned and all 20 constant answers were
+            identical, with 0 different, and the scan of results and logs for peer addresses passed.</p>
+          <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909584489">Run 47909584489</a> · <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/bench/COMPARE.md">Method</a></p>
+        </article>
+        <article>
+          <p class="k">Verus</p>
+          <h3>Decision cores with proofs</h3>
+          <p>The Rust code that admits an answer only for its pinned root, walks a trie along the committed key, links a
+            parent header, bounds head age, evicts the oldest cache entry and reserves a status slot carries Verus
+            contracts. The same bodies compile into the service, and CI checks them with a pinned Verus release.</p>
+          <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/RELIABILITY.md#checked-rust-decisions">Proof scope and trusted boundaries</a></p>
+        </article>
+        <article>
+          <p class="k">Reliability</p>
+          <h3>Faults, replayed exactly</h3>
+          <p>Refused connections, silent and stalled peers, empty and oversize replies, invalid proofs, proofs for
+            another root, every ordered pair of two peer faults, peers leaving and returning, and abrupt stops. Each
+            check expects zero wrong answers and ends with a correct one.</p>
+          <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/RELIABILITY.md#faults-and-their-checks">Fault table</a> · <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/47909572464">Reliability run</a></p>
+        </article>
+        <article>
+          <p class="k">Supply chain</p>
+          <h3>Rebuildable from source</h3>
+          <p>The toolchain is pinned, dependencies are locked and checked for advisories, CI actions are pinned to
+            commits, and the installer checks each archive against its checksum before installing it. The verification
+            kernel is safe Rust and <code>no_std</code>.</p>
+          <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/blob/main/deny.toml">Dependency policy</a> · <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/deploy/install.sh">Installer</a></p>
+        </article>
+      </div>
     </div>
   </div>
 </section>
 
-<section id="start">
-  <div class="wrap">
-    <h2>Get started</h2>
-    <ol class="steps">
-      <li>
-        <h3>Install</h3>
-        <p>On Linux with systemd, one command installs LitePulse and lighthouse-pulse as services and waits until
-          LitePulse answers a balance read it has verified. Run it as root for system services, or as yourself for user
-          services. To see the plan without installing, end the command with <code>sh -s -- --dry-run</code> instead of <code>sh</code>.</p>
-        <div class="install small">
-          <button class="copy" type="button" data-copy="install-cmd-2">Copy</button>
-          <pre><code id="install-cmd-2">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
-        </div>
-      </li>
-      <li>
-        <h3>Wait for the first verified read</h3>
-        <p>LitePulse is ready once it has found peers that serve state and checked a read against the head. That can take from a few minutes to about an hour:
-          in the 0.2.0 dial measurements the default mode's mean time to its first verified read was 200.5 s,
-          and two earlier mainnet runs took 934 s and 3,358 s. Open <code>http://127.0.0.1:8545</code> in a browser to
-          watch the dashboard.</p>
-      </li>
-      <li>
-        <h3>Point your wallet at it</h3>
-        <dl class="kv">
-          <dt>RPC URL</dt><dd><code>http://127.0.0.1:8545</code></dd>
-          <dt>Chain ID</dt><dd><code>369</code></dd>
-          <dt>Currency</dt><dd><code>PLS</code></dd>
-        </dl>
-        <p>For testnet v4, install with <code>--network pulsechain-testnet-v4</code>. Prefer Docker, or building from
-          source? See the <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/README.md">service reference</a>.</p>
-      </li>
-    </ol>
+<section id="start" class="section">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">04 · Get started</p>
+      <h2>Three steps.</h2>
+    </div>
+    <div class="body">
+      <ol class="steps">
+        <li>
+          <h3>Install</h3>
+          <p>On Linux with systemd, one command installs LitePulse and lighthouse-pulse as services and waits until
+            LitePulse answers a balance read it has verified. Run it as root for system services, or as yourself for
+            user services. To see the plan without installing, end the command with <code>sh -s -- --dry-run</code>
+            instead of <code>sh</code>.</p>
+          <div class="install small">
+            <button class="copy" type="button" data-copy="install-cmd-2">Copy</button>
+            <pre><code id="install-cmd-2">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
+          </div>
+        </li>
+        <li>
+          <h3>Wait for the first verified read</h3>
+          <p>LitePulse is ready once it has found peers that serve state and checked a read against the head. That can
+            take from a few minutes to about an hour: in the 0.2.0 dial measurements the default mode's mean time to its
+            first verified read was 200.5 s, and two earlier mainnet runs took 934 s and 3,358 s. Open
+            <code>http://127.0.0.1:8545</code> in a browser to watch the dashboard.</p>
+        </li>
+        <li>
+          <h3>Point your wallet at it</h3>
+          <dl class="kv">
+            <dt>RPC URL</dt><dd><code>http://127.0.0.1:8545</code></dd>
+            <dt>Chain ID</dt><dd><code>369</code></dd>
+            <dt>Currency</dt><dd><code>PLS</code></dd>
+          </dl>
+          <p>For testnet v4, install with <code>--network pulsechain-testnet-v4</code>. Prefer Docker, or building from
+            source? See the <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/README.md">service reference</a>.</p>
+        </li>
+      </ol>
+    </div>
   </div>
 </section>
 
-<section id="limits" class="band">
-  <div class="wrap">
-    <h2>What it does not do</h2>
-    <ul class="limits">
-      <li><strong>No history.</strong> State reads cover recent blocks only, and blocks, receipts and logs a recent
-        window. There is no archive, <code>debug_*</code>, <code>trace_*</code>, <code>eth_getProof</code>, filters or
-        subscriptions. Use an explorer for history.</li>
-      <li><strong>It trusts consensus.</strong> The head comes from your consensus client and the checkpoint it syncs
-        from. LitePulse does not re-execute blocks.</li>
-      <li><strong>It depends on peers.</strong> A cold read costs a network round trip, and LitePulse needs peers that
-        serve state. Without them it refuses rather than guesses.</li>
-      <li><strong>It is for one person.</strong> A private endpoint for your own wallet and scripts, not a public RPC
-        for many users. Do not expose it to the internet.</li>
-      <li><strong>It is new.</strong> Experimental, with no independent security audit. Provided as is, without
-        warranty; you are responsible for any transaction you send through it.</li>
-    </ul>
+<section id="limits" class="section alt">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">05 · Limits</p>
+      <h2>What it does not do.</h2>
+    </div>
+    <div class="body">
+      <ul class="limits">
+        <li><strong>No history.</strong> State reads cover recent blocks only, and blocks, receipts and logs a recent
+          window. There is no archive, <code>debug_*</code>, <code>trace_*</code>, <code>eth_getProof</code>, filters or
+          subscriptions. Use an explorer for history.</li>
+        <li><strong>It trusts consensus.</strong> The head comes from your consensus client and the checkpoint it syncs
+          from. LitePulse does not re-execute blocks.</li>
+        <li><strong>It depends on peers.</strong> A cold read costs a network round trip, and LitePulse needs peers that
+          serve state. Without them it refuses rather than guesses.</li>
+        <li><strong>It is for one person.</strong> A private endpoint for your own wallet and scripts, not a public RPC
+          for many users. Do not expose it to the internet.</li>
+        <li><strong>It is new.</strong> Experimental, with no independent security audit. Provided as is, without
+          warranty; you are responsible for any transaction you send through it.</li>
+      </ul>
+    </div>
   </div>
 </section>
 
-<section id="credit">
-  <div class="wrap credit">
-    <h2>Credit</h2>
-    <p>LitePulse started as a fork of <a href="https://gitlab.com/DevJuyoung/pulsechain-lite-rpc">PulseChain Lite RPC</a>
-      by DevJuyoung. The Go service in the repository is their work, and so is the idea everything here builds on: a
-      private RPC that trusts only a consensus client and checks whatever peers send. Thank you, DevJuyoung.</p>
+<section id="credit" class="section">
+  <div class="wrap split">
+    <div class="side">
+      <p class="eyebrow">06 · Credit</p>
+      <h2>Thank you, DevJuyoung.</h2>
+    </div>
+    <div class="body">
+      <p class="lead">LitePulse started as a fork of
+        <a href="https://gitlab.com/DevJuyoung/pulsechain-lite-rpc">PulseChain Lite RPC</a> by DevJuyoung. The Go
+        service in the repository is their work, and so is the idea everything here builds on: a private RPC that
+        trusts only a consensus client and checks whatever peers send.</p>
+    </div>
   </div>
 </section>
 

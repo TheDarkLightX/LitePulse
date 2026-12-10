@@ -1,3 +1,5 @@
+<img src="site/litepulse-icon.svg" alt="" width="72" height="72">
+
 # LitePulse
 
 LitePulse is a light JSON-RPC client for PulseChain: your own endpoint for wallets, dapps and scripts, without a
