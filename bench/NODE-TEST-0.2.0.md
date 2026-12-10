@@ -46,25 +46,64 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://rpc.pulsechain.com -X POST \
 `rpc.pulsechain.com` is the **reference node** for comparisons. It is PulseChain's public full-node RPC, used here
 only as a test oracle. If either request fails, report BLOCKED and stop.
 
+The HTTPS checks can pass through a proxy even when direct peer sockets are blocked. Before installing,
+check TCP against three [Go-Pulse mainnet bootstrap endpoints](https://gitlab.com/pulsechaincom/go-pulse/-/blob/f1426c51/params/bootnodes.go).
+This opens an outbound TCP connection only; it sends no application data.
+
+```sh
+perl -MIO::Socket::INET -MErrno=ENETUNREACH,EACCES,EPERM -e '
+  my ($ok, $blocked) = (0, 0);
+  for my $ip (@ARGV) {
+    my $s = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => 30303,
+                                 Proto => "tcp", Timeout => 5);
+    if ($s) { print "$ip:30303 connected\n"; ++$ok; close $s; next; }
+    my ($n, $msg) = (0 + $!, "$!");
+    print "$ip:30303 errno=$n $msg\n";
+    ++$blocked if $n == ENETUNREACH || $n == EACCES || $n == EPERM;
+  }
+  exit($ok ? 0 : $blocked == @ARGV ? 2 : 1);
+' 5.9.124.244 148.251.54.222 65.108.236.231 > "$OUT/peer-preflight.txt" 2>&1
+rc=$?
+cat "$OUT/peer-preflight.txt"
+printf 'peer_preflight_exit=%s\n' "$rc" >> "$OUT/peer-preflight.txt"
+```
+
+Exit 2 is **BLOCKED**: the machine rejected direct peer networking. Stop before installation. Exit 1 is
+inconclusive: a peer can be offline or can decline TCP. Check the runner's network policy or use known live
+PulseChain peers before deciding. Exit 0 confirms TCP reach to at least one endpoint, not protocol handshakes,
+UDP discovery, or peer readiness. Do not open inbound ports to make this pass.
+
 ## Step 1: install
 
 With systemd, run the documented one-line installer as a normal user, so it creates user services:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh -s -- --dry-run 2>&1 | tee $OUT/install-dry-run.txt
-curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh 2>&1 | tee $OUT/install.txt
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh -o "$OUT/install.sh" || exit 1
+sh "$OUT/install.sh" --dry-run > "$OUT/install-dry-run.txt" 2>&1
+rc=$?; printf 'installer_exit=%s\n' "$rc" >> "$OUT/install-dry-run.txt"
+cat "$OUT/install-dry-run.txt"; [ "$rc" -eq 0 ] || exit "$rc"
+sh "$OUT/install.sh" > "$OUT/install.txt" 2>&1
+rc=$?; printf 'installer_exit=%s\n' "$rc" >> "$OUT/install.txt"
+cat "$OUT/install.txt"; [ "$rc" -eq 0 ] || exit "$rc"
 ```
 
 The second command waits until LitePulse answers a balance read it has verified. Let it wait (see the time bound in
 step 2).
 
 **C1 install:** PASS if the dry run exits 0 and prints two unit files, and the install exits 0 after reporting a
-verified balance. Record the elapsed time from the install command to its exit.
+verified balance. Record the elapsed time from the install command to its exit. To follow progress without
+losing the installer's exit code, use `tail -f "$OUT/install.txt"` in a separate terminal.
 
 ### Fallback without systemd
 
-The installer refuses with `systemd is not running`; record that line. Then run the same programs in the foreground
-yourself:
+A real service install needs systemd. Use the branch's updated wrapper with `--dry-run` to render and save
+both unit files without starting anything, then run the same release programs in the foreground. If using the
+v0.2.0-tagged wrapper, its dry run also refuses without systemd; after verifying and unpacking both archives,
+get the same preview with `"$LP" service install --lighthouse "$PWD/lighthouse" --dry-run` instead.
+
+The binaries below are Linux binaries. On an Apple Silicon Mac, use an ARM64 Linux VM with outbound peer TCP
+and UDP discovery; rerun Step 0 inside the guest. A native macOS build is a separate test and cannot qualify the
+published Linux installer.
 
 ```sh
 V=v0.2.0; A=$(uname -m | sed 's/amd64/x86_64/;s/arm64/aarch64/')
@@ -81,14 +120,15 @@ openssl rand -hex 32 > jwt.hex
 LH_BINARY=$PWD/lighthouse LH_NETWORK=pulsechain LH_CHECKPOINT_URL=https://checkpoint.pulsechain.com \
 LH_EXECUTION_ENDPOINT=http://127.0.0.1:8551 LH_JWT=$PWD/jwt.hex LH_HTTP_ADDRESS=127.0.0.1 LH_HTTP_PORT=5052 \
 LH_P2P_PORT=9000 LH_FRESH_START=true LH_DB_BUDGET_MB=2000 LH_DATADIR=$PWD/lighthouse-data \
+LH_CHECK_SECONDS=300 CL_TARGET_PEERS=50 LIGHTHOUSE_EXTRA_FLAGS='--disable-deposit-contract-sync --disable-upnp' \
   nohup sh lighthouse-run.sh > $OUT/lighthouse.log 2>&1 &
 nohup "$LP" --network pulsechain --listen 127.0.0.1:8545 --beacon http://127.0.0.1:5052 \
   --datadir $PWD/litepulse-data --disk.watch $PWD/lighthouse-data \
   --authrpc.listen 127.0.0.1:8551 --authrpc.jwtsecret $PWD/jwt.hex > $OUT/litepulse.log 2>&1 &
 ```
 
-These are the settings the installer writes into its two units; compare them with `install-dry-run.txt`. If the
-dry-run's `ExecStart` or `Environment=` lines differ, use the dry-run's. For C1 in the fallback: PASS if both checksums
+Compare these settings with the two units in `install-dry-run.txt`, adapting paths to the scratch directory.
+Keep `--disable-upnp` in the foreground test so it does not request inbound port mappings. For C1 in the fallback: PASS if both checksums
 match and both processes keep running.
 
 ## Step 2: wait for readiness

@@ -34,7 +34,6 @@ class InstallerTest(unittest.TestCase):
                 self.assertIn(fix, result.stderr)
                 self.assertNotIn("Downloading", result.stdout)
 
-    @unittest.skipUnless(Path("/run/systemd/system").is_dir(), "installer requires systemd")
     def test_checksum_is_bound_to_the_selected_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -44,11 +43,10 @@ class InstallerTest(unittest.TestCase):
             elsewhere.write_bytes(b"different bytes")
             digest = hashlib.sha256(elsewhere.read_bytes()).hexdigest()
             wanted.with_suffix(".gz.sha256").write_text(f"{digest}  {elsewhere}\n")
-            result = self.run_installer("--archive", str(wanted), cwd=root)
+            result = self.run_installer("--dry-run", "--archive", str(wanted), cwd=root)
             self.assertEqual(result.returncode, 1)
             self.assertIn("archive checksum mismatch", result.stderr)
 
-    @unittest.skipUnless(Path("/run/systemd/system").is_dir(), "installer requires systemd")
     def test_archive_must_have_a_unique_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "release.tar.gz"
@@ -69,8 +67,15 @@ class InstallerTest(unittest.TestCase):
                     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                     archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n")
                     result = self.run_installer(
-                        "--archive", str(archive), "--lighthouse-archive", "missing-lighthouse",
+                        "--dry-run", "--archive", str(archive), "--lighthouse-archive", "missing-lighthouse",
                     )
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(message, result.stderr)
                     self.assertNotIn("Downloading", result.stdout)
+
+    @unittest.skipIf(Path("/run/systemd/system").is_dir(), "systemd is running")
+    def test_real_install_requires_running_systemd_before_downloading(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("systemd is not running", result.stderr)
+        self.assertNotIn("Downloading", result.stdout)
