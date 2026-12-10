@@ -1,0 +1,136 @@
+# The final node test of bench/NODE-TEST-0.2.0.md on a fresh GitHub-hosted Ubuntu machine,
+# which runs systemd and can open peer connections: install the PUBLISHED release with the
+# documented one-line installer, wait for readiness, compare answers with a reference node at a
+# pinned block (bench/node_test.py), check the dashboard, restart, compare again, uninstall.
+# Push a branch named node-test/... to run it, or start it from the Actions tab once it is on
+# main. It sends no transaction except one deliberately invalid one, which must be refused.
+# The steps print no service log or status body, so no peer address appears in the public log.
+name: Node test
+
+on:
+  push:
+    branches: ["node-test/**"]
+  workflow_dispatch:
+    inputs:
+      installer_ref:
+        description: Git ref the installer is downloaded from, as a user would (default main)
+        required: false
+      job_minutes:
+        description: Minutes the job may run (default GitHub's limit for one job)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  node:
+    name: Published release against a reference node
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # Written once so that timeout-minutes and the deadline below read the same value. The
+        # default is GitHub's limit for one job on a hosted runner. The time to the first verified
+        # read has no measured upper bound, so the waits use what the job has left.
+        job_minutes: ["${{ inputs.job_minutes || 360 }}"]
+    timeout-minutes: ${{ fromJSON(matrix.job_minutes) }}
+    defaults:
+      run:
+        # GitHub's bash runs with -eo pipefail, so a failing check piped into tee fails its step.
+        shell: bash
+    env:
+      INSTALLER_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ inputs.installer_ref || 'main' }}/deploy/install.sh
+      JOB_MINUTES: ${{ matrix.job_minutes }}
+      RESULTS: ${{ github.workspace }}/node-test-results
+    steps:
+      - name: Set the deadline for every wait
+        # The job limit, less the 200 s the two services may take to stop (TimeoutStopSec 3 min for
+        # lighthouse and 20 s for LitePulse in the units the installer writes), as in install.yml.
+        run: echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record the machine
+        run: |
+          mkdir -p "$RESULTS"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "installer: $INSTALLER_URL"
+            echo "runner: $ImageOS $ImageVersion, $(uname -srm)"
+            echo "systemd: $(systemctl --version | head -n 1)"
+            echo "CPUs: $(nproc), memory: $(awk '/^MemTotal/ { print $2, $3 }' /proc/meminfo)"
+          } | tee "$RESULTS/summary.txt"
+      - name: Preflight, can this machine reach PulseChain peers
+        run: python3 bench/node_test.py preflight | tee -a "$RESULTS/summary.txt"
+      - name: Name the lighthouse-pulse archive the installer pins
+        id: lighthouse
+        run: |
+          curl -fsSL "$INSTALLER_URL" -o "$RUNNER_TEMP/install.sh"
+          echo "installer sha256: $(sha256sum < "$RUNNER_TEMP/install.sh" | cut -d' ' -f1)" | tee -a "$RESULTS/summary.txt"
+          value() { sed -n "s/^$1=//p" "$RUNNER_TEMP/install.sh"; }
+          echo "file=lighthouse-$(value LIGHTHOUSE_VERSION)-x86_64-unknown-linux-gnu-portable.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(value LIGHTHOUSE_SHA256_X86_64)" >> "$GITHUB_OUTPUT"
+          echo "version=$(grep -o 'LITEPULSE_VERSION:-v[0-9.]*' "$RUNNER_TEMP/install.sh" | cut -d- -f2)" >> "$GITHUB_OUTPUT"
+      # GitLab.com allows an address 60 unauthenticated requests an hour and runners share
+      # addresses, so the Install workflow saves the archive; reuse it when present. The installer
+      # checks it against its own checksum either way.
+      - name: Restore the lighthouse-pulse archive the Install workflow saved
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: ${{ steps.lighthouse.outputs.file }}-${{ steps.lighthouse.outputs.sha256 }}
+      - name: C1 install the published release with one command
+        env:
+          FILE: ${{ steps.lighthouse.outputs.file }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+          VERSION: ${{ steps.lighthouse.outputs.version }}
+        run: |
+          options=()
+          if [ "$HIT" = true ]; then options=(--lighthouse-archive "$RUNNER_TEMP/lighthouse/$FILE"); fi
+          echo "release: $VERSION; lighthouse archive from $([ "$HIT" = true ] && echo 'the saved copy' || echo 'the installer download')" | tee -a "$RESULTS/summary.txt"
+          start=$(date +%s)
+          sudo env LITEPULSE_WAIT=$((CHECK_DEADLINE - $(date +%s))) sh "$RUNNER_TEMP/install.sh" "${options[@]}" \
+            > "$RESULTS/install.txt" 2>&1 || { echo "C1: FAIL installer exit $?" | tee -a "$RESULTS/summary.txt"; exit 1; }
+          echo "C1: PASS installed and verified a balance read in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+      - name: C2 ready
+        run: python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
+      - name: C10 dashboard, status and metrics
+        run: python3 bench/node_test.py surface | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
+      - name: C3 to C9 compare with the reference node, round 1
+        run: python3 bench/node_test.py compare --round round-1 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: C11 restart both services, then ready again
+        run: |
+          sudo systemctl restart litepulse-lighthouse.service litepulse.service
+          python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
+      - name: C11 compare with the reference node after the restart, round 2
+        run: python3 bench/node_test.py compare --round round-2 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: Peak memory
+        if: always()
+        run: |
+          echo "memory: $(systemctl show -p MemoryPeak,NRestarts litepulse.service | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
+      - name: Uninstall with --purge
+        if: always()
+        run: |
+          if [ -x /usr/local/bin/litepulse ]; then
+            sudo /usr/local/bin/litepulse service uninstall --purge > "$RESULTS/uninstall.txt" 2>&1
+          fi
+          left=$(ls -d /usr/local/bin/litepulse /usr/local/lib/litepulse /var/lib/litepulse \
+            /etc/systemd/system/litepulse.service /etc/systemd/system/litepulse-lighthouse.service 2>/dev/null || true)
+          if [ -z "$left" ]; then echo "uninstall: PASS nothing left"; else echo "uninstall: FAIL left $left"; fi |
+            tee -a "$RESULTS/summary.txt"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-test-results-${{ github.run_id }}
+          path: node-test-results
+          if-no-files-found: error
+      - name: Unit states after a failure
+        if: failure()
+        # Properties only: `systemctl status` would list command lines, and the lighthouse launcher
+        # passes remembered peers' addresses on lighthouse's command line.
+        run: |
+          systemctl show -p LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts \
+            litepulse.service litepulse-lighthouse.service || true

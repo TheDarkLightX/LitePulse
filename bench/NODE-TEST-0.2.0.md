@@ -12,6 +12,18 @@ ready to launch only if every check passes and nothing returns a wrong answer.
 - Release: https://github.com/TheDarkLightX/LitePulse/releases/tag/v0.2.0 (tag on commit `ce41096`)
 - Quick start: `crates/litepulse/QUICKSTART.md`. Service reference: `crates/litepulse/README.md`.
 
+## Where to run it
+
+LitePulse needs **direct** outbound connections to PulseChain peers: TCP and UDP to port 30303 and others. Many
+cloud sandboxes allow only HTTPS through a proxy, and there LitePulse can't find peers. Either:
+
+- **GitHub Actions (recommended):** push any branch named `node-test/...`. The
+  [Node test workflow](../.github/workflows/node-test.yml) runs these steps against the published release on a
+  fresh Ubuntu runner with systemd, and uploads the results as an artifact. On main, it can also be started
+  from the Actions tab.
+- **A Linux machine or VM** with direct outbound network access, following the steps by hand or with
+  `bench/node_test.py` (Python 3, standard library only).
+
 ## Rules
 
 1. **Don't change LitePulse.** Use the published installer and binaries. If something fails, record it; don't
@@ -67,6 +79,10 @@ rc=$?
 cat "$OUT/peer-preflight.txt"
 printf 'peer_preflight_exit=%s\n' "$rc" >> "$OUT/peer-preflight.txt"
 ```
+
+From a checkout of the repository, `python3 bench/node_test.py preflight` runs the same check against every
+mainnet bootnode in the vendored `params/bootnodes.go`, with go-pulse's 15 s dial timeout, and uses the same exit
+codes.
 
 Exit 2 is **BLOCKED**: the machine rejected direct peer networking. Stop before installation. Exit 1 is
 inconclusive: a peer can be offline or can decline TCP. Check the runner's network policy or use known live
@@ -157,6 +173,9 @@ Compare answers at one **shared block hash**, not just the same height:
 3. At that same block, pick at least one ERC-20 contract for which the reference returns a 32-byte result
    from both calls in C6. A contract can have code without implementing ERC-20. Record the address,
    calldata and reference results before grading LitePulse.
+
+`python3 bench/node_test.py compare --round round-1` runs this whole step with these rules and saves every
+pair of replies.
 
 Use `{"blockHash":H,"requireCanonical":true}` for state reads and calls where both endpoints support it.
 For methods that require a number, or if the reference does not support the hash selector, use the same
