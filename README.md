@@ -8,6 +8,8 @@ only after checking it against a state root named by an unmodified consensus cli
 LitePulse is an independent open-source project affiliated with the PulseChain community, licensed under
 Apache-2.0.
 
+Website: [thedarklightx.github.io/LitePulse](https://thedarklightx.github.io/LitePulse/).
+
 ## Credit
 
 LitePulse started as a fork of [PulseChain Lite RPC](https://gitlab.com/DevJuyoung/pulsechain-lite-rpc) by
@@ -109,6 +111,7 @@ pulselite/              the Go service (from upstream); every Go dependency is v
 deploy/                 Compose files, scripts and proxy for the Go service (from upstream), and LitePulse's
                         installer, systemd unit, Dockerfile, Compose overlay and their check scripts
 pulsechain-mainnet/     PulseChain mainnet node configuration and notes, as shipped upstream
+site/                   the project website, published to GitHub Pages by .github/workflows/pages.yml
 third_party/            patched copies of three Rust crates (see each PATCHED.md), used through
                         [patch.crates-io] in Cargo.toml
 ```
