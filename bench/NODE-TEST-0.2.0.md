@@ -1,0 +1,167 @@
+# LitePulse 0.2.0: final node test
+
+## Goal
+
+This runbook is written for an agent or a person running the test unattended on a fresh Linux machine.
+
+Install the **published** LitePulse v0.2.0 the way a new user would, run it as a PulseChain mainnet node, and
+check that its answers are right. Report each check as PASS, FAIL or BLOCKED, with the raw output saved. LitePulse is
+ready to launch only if every check passes and nothing returns a wrong answer.
+
+- Repository: https://github.com/TheDarkLightX/LitePulse (public, Apache-2.0)
+- Release: https://github.com/TheDarkLightX/LitePulse/releases/tag/v0.2.0 (tag on commit `ce41096`)
+- Quick start: `crates/litepulse/QUICKSTART.md`. Service reference: `crates/litepulse/README.md`.
+
+## Rules
+
+1. **Don't change LitePulse.** Use the published installer and binaries. If something fails, record it; don't
+   patch it. A workaround is allowed only for a limit of the test machine, such as missing systemd (see the fallback).
+2. **No money.** Never send a transaction that could spend funds. Only the deliberately invalid
+   `eth_sendRawTransaction` in check C9 is allowed.
+3. **Outbound only.** Don't open inbound ports or expose port 8545. LitePulse listens on 127.0.0.1.
+4. **Tell environment from product.** If the sandbox blocks the network LitePulse needs (outbound TCP to port 30303
+   and other peer ports, UDP for discovery, HTTPS to checkpoint.pulsechain.com), mark the affected checks BLOCKED,
+   say what was blocked, and stop. That is not a LitePulse failure.
+5. **Save everything** under one folder, `$OUT` (for example `~/litepulse-final-test`): commands, outputs and logs.
+6. **Clean up at the end** (step 6), also after a failure.
+
+## Requirements
+
+- Linux on x86-64 or arm64. systemd is preferred; without it, use the fallback.
+- `curl`, `tar`, `sha256sum`, `perl` and `jq`. Install `jq` if it is missing; it is only for reading results.
+- About 4 GB of free disk and 2 GB of RAM. lighthouse's database is capped at 2,000 MB by the installer's
+  `LH_DB_BUDGET_MB`, and LitePulse's peak memory was 76.0 MB in conformance run 47563225083.
+
+## Step 0: environment probe (2 minutes)
+
+Record `uname -a`, `nproc`, `free -m`, `df -h ~`, `systemctl --version` (or its absence) and `ps -p 1 -o comm=`.
+Then check outbound reach:
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' https://checkpoint.pulsechain.com/eth/v1/node/version
+curl -sS -o /dev/null -w '%{http_code}\n' https://rpc.pulsechain.com -X POST \
+  -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+```
+
+`rpc.pulsechain.com` is the **reference node** for comparisons. It is PulseChain's public full-node RPC, used here
+only as a test oracle. If either request fails, report BLOCKED and stop.
+
+## Step 1: install
+
+With systemd, run the documented one-line installer as a normal user, so it creates user services:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh -s -- --dry-run 2>&1 | tee $OUT/install-dry-run.txt
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh 2>&1 | tee $OUT/install.txt
+```
+
+The second command waits until LitePulse answers a balance read it has verified. Let it wait (see the time bound in
+step 2).
+
+**C1 install:** PASS if the dry run exits 0 and prints two unit files, and the install exits 0 after reporting a
+verified balance. Record the elapsed time from the install command to its exit.
+
+### Fallback without systemd
+
+The installer refuses with `systemd is not running`; record that line. Then run the same programs in the foreground
+yourself:
+
+```sh
+V=v0.2.0; A=$(uname -m | sed 's/amd64/x86_64/;s/arm64/aarch64/')
+mkdir -p $OUT/run && cd $OUT/run
+curl -fsSLO https://github.com/TheDarkLightX/LitePulse/releases/download/$V/litepulse-$V-$A-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/TheDarkLightX/LitePulse/releases/download/$V/litepulse-$V-$A-unknown-linux-musl.tar.gz.sha256
+sha256sum -c litepulse-$V-$A-unknown-linux-musl.tar.gz.sha256          # must print OK
+tar xzf litepulse-$V-$A-unknown-linux-musl.tar.gz
+LP=$PWD/litepulse-$V-$A-unknown-linux-musl/litepulse
+# lighthouse-pulse v2.5.1: read the URL and SHA-256 for your architecture from deploy/install.sh at tag v0.2.0
+# (LIGHTHOUSE_BASE, LIGHTHOUSE_SHA256_*). Download, check the hash, unpack.
+curl -fsSLO https://raw.githubusercontent.com/TheDarkLightX/LitePulse/v0.2.0/deploy/consensus/lighthouse-run.sh
+openssl rand -hex 32 > jwt.hex
+LH_BINARY=$PWD/lighthouse LH_NETWORK=pulsechain LH_CHECKPOINT_URL=https://checkpoint.pulsechain.com \
+LH_EXECUTION_ENDPOINT=http://127.0.0.1:8551 LH_JWT=$PWD/jwt.hex LH_HTTP_ADDRESS=127.0.0.1 LH_HTTP_PORT=5052 \
+LH_P2P_PORT=9000 LH_FRESH_START=true LH_DB_BUDGET_MB=2000 LH_DATADIR=$PWD/lighthouse-data \
+  nohup sh lighthouse-run.sh > $OUT/lighthouse.log 2>&1 &
+nohup "$LP" --network pulsechain --listen 127.0.0.1:8545 --beacon http://127.0.0.1:5052 \
+  --datadir $PWD/litepulse-data --disk.watch $PWD/lighthouse-data \
+  --authrpc.listen 127.0.0.1:8551 --authrpc.jwtsecret $PWD/jwt.hex > $OUT/litepulse.log 2>&1 &
+```
+
+These are the settings the installer writes into its two units; compare them with `install-dry-run.txt`. If the
+dry-run's `ExecStart` or `Environment=` lines differ, use the dry-run's. For C1 in the fallback: PASS if both checksums
+match and both processes keep running.
+
+## Step 2: wait for readiness
+
+Poll `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8545/ready` every 30 s until it returns 200. Every 5
+minutes, save `curl -s http://127.0.0.1:8545/api/status` to `$OUT/status-<minute>.json`.
+
+**Time bound: 75 minutes, adjustable.** The longest recorded time from start to the first verified read is 3,358 s
+(56 min, conformance run 47563225083). The 0.2.0 dial measurements averaged 200.5 s. The remaining ~19 minutes are an
+allowance, not a measurement. If the bound passes, don't call it a failure yet: save the last status. Its blockers and
+next steps say what LitePulse is waiting for, usually peers that serve state. Report it as **C2 TIMEOUT** with that
+status.
+
+**C2 ready:** PASS if `/ready` returns 200 within the bound. Record the minutes it took.
+
+## Step 3: correctness against the reference node
+
+Compare answers at one **pinned block**, so both nodes answer about the same state:
+
+1. `N` = LitePulse's `eth_blockNumber`, minus 2.
+2. Get block `N` with full transactions from LitePulse (`eth_getBlockByNumber [N, true]`).
+3. From its transactions, take up to 10 sender addresses, up to 10 recipient addresses, and up to 5 recipients that
+   are contracts (`eth_getCode` not `0x` at the reference).
+
+For each request below, ask LitePulse and the reference with the same parameters, using the hex `N` (never
+`latest`). Save both JSON replies.
+
+| Check | Requests | PASS when |
+|---|---|---|
+| C3 chain | `eth_chainId`, `net_version` | `0x171` / `369`, equal to the reference |
+| C4 balances, nonces | `eth_getBalance`, `eth_getTransactionCount` for every sampled address at `N` | every result identical |
+| C5 code, storage | `eth_getCode` for each contract; `eth_getStorageAt` slots `0x0`, `0x1` and `0x2` | identical |
+| C6 calls | `eth_call` at `N` to each contract with `data` = `0x18160ddd` (`totalSupply()`), and to `0x70a08231` + a 32-byte-padded sampled address (`balanceOf`) | identical result, or both errors |
+| C7 blocks, receipts, logs | `eth_getBlockByNumber [N,false]`, `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` for 5 transactions in `N`, `eth_getBlockReceipts [N]`, `eth_getLogs {fromBlock:N-5,toBlock:N}` | identical (compare the canonical JSON: `jq -S`) |
+| C8 fees | `eth_feeHistory [5, N, [25,50,75]]` | identical |
+| C9 invalid send | `eth_sendRawTransaction ["0x00"]` | an error, never a transaction hash |
+
+Write `$OUT/compare.txt`: one line per request with `same`, `different` or `unavailable`.
+
+- **`different` is a FAIL.** Save both full replies.
+- **`unavailable`** means LitePulse refused with a `-32000` error, for example data outside its recent window or
+  no free peer. It is not a wrong answer. Ask once more after 30 s and count it. Report the refusal messages.
+- Large `eth_getLogs` ranges are allowed to be refused.
+
+Repeat step 3 one more time with a new `N`, at least 10 minutes later.
+
+## Step 4: dashboard and status
+
+- **C10:** `http://127.0.0.1:8545/` with `Accept: text/html` returns the dashboard page (HTML, title `LitePulse`).
+  `/api/status` parses as JSON and shows readiness true. `/metrics` returns text.
+- If a headless browser is available, take a screenshot of the dashboard and save it.
+
+## Step 5: restart
+
+- **C11:** restart both services: `systemctl --user restart litepulse-lighthouse litepulse`, or in the fallback stop
+  and start both processes. Wait for `/ready` within the same bound, then repeat C4 for three addresses at a new
+  `N`. PASS if it is ready again and the answers are identical.
+- Record LitePulse's peak memory: `VmHWM` from `/proc/<pid>/status`, or systemd's `MemoryPeak`.
+
+## Step 6: clean up (always)
+
+- With systemd: `litepulse service uninstall --purge` (or `~/.local/bin/litepulse service uninstall --purge`).
+  Then confirm the units and `~/.local/share/litepulse` are gone.
+- In the fallback: stop both processes and delete `$OUT/run` after saving the logs.
+- Keep `$OUT` and its results; delete everything else the test created.
+
+## Report
+
+Reply with:
+
+1. **Verdict:** READY TO LAUNCH (every check PASS) / NOT READY (list the FAILs) / BLOCKED (environment).
+2. A table with C1 to C11: result, one-line evidence and the file name in `$OUT`.
+3. The numbers: minutes to ready (C2, C11); counts of `same`, `different` and `unavailable` in each comparison
+   round; peak memory.
+4. Every `different` pair in full, and every refusal message.
+5. The environment probe from step 0, and anything confusing in the install or the docs a new user would trip on.
