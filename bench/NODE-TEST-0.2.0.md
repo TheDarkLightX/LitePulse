@@ -146,22 +146,30 @@ status.
 
 ## Step 3: correctness against the reference node
 
-Compare answers at one **pinned block**, so both nodes answer about the same state:
+Compare answers at one **shared block hash**, not just the same height:
 
-1. `N` = LitePulse's `eth_blockNumber`, minus 2.
-2. Get block `N` with full transactions from LitePulse (`eth_getBlockByNumber [N, true]`).
-3. From its transactions, take up to 10 sender addresses, up to 10 recipient addresses, and up to 5 recipients that
-   are contracts (`eth_getCode` not `0x` at the reference).
+1. Start at `N` = LitePulse's `eth_blockNumber`, minus 2. Fetch block `N` from both endpoints and save both
+   replies. Proceed only when both report the same non-null hash `H` and state root. If the hashes differ,
+   choose an earlier common block inside LitePulse's recent window or retry after the heads converge.
+   If the hashes match but the state roots differ, save both replies and record a C7 failure.
+2. Fetch the full transactions by `H` from LitePulse. Take up to 10 sender addresses, up to 10 recipient
+   addresses, and up to 5 recipients that are contracts (`eth_getCode` not `0x` at the reference).
+3. At that same block, pick at least one ERC-20 contract for which the reference returns a 32-byte result
+   from both calls in C6. A contract can have code without implementing ERC-20. Record the address,
+   calldata and reference results before grading LitePulse.
 
-For each request below, ask LitePulse and the reference with the same parameters, using the hex `N` (never
-`latest`). Save both JSON replies.
+Use `{"blockHash":H,"requireCanonical":true}` for state reads and calls where both endpoints support it.
+For methods that require a number, or if the reference does not support the hash selector, use the same
+hex `N` on both endpoints, never `latest`. Recheck block `N` on both endpoints after each round. If either
+canonical hash has changed or cannot be confirmed, save the replies separately and retry the round
+before scoring it. Keep both endpoints' raw JSON replies; compare the RPC result, not the envelope.
 
 | Check | Requests | PASS when |
 |---|---|---|
 | C3 chain | `eth_chainId`, `net_version` | `0x171` / `369`, equal to the reference |
 | C4 balances, nonces | `eth_getBalance`, `eth_getTransactionCount` for every sampled address at `N` | every result identical |
 | C5 code, storage | `eth_getCode` for each contract; `eth_getStorageAt` slots `0x0`, `0x1` and `0x2` | identical |
-| C6 calls | `eth_call` at `N` to each contract with `data` = `0x18160ddd` (`totalSupply()`), and to `0x70a08231` + a 32-byte-padded sampled address (`balanceOf`) | identical result, or both errors |
+| C6 calls | At the shared block, `eth_call` with `data` = `0x18160ddd` (`totalSupply()`) and with `data` = `0x70a08231` plus a 32-byte-padded sampled address (`balanceOf`) | Both successful results match the reference for at least one ERC-20 fixture. Report expected reverts separately; matching errors cannot pass C6. |
 | C7 blocks, receipts, logs | `eth_getBlockByNumber [N,false]`, `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` for 5 transactions in `N`, `eth_getBlockReceipts [N]`, `eth_getLogs {fromBlock:N-5,toBlock:N}` | identical (compare the canonical JSON: `jq -S`) |
 | C8 fees | `eth_feeHistory [5, N, [25,50,75]]` | identical |
 | C9 invalid send | `eth_sendRawTransaction ["0x00"]` | an error, never a transaction hash |
@@ -185,7 +193,7 @@ Repeat step 3 one more time with a new `N`, at least 10 minutes later.
 
 - **C11:** restart both services: `systemctl --user restart litepulse-lighthouse litepulse`, or in the fallback stop
   and start both processes. Wait for `/ready` within the same bound, then repeat C4 for three addresses at a new
-  `N`. PASS if it is ready again and the answers are identical.
+  `N`. PASS if it is ready again and the answers are identical at a shared block hash, checked as in Step 3.
 - Record LitePulse's peak memory: `VmHWM` from `/proc/<pid>/status`, or systemd's `MemoryPeak`.
 
 ## Step 6: clean up (always)
