@@ -19,6 +19,9 @@ Rules for `compare`, as in bench/NODE-TEST-0.2.0.md:
   one side returns (such as a field the reference's client version adds) are listed as shape notes.
 - different: a shared key, a list or a value differs. This is a failure.
 - unavailable: one side refused with -32000 or gave no reply, after one retry. Not a wrong answer.
+- eth_feeHistory rewards that differ are recomputed by go-ethereum's percentile rule (the Go
+  service's) from the reference's block and receipts; LitePulse must match that rule. The reference
+  (Erigon at the time of writing) can compute some percentiles differently.
 - C6 passes only when at least one ERC-20 contract answers both calls with a result on both nodes;
   two matching errors are reported but cannot pass it.
 """
@@ -70,6 +73,8 @@ ABI_WORD_HEX = 64  # One 32-byte ABI word.
 STORAGE_SLOTS = ("0x0", "0x1", "0x2")
 FEE_PERCENTILES = [25, 50, 75]
 LOG_RANGE_BLOCKS = 5
+# keccak256("Transfer(address,address,uint256)"), the ERC-20 Transfer event topic.
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 # Requests go straight to each URL, never through an environment proxy.
 OPENER = build_opener(ProxyHandler({}))
@@ -167,6 +172,54 @@ def padded(address):
     return "0x" + address[2:].lower().rjust(ABI_WORD_HEX, "0")
 
 
+def geth_rewards(reference, number, percentiles):
+    """A block's rewards by go-ethereum's eth/gasprice/feehistory.go rule (the Go service's
+    pulselite/internal/rpcapi/eth.go rewards), from the reference's block and receipts."""
+    block = value(reference, "eth_getBlockByNumber", [number, True])
+    receipts = value(reference, "eth_getBlockReceipts", [number])
+    if not block or receipts is None or len(receipts) != len(block["transactions"]):
+        return None
+    if not block["transactions"]:
+        return ["0x0"] * len(percentiles)
+    base = int(block["baseFeePerGas"], 16)
+    tips = []
+    for tx, receipt in zip(block["transactions"], receipts):
+        if "maxPriorityFeePerGas" in tx:
+            tip = min(int(tx["maxPriorityFeePerGas"], 16), int(tx["maxFeePerGas"], 16) - base)
+        else:
+            tip = int(tx["gasPrice"], 16) - base
+        tips.append((tip, int(receipt["gasUsed"], 16)))
+    tips.sort(key=lambda item: item[0])  # Stable, as slices.SortStableFunc.
+    rewards, index, total = [], 0, tips[0][1]
+    for p in percentiles:
+        threshold = int(int(block["gasUsed"], 16) * p / 100)
+        while total < threshold and index < len(tips) - 1:
+            index += 1
+            total += tips[index][1]
+        rewards.append(hex(tips[index][0]))
+    return rewards
+
+
+def arbitrate_fees(replies, params, reference):
+    """For an eth_feeHistory reward difference: (verdict, notes) by go-ethereum's rule, or None."""
+    ours, theirs = (r.get("result") for r in replies)
+    if not ours or not theirs or ours.get("reward") == theirs.get("reward"):
+        return None
+    rest = [{k: v for k, v in r.items() if k != "reward"} for r in (ours, theirs)]
+    if not agree(rest[0], rest[1], "result", []):
+        return None
+    notes = []
+    oldest = int(ours["oldestBlock"], 16)
+    for row, (mine, other) in enumerate(zip(ours["reward"], theirs["reward"])):
+        if mine == other:
+            continue
+        expected = geth_rewards(reference, hex(oldest + row), params[2])
+        if expected != mine:
+            return "different", [f"result.reward[{row}]: {mine} against the reference {other}; go-ethereum's rule gives {expected}"]
+        notes.append(f"arbitrated: result.reward[{row}] {mine} matches go-ethereum's rule; the reference's {other} does not")
+    return "same", notes
+
+
 def shared_block(reference):
     """(number, hash, failure): a block both nodes hold with the same hash and state root."""
     head = int(call(LITEPULSE, "eth_blockNumber", [])["result"], 16)
@@ -197,6 +250,13 @@ def plan(block, at, reference, caps):
             contracts.append(address)
         if not tokens and is_word(value(reference, "eth_call", [{"to": address, "data": SELECTOR_TOTAL_SUPPLY}, at])):
             tokens.append(address)
+    if not tokens:
+        # Few transactions can leave no token among the recipients: take one from the block's Transfer logs.
+        logs = value(reference, "eth_getLogs", [{"blockHash": block["hash"], "topics": [TRANSFER_TOPIC]}]) or []
+        for emitter in dict.fromkeys(log["address"] for log in logs):
+            if is_word(value(reference, "eth_call", [{"to": emitter, "data": SELECTOR_TOTAL_SUPPLY}, at])):
+                tokens.append(emitter)
+                break
     accounts = list(dict.fromkeys(senders + recipients[: caps.recipients]))
     holder = senders[0] if senders else accounts[0] if accounts else "0x" + "00" * 20
     requests = [("C3", "eth_chainId", []), ("C3", "net_version", [])]
@@ -240,6 +300,8 @@ def one_round(args, out):
     with open(out / f"{args.round}.jsonl", "w") as rows:
         for check, method, params in requests:
             verdict, notes, replies = pair(method, params, args.reference)
+            if method == "eth_feeHistory" and verdict == "different" and succeeded(replies):
+                verdict, notes = arbitrate_fees(replies, params, args.reference) or (verdict, notes)
             if method == "eth_chainId" and replies[0] is not None and replies[0].get("result") != CHAIN_ID:
                 verdict, notes = "different", notes + [f"chain ID is not {CHAIN_ID}"]
             if check == "C6" and params[0]["to"] in tokens:

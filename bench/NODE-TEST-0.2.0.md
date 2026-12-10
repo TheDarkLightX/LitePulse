@@ -190,7 +190,7 @@ before scoring it. Keep both endpoints' raw JSON replies; compare the RPC result
 | C5 code, storage | `eth_getCode` for each contract; `eth_getStorageAt` slots `0x0`, `0x1` and `0x2` | identical |
 | C6 calls | At the shared block, `eth_call` with `data` = `0x18160ddd` (`totalSupply()`) and with `data` = `0x70a08231` plus a 32-byte-padded sampled address (`balanceOf`) | Both successful results match the reference for at least one ERC-20 fixture. Report expected reverts separately; matching errors cannot pass C6. |
 | C7 blocks, receipts, logs | `eth_getBlockByNumber [N,false]`, `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` for 5 transactions in `N`, `eth_getBlockReceipts [N]`, `eth_getLogs {fromBlock:N-5,toBlock:N}` | identical (compare the canonical JSON: `jq -S`) |
-| C8 fees | `eth_feeHistory [5, N, [25,50,75]]` | identical |
+| C8 fees | `eth_feeHistory [5, N, [25,50,75]]` | identical; where only `reward` differs, LitePulse matches go-ethereum's percentile rule recomputed from the reference's block and receipts (the reference runs Erigon, which can differ) |
 | C9 invalid send | `eth_sendRawTransaction ["0x00"]` | an error, never a transaction hash |
 
 Write `$OUT/compare.txt`: one line per request with `same`, `different` or `unavailable`.

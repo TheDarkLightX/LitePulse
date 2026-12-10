@@ -2,6 +2,9 @@
 
 import unittest
 
+from unittest.mock import patch
+
+import node_test
 from node_test import AVAILABILITY_CODE, classify, padded
 
 
@@ -60,6 +63,33 @@ class PaddedTest(unittest.TestCase):
         word = padded("0xABCDEF0000000000000000000000000000000001")
         self.assertEqual(len(word), 2 + 64)
         self.assertTrue(word.endswith("abcdef0000000000000000000000000000000001"))
+
+
+class GethRewardsTest(unittest.TestCase):
+    """The go-ethereum percentile rule: tips sorted, weighted by receipt gas, against block gasUsed."""
+
+    def rewards(self, txs, gas_used, percentiles):
+        block = {"baseFeePerGas": hex(100), "gasUsed": hex(gas_used),
+                 "transactions": [{"maxPriorityFeePerGas": hex(tip), "maxFeePerGas": hex(10**6)} for tip, _ in txs]}
+        receipts = [{"gasUsed": hex(gas)} for _, gas in txs]
+        replies = {"eth_getBlockByNumber": block, "eth_getBlockReceipts": receipts}
+        with patch.object(node_test, "value", lambda _url, method, _params: replies[method]):
+            return node_test.geth_rewards("reference", "0x1", percentiles)
+
+    def test_zero_tips_that_fill_the_lowest_quarter_give_a_zero_25th_percentile(self):
+        # The case from Node test run 48669511307: zero tips hold 28% of the block's gas.
+        txs = [(0, 28), (5, 72)]
+        self.assertEqual(self.rewards(txs, 100, [25, 50, 75]), ["0x0", "0x5", "0x5"])
+
+    def test_the_fee_cap_limits_the_tip(self):
+        block = {"baseFeePerGas": hex(100), "gasUsed": hex(10),
+                 "transactions": [{"maxPriorityFeePerGas": hex(50), "maxFeePerGas": hex(120)}]}
+        replies = {"eth_getBlockByNumber": block, "eth_getBlockReceipts": [{"gasUsed": hex(10)}]}
+        with patch.object(node_test, "value", lambda _url, method, _params: replies[method]):
+            self.assertEqual(node_test.geth_rewards("reference", "0x1", [50]), [hex(20)])
+
+    def test_an_empty_block_rewards_zero(self):
+        self.assertEqual(self.rewards([], 0, [25, 75]), ["0x0", "0x0"])
 
 
 if __name__ == "__main__":
