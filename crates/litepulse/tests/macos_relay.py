@@ -6,6 +6,7 @@ never loaded. Both the Beacon HTTP endpoint and the sole static execution peer
 are local fixtures. There is no connection to a public RPC or execution peer.
 """
 import argparse
+from functools import partial
 import os
 from pathlib import Path
 import platform
@@ -17,11 +18,10 @@ import subprocess
 import tempfile
 from urllib.request import ProxyHandler, build_opener, install_opener
 
-from loopback_faults import GRACE, until, verify_relay
+from loopback_faults import until, verify_relay
 
 LAUNCHCTL = "/bin/launchctl"
 PREFIX = "io.github.thedarklightx.litepulse"
-START_TIMEOUT = 20  # Generated RPC plist's ExitTimeOut; also bounds startup here.
 # Deliberate allowlist: a future plist that can change fixture isolation needs
 # manual review before any of its arguments or environment reach launchd.
 RPC_KEYS = {
@@ -72,27 +72,46 @@ def fixture_plist(preview, label, installed, data, log, beacon_url, endpoint, en
     return job
 
 
-def launchctl(*args):
-    return subprocess.run([LAUNCHCTL, *args], check=True, capture_output=True, text=True,
-                          timeout=START_TIMEOUT + GRACE)
+def positive_seconds(text):
+    seconds = int(text)
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("needs a positive whole number of seconds")
+    return seconds
 
 
-def unload_rpc(target):
-    launchctl("bootout", target)
+def unload_allowance(job):
+    """Seconds to wait for launchd to remove the job, as the Rust controller allows: the plist's
+    ExitTimeOut until launchd sends SIGKILL, then the same again for the killed job to be reaped.
+    A killed job runs no handlers, so its teardown is no longer than the orderly exit that
+    ExitTimeOut was sized for."""
+    timeout = job["ExitTimeOut"]
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError("the RPC LaunchAgent needs a positive ExitTimeOut")
+    return 2 * timeout
+
+
+def launchctl(seconds, *args):
+    """One launchctl call, bounded by the phase it belongs to: startup or unload."""
+    return subprocess.run([LAUNCHCTL, *args], check=True, capture_output=True, text=True, timeout=seconds)
+
+
+def unload_rpc(target, allowance):
+    # bootout can wait for the job to exit, so it gets the whole unload allowance.
+    launchctl(allowance, "bootout", target)
 
     def absent():
         result = subprocess.run([LAUNCHCTL, "print", target], capture_output=True, text=True,
-                                timeout=START_TIMEOUT)
+                                timeout=allowance)
         if result.returncode == 0:
             return False
         if result.returncode != 113 and "Could not find service" not in result.stderr:
             result.check_returncode()
         return True
 
-    until(absent, START_TIMEOUT + GRACE)
+    until(absent, allowance)
 
 
-def start_rpc(stack, binary, root, beacon, endpoint, enabled):
+def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
     instance = "relay-" + secrets.token_hex(8)
     mode = "on" if enabled else "off"
     home = root / f"home-{mode}"
@@ -111,7 +130,7 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled):
         [binary, "service", "install", "--dry-run", "--lighthouse", home / "not-installed",
          "--listen", "127.0.0.1:8545", "--engine-port", "8551",
          "--beacon-port", str(beacon.server_port), *options],
-        cwd=home, check=True, capture_output=True, timeout=START_TIMEOUT,
+        cwd=home, check=True, capture_output=True, timeout=start_timeout,
         env=dict(os.environ, LITEPULSE_MACOS_INSTANCE=instance, LITEPULSE_MACOS_HOME=str(home)),
     ).stdout
     for directory in (installed.parent, data / "litepulse", data / "lighthouse", logs):
@@ -120,18 +139,19 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled):
     with open(data / "jwt.hex", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as jwt:
         jwt.write(secrets.token_hex(32) + "\n")
     job = fixture_plist(preview, label, installed, data, log, beacon.url, endpoint, enabled)
+    allowance = unload_allowance(job)
     # Keep generated plists outside the login's LaunchAgents directory. Only the
     # unique fixture RPC label is ever bootstrapped, then booted out on context exit.
     path = home / (job["Label"] + ".plist")
     with path.open("xb") as plan:
         plistlib.dump(job, plan)
     domain = f"gui/{os.getuid()}"
-    launchctl("bootstrap", domain, str(path))
-    stack.callback(unload_rpc, f"{domain}/{job['Label']}")
+    launchctl(start_timeout, "bootstrap", domain, str(path))
+    stack.callback(unload_rpc, f"{domain}/{job['Label']}", allowance)
     try:
         match = until(
             lambda: log.exists() and re.search(r"LitePulse listening on (127\.0\.0\.1:\d+)", log.read_text()),
-            START_TIMEOUT,
+            start_timeout,
         )
     except AssertionError as error:
         raise AssertionError(log.read_text() if log.exists() else "RPC LaunchAgent did not start") from error
@@ -143,6 +163,10 @@ def main():
     parser.add_argument("--service", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--peer", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--tmpdir", type=lambda path: Path(path).resolve(), required=True)
+    # No measured startup time exists for this fixture on a hosted Mac, so the caller sets it;
+    # a start that takes longer fails the fixture.
+    parser.add_argument("--start-timeout", type=positive_seconds, required=True, metavar="SECONDS",
+                        help="how long the RPC LaunchAgent may take to listen")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or os.getuid() == 0:
         parser.error("use native Python on macOS as the logged-in Apple Silicon desktop user")
@@ -150,9 +174,10 @@ def main():
         parser.error("do not disable fixture assertions with Python -O")
     install_opener(build_opener(ProxyHandler({})))
     try:
-        launchctl("print", f"gui/{os.getuid()}")
+        launchctl(args.start_timeout, "print", f"gui/{os.getuid()}")
         with tempfile.TemporaryDirectory(dir=args.tmpdir, prefix="litepulse-macos-relay-") as temporary:
-            verify_relay(args, Path(temporary).resolve(), run_service=start_rpc)
+            verify_relay(args, Path(temporary).resolve(),
+                         run_service=partial(start_rpc, start_timeout=args.start_timeout))
     except subprocess.CalledProcessError as error:
         stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else error.stderr
         parser.exit(1, f"{error}: {stderr}\n")

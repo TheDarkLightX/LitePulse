@@ -11,8 +11,9 @@ Team ID from the authenticated release instructions. The installer verifies
 the checksum, signature and Gatekeeper assessment before running the package.
 Install as the logged-in user. The two LaunchAgents start at login.
 
---no-wait returns once the agents are loaded. Otherwise wait up to 4500 seconds
-for a verified balance. Service options include --dry-run, --network, --listen,
+--no-wait returns once the agents are loaded. Otherwise wait for a verified
+balance up to the --wait SECONDS given among the service options, or else up to
+4500 seconds. Service options include --dry-run, --network, --listen,
 --engine-port, --beacon-port, --p2p-port, --enable-transaction-relay,
 and --no-transaction-relay. Relay defaults to disabled.
 HELP
@@ -36,10 +37,18 @@ for argument in "$@"; do
         --lighthouse|--lighthouse=*) fail "the installer uses the verified Lighthouse program in the image" ;;
     esac
 done
+# bench/NODE-TEST-0.2.0.md, step 2: the 75-minute bound. The longest recorded time from start
+# to the first verified read is 3,358 s (conformance run 47563225083); the rest is an allowance.
+default_wait=4500
 if [ "${1:-}" = --no-wait ]; then
     shift
 else
-    set -- "$@" --wait 4500
+    # The service parser keeps the last --wait, so add the default only when none was given.
+    waits=
+    for argument in "$@"; do
+        [ "$argument" != --wait ] || waits=yes
+    done
+    [ -n "$waits" ] || set -- "$@" --wait "$default_wait"
 fi
 
 expected=$(/usr/bin/awk '

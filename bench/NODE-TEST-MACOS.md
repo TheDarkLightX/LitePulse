@@ -127,16 +127,28 @@ successful 32-byte ERC-20 responses from the same contract at the pinned block. 
 search includes Transfer logs, and its fee-history rule arbitrates reward-only differences with
 go-ethereum’s percentile calculation. Retain those notes alongside the raw replies.
 
+The grader loads the comparison driver from a clean export of the pinned commit, so local edits in
+`$PR_CHECKOUT` do not change it. Each round also saves `launchctl print` of the RPC agent and reads
+the relay switch from the loaded job's arguments. The block below runs in a subshell and stops at the
+first failing step. Round 2 starts no earlier than 600 seconds after the recorded start of round 1,
+the spacing of `bench/NODE-TEST-0.2.0.md` at the pinned commit.
+
 ~~~sh
-python3 bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" \
-  --out "$OUT" --round round-1 > "$OUT/round-1.log" 2>&1
-# Allow at least 600 seconds between round starts.
-python3 bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" \
-  --out "$OUT" --round round-2 > "$OUT/round-2.log" 2>&1
-"$lp" service restart > "$OUT/restart.txt" 2>&1
-"$lp" service status --wait 4500 >> "$OUT/restart.txt" 2>&1
-python3 bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" \
-  --out "$OUT" --restart-from "$OUT/round-2.jsonl" > "$OUT/restart-balances.log" 2>&1
+(
+  set -eu
+  grade() {
+    python3 bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" --out "$OUT" "$@"
+  }
+  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-1 > "$OUT/round-1.log" 2>&1
+  # The recorded start has a fraction; the added second covers the part cut by `cut`.
+  next=$(( $(cut -d. -f1 "$OUT/round-1.started") + 600 + 1 ))
+  now=$(date +%s)
+  [ "$now" -ge "$next" ] || sleep $(( next - now ))
+  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-2 > "$OUT/round-2.log" 2>&1
+  "$lp" service restart > "$OUT/restart.txt" 2>&1
+  "$lp" service status --wait 4500 >> "$OUT/restart.txt" 2>&1
+  grade --restart-from "$OUT/round-2.jsonl" > "$OUT/restart-balances.log" 2>&1
+) || echo "stopped: see the last log in $OUT"
 ~~~
 
 Also save the dashboard HTML (with `Accept: text/html`), the readiness JSON and the metrics response.
@@ -166,9 +178,9 @@ Check the dashboard title, `ready: true`, and text metrics. Exercise the remaini
 | C4 balances and nonces | Successful matching results at the shared canonical hash in both rounds. |
 | C5 code and storage | Successful matching contract code and slots 0, 1 and 2 in both rounds. |
 | C6 ERC-20 calls | Matching successful totalSupply and balanceOf at one contract in each round. |
-| C7 blocks, receipts and logs | Same canonical block hash and state root, matching results and retained raw replies. |
+| C7 blocks, receipts and logs | Same canonical block hash and state root, and matching successful results for every C7 method, including transaction and receipt lookups. A block without transactions is BLOCKED. Retained raw replies. |
 | C8 fees | Matching fee history in both rounds, with any reward-only difference checked by the pinned PR's go-ethereum rule. |
-| C9 invalid transaction | Local call with `0x00` returns an error and relay remains disabled. |
+| C9 invalid transaction | Local call with `0x00` returns error -32000 `unsupported transaction type 0x0`, and the loaded RPC agent's arguments include `--no-transaction-relay`. |
 | C10 surface | Dashboard, status JSON with readiness true, and text metrics. |
 | C11 restart | Both agents restart, recover readiness, and three previous sample addresses match at a fresh shared canonical hash. |
 
@@ -178,13 +190,17 @@ non-loopback reachability and the native Apple Silicon build as additional rows.
 
 ## Deterministic lifecycle regression
 
-Run `python3.12 -B bench/macos_lifecycle_model.py --depth 12` for the bounded
-launchd model. It reports the shortest legacy restart trace, the patched
-replay, the states and edges explored, and the representative restart,
-child exit, handled rollback and interrupted-install retry traces.
+Run `python3.12 -B bench/macos_lifecycle_model.py` for the launchd model. Its
+state space is finite, so by default the search runs until no state is left
+unexplored and reports `"closed": true`. `--depth N` bounds the trace length
+instead. It reports the shortest legacy restart trace, the patched replay, the
+states and edges explored, and the representative restart, child exit, handled
+rollback and interrupted-install retry traces.
 The Rust tests exercise the unload wait against simulated launchd replies.
 
 On the disposable live instance, save the first Lighthouse child's command line,
 the launcher and child PIDs, and the device and inode of the warmed Beacon store
 before and after an upgrade and restart. The generated Mac LaunchAgent keeps the
-store. The stock Linux launcher retains its existing sampled re-checkpoint policy.
+store across restarts and upgrades and re-checkpoints only once it passes the
+saved Beacon budget. The stock Linux launcher retains its existing sampled
+re-checkpoint policy.

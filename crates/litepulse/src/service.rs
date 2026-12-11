@@ -1222,7 +1222,7 @@ fn poll_status(
     record: &Record,
     wait: Option<WaitLimit>,
 ) -> Result<i32, Box<dyn Error>> {
-    poll_status_with(record, wait, || {
+    poll_status_with(record, wait, false, || {
         Ok(UNITS
             .iter()
             .map(|&unit| {
@@ -1245,9 +1245,14 @@ struct ServiceState {
     description: String,
 }
 
+/// `require_beacon` adds a reachable lighthouse REST probe to the success
+/// condition. launchd reports the launcher shell's PID, which outlives a
+/// stopped lighthouse child, so the macOS backend sets it; systemd's unit
+/// states keep the Linux condition as it was.
 fn poll_status_with(
     record: &Record,
     wait: Option<WaitLimit>,
+    require_beacon: bool,
     services: impl Fn() -> Result<Vec<ServiceState>, Box<dyn Error>>,
 ) -> Result<i32, Box<dyn Error>> {
     let started = Instant::now();
@@ -1281,13 +1286,16 @@ fn poll_status_with(
             Ok((true, _)) => Some(balance(record.listen)),
             _ => None,
         };
-        let good = running && matches!(checked, Some(Ok(_)));
+        let good = running && matches!(checked, Some(Ok(_))) && (!require_beacon || beacon.is_ok());
         let in_time = wait
             .is_some_and(|WaitLimit(limit)| limit.is_none_or(|limit| started.elapsed() < limit));
         if !good && !failed && in_time {
             let waiting = match &ready {
                 Ok((_, waiting)) if !waiting.is_empty() => waiting.join("; "),
-                Ok(_) => "the balance check".to_owned(),
+                Ok(_) => match (&checked, &beacon) {
+                    (Some(Ok(_)), Err(error)) => format!("lighthouse-pulse REST: {error}"),
+                    _ => "the balance check".to_owned(),
+                },
                 Err(error) => {
                     format!("LitePulse: {error}. Check the service with litepulse service logs.")
                 }
@@ -1862,5 +1870,50 @@ mod tests {
         let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no head yet"}}"#;
         let (address, _) = serve_once(http("200 OK", &pinned, error));
         assert!(balance(address).unwrap_err().contains("no head yet"));
+    }
+
+    #[test]
+    fn status_success_can_require_the_beacon_probe() {
+        // LitePulse answers readiness and a verified balance; nothing listens
+        // on the Beacon REST port.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listen = listener.local_addr().unwrap();
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let beacon_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let ready = r#"{"ready":true,"checks":[]}"#;
+        let hash = format!("0x{}", "ab".repeat(32));
+        let pinned = format!("x-litepulse-state-block-hash: {hash}\r\n");
+        let result = r#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#;
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).unwrap();
+                let answer = if request[..read].starts_with(b"GET /ready") {
+                    http("200 OK", "", ready)
+                } else {
+                    http("200 OK", &pinned, result)
+                };
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let record = Record {
+            listen,
+            beacon_port,
+            ..Record::default()
+        };
+        let running = || {
+            Ok(vec![ServiceState {
+                name: "unit".to_owned(),
+                running: true,
+                failed: false,
+                description: "running".to_owned(),
+            }])
+        };
+        // systemd's condition is unchanged; launchd's adds the Beacon probe.
+        assert_eq!(poll_status_with(&record, None, false, running).unwrap(), 0);
+        assert_eq!(poll_status_with(&record, None, true, running).unwrap(), 1);
+        server.join().unwrap();
     }
 }

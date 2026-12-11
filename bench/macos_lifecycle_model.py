@@ -215,14 +215,20 @@ def healthy(relay=False):
 
 
 def check(depth, fixed):
+    """Breadth-first search from the start states. The state space is finite and each state is
+    expanded once, so with no depth bound the search ends when every reachable state is explored."""
     starts = (healthy(), healthy(True), State())
     visited = set(starts)
     queue = deque((initial, ()) for initial in starts)
     states, outcomes, edges, failures = set(), Counter(), set(), {}
+    cut = False
+    reached = 0
     while queue:
         before, trace = queue.popleft()
         states.update((before.rpc.value, before.launcher.value))
-        if len(trace) >= depth:
+        reached = max(reached, len(trace))
+        if depth is not None and len(trace) >= depth:
+            cut = True
             continue
         for action in ACTIONS:
             result = transition(before, action, fixed)
@@ -239,7 +245,8 @@ def check(depth, fixed):
             if after not in visited:
                 visited.add(after)
                 queue.append((after, next_trace))
-    return {"states": len(visited), "edges": len(edges), "job_states": sorted(states),
+    return {"states": len(visited), "edges": len(edges), "closed": not cut, "depth_reached": reached,
+            "job_states": sorted(states),
             "outcomes": dict(sorted(outcomes.items())), "violations": failures}
 
 
@@ -274,13 +281,16 @@ def representative_traces():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--depth", type=int, default=12)
+    parser.add_argument("--depth", type=int,
+                        help="bound the trace length; by default explore every reachable state")
     args = parser.parse_args()
-    if not 5 <= args.depth <= 15:
-        parser.error("choose a model depth from 5 through 15")
+    if args.depth is not None and args.depth < 1:
+        parser.error("--depth needs a positive number of steps")
     old = check(args.depth, False)
     new = check(args.depth, True)
     diagnostic = "restart-registered while an old label is stopping or absent"
+    if diagnostic not in old["violations"]:
+        parser.error(f"--depth {args.depth} is too small to reach the legacy restart trace; raise or omit it")
     shortest = old["violations"][diagnostic]
     old_replay, fixed_replay = replay(shortest, False), replay(shortest, True)
     assert old_replay[-1]["violations"] == [diagnostic]

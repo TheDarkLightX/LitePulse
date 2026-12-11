@@ -10,7 +10,12 @@ fail() { printf 'macOS package: %s\n' "$*" >&2; exit 1; }
 build=$(CDPATH= cd -- "$1" && pwd -P)
 case $2 in /*) image=$2 ;; *) image=$PWD/$2 ;; esac
 case $image in *.dmg) ;; *) fail "use a .dmg output name" ;; esac
+marker=$image.partial
+[ ! -e "$marker" ] || fail "an earlier run did not finish publishing $image; remove $marker, and $image and $image.sha256 if present"
 [ ! -e "$image" ] && [ ! -e "$image.sha256" ] || fail "choose a new output name"
+destination=$(CDPATH= cd -- "$(dirname -- "$image")" && pwd -P) || fail "the output directory must exist"
+image=$destination/$(basename -- "$image")
+marker=$image.partial
 identity=$3
 profile=$4
 [ -n "$identity" ] && [ -n "$profile" ] || fail "an authorized Developer ID identity and notary profile are required"
@@ -18,8 +23,23 @@ manifest="$build/payload.sha256"
 [ -f "$manifest" ] && [ ! -L "$manifest" ] || fail "a successful build's payload.sha256 is required"
 [ -d "$build/payload" ] && [ ! -L "$build/payload" ] || fail "build payload is missing"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/litepulse-package.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# Reserve the output name until both files are published. noclobber makes the shell create the
+# marker exclusively, so two runs cannot share one name.
+( set -C; : > "$marker" ) 2>/dev/null || fail "another run is publishing $image"
+published=
+linked_sidecar=
+linked_image=
+cleanup() {
+    if [ "$published" != yes ]; then
+        [ -z "$linked_image" ] || rm -f "$image"
+        [ -z "$linked_sidecar" ] || rm -f "$image.sha256"
+        rm -f "$marker"
+    fi
+    [ -z "${work:-}" ] || rm -rf "$work"
+}
+trap cleanup EXIT
+# Stage on the destination filesystem so publication is a pair of hard links.
+work=$(mktemp -d "$destination/.litepulse-package.XXXXXX")
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 mkdir "$work/payload"
@@ -48,7 +68,13 @@ xcrun notarytool submit "$work/LitePulse.dmg" --keychain-profile "$profile" --wa
 xcrun stapler staple "$work/LitePulse.dmg"
 xcrun stapler validate "$work/LitePulse.dmg"
 /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=2 "$work/LitePulse.dmg"
-mv "$work/LitePulse.dmg" "$image"
-digest=$(/usr/bin/shasum -a 256 < "$image")
-printf '%s  %s\n' "${digest%% *}" "$(/usr/bin/basename "$image")" > "$image.sha256"
+digest=$(/usr/bin/shasum -a 256 < "$work/LitePulse.dmg")
+printf '%s  %s\n' "${digest%% *}" "$(/usr/bin/basename "$image")" > "$work/LitePulse.dmg.sha256"
+# ln refuses an existing name. The sidecar goes first: an image is never published without it.
+ln "$work/LitePulse.dmg.sha256" "$image.sha256"
+linked_sidecar=yes
+ln "$work/LitePulse.dmg" "$image"
+linked_image=yes
+published=yes
+rm -f "$marker"
 echo "Signed and notarized image: $image"

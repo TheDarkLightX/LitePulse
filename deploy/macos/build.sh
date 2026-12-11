@@ -16,6 +16,13 @@ command -v cmake >/dev/null || fail "put CMake on PATH for the Lighthouse-Pulse 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 revision=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" diff --quiet HEAD -- || fail "commit the source changes before recording a build"
+# The build compiles a clean export of $revision, so untracked or ignored files in the checkout
+# cannot enter it. An export omits submodule contents and applies export attributes; refuse both.
+[ -z "$(git -C "$repo" ls-tree -r "$revision" | awk '$1 == "160000"')" ] \
+    || fail "the commit has submodules, which an export leaves empty"
+if git -C "$repo" grep -q -e export-ignore -e export-subst "$revision" -- .gitattributes '*/.gitattributes'; then
+    fail "export attributes would change the exported sources"
+fi
 toolchain=1.97.1
 target=aarch64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=15.0
@@ -32,13 +39,17 @@ check_lock() {
     [ "${digest%% *}" = "$2" ] || fail "$1 does not match the pinned lockfile hash"
 }
 
-check_lock "$repo/Cargo.lock" "$litepulse_lock"
 mkdir -- "$1" || fail "use a new directory for the build receipts and binaries"
 out=$(CDPATH= cd -- "$1" && pwd -P)
-mkdir "$out/payload"
+mkdir "$out/payload" "$out/litepulse-src"
+git -C "$repo" archive --format=tar -o "$out/litepulse-src.tar" "$revision"
+tar -x -f "$out/litepulse-src.tar" -C "$out/litepulse-src"
+rm "$out/litepulse-src.tar"
+src=$out/litepulse-src
+check_lock "$src/Cargo.lock" "$litepulse_lock"
 
 {
-    printf 'LitePulse commit %s\n' "$revision"
+    printf 'LitePulse commit %s (built from a clean export)\n' "$revision"
     printf 'LitePulse Cargo.lock SHA-256 %s\n' "$litepulse_lock"
     printf 'Lighthouse-Pulse v2.5.1 commit %s\n' "$lighthouse_commit"
     printf 'Lighthouse-Pulse Cargo.lock SHA-256 %s\n' "$lighthouse_lock"
@@ -63,7 +74,7 @@ build() {
 build rustup.log rustup toolchain install "$toolchain" --profile minimal --no-self-update
 rustup run "$toolchain" rustc -vV >> "$out/payload/build-info.txt"
 (
-    cd "$repo"
+    cd "$src"
     export CARGO_TARGET_DIR="$out/litepulse-target"
     build litepulse-build.log rustup run "$toolchain" cargo build --locked --release \
         --target "$target" -p litepulse --bin litepulse
@@ -82,7 +93,7 @@ check_lock "$out/lighthouse-src/Cargo.lock" "$lighthouse_lock"
 
 cp "$out/litepulse-target/$target/release/litepulse" "$out/payload/"
 cp "$out/lighthouse-target/$target/release/lighthouse" "$out/payload/"
-cp "$repo/LICENSE.txt" "$out/payload/LICENSE-LitePulse.txt"
+cp "$src/LICENSE.txt" "$out/payload/LICENSE-LitePulse.txt"
 cp "$out/lighthouse-src/LICENSE" "$out/payload/LICENSE-Lighthouse-Pulse.txt"
 
 check_binary() {

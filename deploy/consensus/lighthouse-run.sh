@@ -16,6 +16,12 @@
 # disabled, dialing those peers. Once fewer than LH_MIN_PEERS remain, it is
 # restarted with discovery on to find new ones.
 #
+# With LH_LOG_DIR and LH_LOG_LIMIT_MB set (the macOS LaunchAgents set both;
+# the stock settings set neither), each *.log in LH_LOG_DIR that has grown past
+# LH_LOG_LIMIT_MB MiB is copied to *.log.1 and truncated at each database
+# check. Writers open these logs for appending, so they continue at the new
+# end; lines written between the copy and the truncation are lost.
+#
 # The LH_* settings below default to the Compose stack's layout; the
 # `litepulse service` units set them for a local install.
 set -u
@@ -34,6 +40,8 @@ FRESH=${LH_FRESH_START:-false}
 BUDGET_MB=${LH_DB_BUDGET_MB:-0}
 CHECK=${LH_CHECK_SECONDS:-300}
 MIN_PEERS=${LH_MIN_PEERS:-3}
+LOG_DIR=${LH_LOG_DIR:-}
+LOG_LIMIT_MB=${LH_LOG_LIMIT_MB:-0}
 
 # api PATH prints the body of GET http://127.0.0.1:$HTTP_PORT PATH (the image has
 # no curl or wget).
@@ -68,6 +76,17 @@ save_peers() {
     open my $w, ">", "$f.tmp" or exit 1;
     print $w "$_\n" for @out;
     close $w; rename "$f.tmp", $f;' "$PEERS"
+}
+
+rotate_logs() {
+  [ -n "$LOG_DIR" ] && [ "$LOG_LIMIT_MB" -gt 0 ] 2>/dev/null || return 0
+  for log in "$LOG_DIR"/*.log; do
+    [ -f "$log" ] || continue
+    size=$(($(wc -c < "$log")))
+    if [ "$size" -gt $((LOG_LIMIT_MB * 1048576)) ]; then
+      cp "$log" "$log.1" && : > "$log"
+    fi
+  done
 }
 
 peer_count() {
@@ -135,6 +154,7 @@ while :; do
     fi
     [ "$waited" -ge "$CHECK" ] || continue
     waited=0
+    rotate_logs
     [ "$BUDGET_MB" -gt 0 ] 2>/dev/null || continue
     used=$(du -sm "$DATADIR/beacon" 2>/dev/null | cut -f1)
     if [ "${used:-0}" -gt "$BUDGET_MB" ]; then
