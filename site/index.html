@@ -6,9 +6,9 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>LitePulse: the most efficient PulseChain RPC you can run yourself</title>
-<meta name="description" content="LitePulse is a verified PulseChain RPC that runs in under 90 MB of memory and about 140 MB of disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
+<meta name="description" content="LitePulse is a verified PulseChain RPC that runs in under 90 MB of memory with about 140 MB of data on disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
 <meta property="og:title" content="LitePulse: the most efficient PulseChain RPC you can run yourself">
-<meta property="og:description" content="Under 90 MB of memory, about 140 MB of disk, every answer checked against your own consensus client. No full node, no RPC provider.">
+<meta property="og:description" content="Under 90 MB of memory, about 140 MB of data on disk, every answer checked against your own consensus client. No full node, no RPC provider.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://thedarklightx.github.io/LitePulse/icon-512.png">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
@@ -50,7 +50,7 @@
   <div class="wrap">
     <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
     <h1>The most efficient PulseChain RPC <span class="accent">you can run yourself.</span></h1>
-    <p class="lede">Under 90 MB of memory, about 140 MB of disk, ready in minutes. LitePulse serves your wallet, dapps and
+    <p class="lede">Under 90 MB of memory, about 140 MB of data on disk, ready in minutes. LitePulse serves your wallet, dapps and
       scripts from ordinary PulseChain peers and checks every answer against your own consensus client. No full node.
       No RPC provider.</p>
 
@@ -74,19 +74,19 @@
       <li>
         <span class="k">Memory</span>
         <span class="num">87 MB</span>
-        <span class="what">peak for the RPC service in three runs, 2.5× less than the current Go light client on the same
-          machine (<a href="#efficiency">details</a>)</span>
+        <span class="what">peak for LitePulse in three runs, 2.5× less than the current Go light client on the same
+          machine. Its consensus client, lighthouse-pulse, uses about 1 GB more (<a href="#efficiency">details</a>)</span>
       </li>
       <li>
         <span class="k">Disk</span>
         <span class="num">140 MB</span>
-        <span class="what">at most for the whole setup, consensus client included, where a go-pulse full node asks for 1 TB
-          (<a href="#efficiency">details</a>)</span>
+        <span class="what">of data at most, nearly all of it lighthouse-pulse's, where a go-pulse full node asks for
+          1 TB. About 370 MB installed, both programs included (<a href="#efficiency">details</a>)</span>
       </li>
       <li>
         <span class="k">Ready</span>
         <span class="num">4 min</span>
-        <span class="what">from the install command to the first verified answer, median of four runs (213 s to
+        <span class="what">from the install command to the first verified answer, median of five runs (213 s to
           1,105 s) (<a href="#start">details</a>)</span>
       </li>
       <li>
@@ -122,11 +122,12 @@
         </table>
       </div>
       <p class="note">Each also needs a consensus client. lighthouse-pulse, which the installer sets up, peaked at
-        934–1,064 MB of memory and used 119–140 MB of disk in the same runs; LitePulse restarts it from a fresh checkpoint
+        934–1,064 MB of memory and kept 119–140 MB of data in the same runs, and its program is 224 MB, so a
+        complete install takes about 370 MB; LitePulse restarts it from a fresh checkpoint
         when its database passes 2 GB. Measured on 11 December 2026 on GitHub-hosted Ubuntu machines (4 CPUs, 16 GB) with
         systemd's own accounting, each service from its start, with lighthouse-pulse already synced, through one round of
         75 or more requests: LitePulse 0.2.0 in three runs; the Go light client at DevJuyoung's commit <code>53fae7a</code>
-        (9 December 2026) in one, in the same run as LitePulse's 58 MB. The full-node figures are go-pulse's stated mainnet
+        (9 December 2026) in one run, the same run as LitePulse's 58 MB. The full-node figures are go-pulse's stated mainnet
         requirements, not measured here.</p>
       <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48703782751">Run 48703782751</a> · <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48704118414">Run 48704118414</a> ·
         <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48721135787">Run 48721135787</a> ·
@@ -142,7 +143,7 @@
       <h2>Only what each request needs.</h2>
     </div>
     <div class="body">
-      <p class="lead">A full node keeps the whole chain state so it can answer any question. LitePulse keeps
+      <p class="lead">A full node keeps the whole chain state so it can answer any question. LitePulse stores
         none of it. It asks peers for the few pieces each request needs and refuses anything that does not check out
         against the head your own consensus client follows.</p>
       <figure class="diagram">
@@ -177,8 +178,9 @@
         <article>
           <p class="k">Proofs</p>
           <h3>Proofs before answers</h3>
-          <p>Balances, nonces, storage, code, <code>eth_call</code> and gas estimates come from Merkle-Patricia proofs
-            the verification kernel has checked. Blocks, transactions, receipts and logs are checked against the header
+          <p>Balances, nonces, storage and code come from Merkle-Patricia proofs the verification kernel has checked,
+            and <code>eth_call</code> and gas estimates run locally on that checked state. Fee and gas figures are
+            estimates. Blocks, transactions, receipts and logs are checked against the header
             commitments.</p>
         </article>
         <article>
@@ -319,9 +321,14 @@
         </li>
         <li>
           <h3>Wait for the first verified read</h3>
-          <p>LitePulse is ready once it has found peers that serve state and checked a read against the head. In four
-            test runs of 0.2.0 that took 213 s to 1,105 s from the install command, about 4 minutes in the median; an
-            earlier mainnet run took 3,358 s. Open <code>http://127.0.0.1:8545</code> in a browser to watch the
+          <p>LitePulse is ready once it has found peers that serve state and checked a read against the head. In five
+            test runs of 0.2.0 that took 213 s to 1,105 s from the install command, about 4 minutes in the median
+            (<a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48669511307">1</a>,
+            <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48675182091">2</a>,
+            <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48703782751">3</a>,
+            <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48704118414">4</a>,
+            <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48721135787">5</a>); an earlier mainnet run
+            took 3,358 s. Open <code>http://127.0.0.1:8545</code> in a browser to watch the
             dashboard.</p>
         </li>
         <li>
@@ -331,7 +338,8 @@
             <dt>Chain ID</dt><dd><code>369</code></dd>
             <dt>Currency</dt><dd><code>PLS</code></dd>
           </dl>
-          <p>For testnet v4, install with <code>--network pulsechain-testnet-v4</code>. Prefer Docker, or building from
+          <p>Testnet v4 (chain ID <code>943</code>) is experimental: install by ending the
+            command with <code>sh -s -- --network pulsechain-testnet-v4</code> instead of <code>sh</code>; it may need a list of known peers, as the service reference explains. Prefer Docker, or building from
             source? See the <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/README.md">service reference</a>.</p>
         </li>
       </ol>
