@@ -22,7 +22,7 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 # Rust 1.97.1 can misalign stripped proc-macros on macOS 27 (rust-lang/rust#157750).
 # Keep build-time libraries loadable with the pinned compiler.
 export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
-litepulse_lock=06e5b846480f9eb84aabcc6ffbddf3ec6e5fa9ed4a268e0346c73096072cfe32
+litepulse_lock=24b18e8f5de637a25099f4e3cd757a1b9fc0e77aced50649bf05f6ba3612e3a4
 lighthouse_commit=e671e9dbf55f132e3189f618d2779a133f583086
 lighthouse_lock=c5d0c34b63df7378bdc7aefd9e064284faa603801ef181d64f1b5eaa35ca2ee1
 lighthouse_url=https://gitlab.com/pulsechaincom/lighthouse-pulse.git
