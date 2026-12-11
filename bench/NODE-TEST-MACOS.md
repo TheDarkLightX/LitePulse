@@ -183,7 +183,7 @@ Check the dashboard title, `ready: true`, and text metrics. Exercise the remaini
 | C4 balances and nonces | Successful matching results at the shared canonical hash in both rounds. |
 | C5 code and storage | Successful matching contract code and slots 0, 1 and 2 in both rounds. |
 | C6 ERC-20 calls | Matching successful totalSupply and balanceOf at one contract in each round. |
-| C7 blocks, receipts and logs | Same canonical block hash and state root, and matching successful results for every C7 method, including transaction and receipt lookups. A block without transactions is BLOCKED. Retained raw replies. |
+| C7 blocks, receipts and logs | Same canonical block hash and state root, and matching successful results for every C7 method, including transaction and receipt lookups. A key the reference returns that LitePulse omits is a FAIL, except Erigon's `totalDifficulty`. A block without transactions is BLOCKED. Retained raw replies. |
 | C8 fees | Matching fee history in both rounds, with any reward-only difference checked by the pinned PR's go-ethereum rule. |
 | C9 invalid transaction | Local call with `0x00` returns error -32000 `unsupported transaction type 0x0`, and the loaded RPC agent's arguments include `--no-transaction-relay`. |
 | C10 surface | Dashboard, status JSON with readiness true, and text metrics. |

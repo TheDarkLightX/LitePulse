@@ -50,6 +50,16 @@ C7_IDENTITY = {
                                   ("blockHash", "blockNumber")),
     "eth_getLogs": (("blockHash", "blockNumber", "transactionHash", "logIndex"), ()),
 }
+# Keys the reference's C7 replies carry that LitePulse's may omit, at any depth, each a known shape
+# difference. Any other key the reference returns and LitePulse omits is a FAIL. Keys LitePulse adds
+# need no entry: only omissions are graded, and the pinned comparator compares shared keys. Those
+# are `blockTimestamp` on logs (receipts.rs) and `yParity` on typed transactions (transaction.rs),
+# both where the reference's Erigon returns neither.
+C7_SHAPE_OMISSIONS = {
+    # Erigon still returns each block's total difficulty. The post-merge block object of the
+    # Ethereum execution-apis specification has no such field, and LitePulse does not return it.
+    "totalDifficulty",
+}
 LAUNCHCTL = "/bin/launchctl"
 LSOF = "/usr/sbin/lsof"
 # The RPC LaunchAgent label of crates/litepulse/src/service/launchd.rs: LABEL, an optional
@@ -217,8 +227,9 @@ def refused_as_expected(reply):
 
 def c7_problem(row, pinned):
     """None when a C7 row's LitePulse reply carries every key the reference's reply carries and the
-    identities agree with it and with the pinned block; otherwise (verdict, reason), where a missing
-    or different identity is a FAIL and any other key LitePulse omits is a BLOCKED."""
+    identities agree with it and with the pinned block; otherwise (verdict, reason). A missing or
+    different identity is a FAIL, and so is any other key LitePulse omits outside
+    C7_SHAPE_OMISSIONS."""
     method = row["method"]
     if method not in C7_IDENTITY:
         return "BLOCKED", f"{method} is not a C7 method"
@@ -242,9 +253,10 @@ def c7_problem(row, pinned):
             want = pinned.get("hash" if key in ("hash", "blockHash") else "number")
             if want is None or mine.get(key) != want:
                 return "FAIL", f"{method}: {key} {json.dumps(mine.get(key))} is not the shared block's {json.dumps(want)}"
-        missing = omitted(mine, other, "result")
+        missing = [path for path in omitted(mine, other, "result")
+                   if path.rsplit(".", 1)[-1] not in C7_SHAPE_OMISSIONS]
         if missing:
-            return "BLOCKED", f"{method}: LitePulse's reply lacks {', '.join(missing)}"
+            return "FAIL", f"{method}: LitePulse's reply lacks {', '.join(missing)}"
     return None
 
 

@@ -88,10 +88,23 @@ class GradeTest(unittest.TestCase):
         wrong_block = dict(BLOCK, number="0x11")
         self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getBlockByHash": wrong_block}))["C7"], "FAIL")
         nested = [dict(RECEIPT, logs=[{"address": "0x01"}])]
-        self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getBlockReceipts": nested}))["C7"], "BLOCKED")
+        self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getBlockReceipts": nested}))["C7"], "FAIL")
         partial = {key: value for key, value in RECEIPT.items() if key != "status"}
-        self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getTransactionReceipt": partial}))["C7"], "BLOCKED")
+        self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getTransactionReceipt": partial}))["C7"], "FAIL")
         self.assertEqual(grader.grade(node_test, c7_rows(grader.C7_METHODS, {"eth_getLogs": [{}]}))["C7"], "FAIL")
+
+    def test_c7_allows_only_the_named_shape_differences(self):
+        def grade(method, reference):
+            rows = c7_rows(grader.C7_METHODS)
+            for item in rows:
+                if item["method"] == method:
+                    item["reference"] = result(reference)
+            return grader.grade(node_test, rows)["C7"]
+        self.assertEqual(grade("eth_getBlockByNumber", dict(BLOCK, totalDifficulty="0x0")), "PASS")
+        self.assertEqual(grade("eth_getBlockByNumber", dict(BLOCK, difficulty="0x0")), "FAIL")
+        # LitePulse's additions are not graded.
+        self.assertEqual(grade("eth_getTransactionByHash",
+                               {key: value for key, value in TRANSACTION.items() if key != "nonce"}), "PASS")
 
     def test_c7_needs_every_method_the_driver_plans(self):
         grades = grader.grade(node_test, c7_rows(grader.C7_METHODS))
