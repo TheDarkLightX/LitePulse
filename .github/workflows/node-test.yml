@@ -144,7 +144,7 @@ jobs:
             --authrpc.jwtsecret /var/lib/litepulse/jwt.hex --metrics.addr=127.0.0.1:6060 > /dev/null
           python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/go /' | tee -a "$RESULTS/summary.txt"
           echo "go start to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
-          python3 bench/node_test.py compare --round go --out "$RESULTS" | grep -- '-go: \(PASS\|FAIL\)\|^go: ' | sed 's/^/go /' | tee -a "$RESULTS/summary.txt" || true
+          python3 bench/node_test.py compare --round go --out "$RESULTS" | grep '^go: \(PASS\|FAIL\|shared\)' | tee -a "$RESULTS/summary.txt" || true
           echo "footprint pulselite-go.service: $(systemctl show -p MemoryPeak,MemoryCurrent,CPUUsageNSec,NRestarts pulselite-go.service | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
           echo "footprint go disk: $(sudo du -sk /var/lib/pulselite-go | tr '\t\n' ' ') (KiB); binary $(du -k "$RUNNER_TEMP/pulselite" | cut -f1) KiB" | tee -a "$RESULTS/summary.txt"
           sudo systemctl stop pulselite-go.service
