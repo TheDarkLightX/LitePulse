@@ -132,23 +132,43 @@ jobs:
           GOFLAGS: -mod=vendor
           GOPROXY: "off"
           GOTOOLCHAIN: local
-        run: go build -o "$RUNNER_TEMP/pulselite" ./cmd/pulselite
-      - name: The Go service's footprint, same machine and same lighthouse
+        run: go build -o "$RUNNER_TEMP/pulselite-fork" ./cmd/pulselite
+      - name: Build DevJuyoung's current PulseChain Lite RPC
+        # The upstream project's main branch, pinned to the commit measured; it also builds from
+        # its own vendor folder. Same Go toolchain as above.
+        env:
+          UPSTREAM: https://gitlab.com/DevJuyoung/pulsechain-lite-rpc.git
+          UPSTREAM_COMMIT: 53fae7a302a043c1be6568d473bbd5489f98a83b
+          GOFLAGS: -mod=vendor
+          GOPROXY: "off"
+          GOTOOLCHAIN: local
+        run: |
+          git init -q "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch -q --depth 1 "$UPSTREAM" "$UPSTREAM_COMMIT"
+          git -C "$RUNNER_TEMP/upstream" checkout -q FETCH_HEAD
+          (cd "$RUNNER_TEMP/upstream/pulselite" && go build -o "$RUNNER_TEMP/pulselite-upstream" ./cmd/pulselite)
+          echo "upstream: $UPSTREAM_COMMIT" | tee -a "$RESULTS/summary.txt"
+      - name: The Go services' footprint, same machine and same lighthouse
         run: |
           sudo systemctl stop litepulse.service
-          sudo mkdir -m 700 /var/lib/pulselite-go
-          start=$(date +%s)
-          sudo systemd-run --unit=pulselite-go --property=MemoryAccounting=yes --property=CPUAccounting=yes \
-            "$RUNNER_TEMP/pulselite" --mode=rpc --beacon http://127.0.0.1:5052 --datadir /var/lib/pulselite-go \
-            --rpc.addr=127.0.0.1 --rpc.port=8545 --authrpc.addr=127.0.0.1 --authrpc.port=8551 \
-            --authrpc.jwtsecret /var/lib/litepulse/jwt.hex --metrics.addr=127.0.0.1:6060 > /dev/null
-          python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/go /' | tee -a "$RESULTS/summary.txt"
-          echo "go start to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
-          python3 bench/node_test.py compare --round go --out "$RESULTS" | grep '^go: \(PASS\|FAIL\|shared\)' | tee -a "$RESULTS/summary.txt" || true
-          echo "footprint pulselite-go.service: $(systemctl show -p MemoryPeak,MemoryCurrent,CPUUsageNSec,NRestarts pulselite-go.service | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
-          echo "footprint go disk: $(sudo du -sk /var/lib/pulselite-go | tr '\t\n' ' ') (KiB); binary $(du -k "$RUNNER_TEMP/pulselite" | cut -f1) KiB" | tee -a "$RESULTS/summary.txt"
-          sudo systemctl stop pulselite-go.service
-          sudo rm -rf /var/lib/pulselite-go
+          measure() {
+            name=$1 binary=$2
+            sudo mkdir -m 700 "/var/lib/pulselite-$name"
+            start=$(date +%s)
+            sudo systemd-run --unit="pulselite-$name" --property=MemoryAccounting=yes --property=CPUAccounting=yes \
+              "$binary" --mode=rpc --beacon http://127.0.0.1:5052 --datadir "/var/lib/pulselite-$name" \
+              --rpc.addr=127.0.0.1 --rpc.port=8545 --authrpc.addr=127.0.0.1 --authrpc.port=8551 \
+              --authrpc.jwtsecret /var/lib/litepulse/jwt.hex --metrics.addr=127.0.0.1:6060 > /dev/null
+            python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed "s/^/$name /" | tee -a "$RESULTS/summary.txt" || true
+            echo "$name start to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+            python3 bench/node_test.py compare --round "$name" --out "$RESULTS" | grep "^$name: \(PASS\|FAIL\|shared\)" | tee -a "$RESULTS/summary.txt" || true
+            echo "footprint pulselite-$name.service: $(systemctl show -p MemoryPeak,MemoryCurrent,CPUUsageNSec,NRestarts "pulselite-$name.service" | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
+            echo "footprint $name disk: $(sudo du -sk "/var/lib/pulselite-$name" | tr '\t\n' ' ') (KiB); binary $(du -k "$binary" | cut -f1) KiB" | tee -a "$RESULTS/summary.txt"
+            sudo systemctl stop "pulselite-$name.service"
+            sudo rm -rf "/var/lib/pulselite-$name"
+          }
+          measure go "$RUNNER_TEMP/pulselite-fork"
+          measure upstream "$RUNNER_TEMP/pulselite-upstream"
           sudo systemctl start litepulse.service
       - name: Uninstall with --purge
         if: always()
