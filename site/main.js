@@ -1,3 +1,26 @@
+// The poster links straight to the MP4 when the dialog is unavailable.
+const intro = document.querySelector(".intro-film");
+const player = document.querySelector(".film-player");
+if (intro && player?.showModal) {
+  const video = player.querySelector("video");
+  intro.setAttribute("aria-haspopup", "dialog");
+  intro.addEventListener("click", (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    player.showModal();
+    if (!video.src) video.src = intro.href;
+    video.play().catch(() => { /* Native controls remain available. */ });
+  });
+  player.querySelector("button").addEventListener("click", () => player.close());
+  player.addEventListener("click", (event) => {
+    if (event.target === player) player.close();
+  });
+  player.addEventListener("close", () => {
+    video.pause();
+    video.currentTime = 0;
+  });
+}
+
 // Copy buttons: each button names the id of the element whose text it copies.
 document.querySelectorAll("button[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>LitePulse: the most efficient PulseChain RPC you can run yourself</title>
 <meta name="description" content="LitePulse is a verified PulseChain RPC that runs in under 90 MB of memory with about 140 MB of data on disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
@@ -48,11 +48,32 @@
 
 <section class="hero" id="top">
   <div class="wrap">
-    <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
-    <h1>The most efficient PulseChain RPC <span class="accent">you can run yourself.</span></h1>
-    <p class="lede">Under 90 MB of memory, about 140 MB of data on disk, ready in minutes. LitePulse serves your wallet, dapps and
-      scripts from ordinary PulseChain peers and checks every answer against your own consensus client. No full node.
-      No RPC provider.</p>
+    <div class="hero-intro">
+      <div>
+        <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
+        <h1>The most efficient PulseChain RPC <span class="accent">you can run yourself.</span></h1>
+        <p class="lede">Under 90 MB of memory, about 140 MB of data on disk, ready in minutes. LitePulse serves your wallet, dapps and
+          scripts from ordinary PulseChain peers and checks every answer against your own consensus client. No full node.
+          No RPC provider.</p>
+      </div>
+      <a class="intro-film" href="litepulse.mp4" aria-label="Watch intro to LitePulse, 9 seconds">
+        <img src="litepulse-poster.webp" width="1280" height="720" alt="" fetchpriority="high">
+        <span class="film-play">
+          <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
+            <circle cx="24" cy="24" r="24" fill="currentColor"/>
+            <path d="M20 15 34 24 20 33Z" fill="#111"/>
+          </svg>
+          <span>Watch intro <span class="film-time">0:09</span></span>
+        </span>
+      </a>
+    </div>
+    <dialog class="film-player" aria-label="LitePulse introduction">
+      <button type="button" autofocus>Close <span aria-hidden="true">×</span></button>
+      <video controls playsinline preload="none" width="1280" height="720" aria-label="LitePulse" aria-describedby="film-text"></video>
+      <p id="film-text" hidden>Electronic music plays. The LitePulse logo appears. Your own PulseChain RPC.
+        No full node. No hosted provider. A wallet opens. Your wallet asks for a balance with eth_getBalance.
+        LitePulse answers on your computer.</p>
+    </dialog>
 
     <div class="install">
       <div class="install-head">
