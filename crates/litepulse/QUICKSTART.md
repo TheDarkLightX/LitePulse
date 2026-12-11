@@ -34,7 +34,8 @@ The installer's own options:
 - `--no-wait` returns once the services have started.
 - `--dry-run` downloads and checks both archives, prints the two unit files
   the install would write, and exits without binding ports, installing or
-  starting services.
+  starting services. The dry run works on supported Linux architectures even
+  when systemd is not running; a real service install still requires it.
 - `-h` or `--help` prints the installer's usage and exits before any check or
   download. Under `curl ... | sh`, pass options after `sh -s --`.
 
