@@ -43,14 +43,16 @@ jobs:
         shell: bash
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
-      BUILD: ${{ runner.temp }}/litepulse-build
-      LP: ${{ runner.temp }}/litepulse-build/payload/litepulse
       RESULTS: ${{ github.workspace }}/node-test-results
       JOB_MINUTES: ${{ matrix.job_minutes }}
     steps:
       - name: Set the deadline for every wait
         # The job limit, less 200 s for the two agents to stop, as in node-test.yml.
-        run: echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+        # The runner context is not available in a job's env, so the build paths are set here.
+        run: |
+          echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+          echo "BUILD=$RUNNER_TEMP/litepulse-build" >> "$GITHUB_ENV"
+          echo "LP=$RUNNER_TEMP/litepulse-build/payload/litepulse" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Record the machine
         run: |
