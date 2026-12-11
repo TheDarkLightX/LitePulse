@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Update `ecdsa` to 0.17.1 and `serde` to 1.0.230. Their publishers
+  yanked the versions 0.2.0 locked (0.17.0 and 1.0.229). The `ecdsa`
+  release fixes P-521 prehash conversion; LitePulse uses secp256k1.
+  [ecdsa changelog](https://github.com/RustCrypto/signatures/blob/master/ecdsa/CHANGELOG.md).
+
 ## [0.2.0]
 
 ### Added
