@@ -51,21 +51,29 @@ publisher's Team ID, requires a notarized Gatekeeper assessment, and checks both
 signatures. It uses macOS system utilities. LaunchAgents run at user login and restart while loaded.
 Use `--dry-run` to see both agent definitions. Use `--no-wait` for a quick return while sync runs.
 A repeat install updates the programs and retains the Engine JWT and the recorded network choices.
-With `--wait` (the signed installer's default), an upgrade keeps the previous programs and agent
-definitions until both new agents answer, and restores them if either does not. Without it, the
-previous files are removed once launchd accepts both agents.
+Each install writes a complete generation (both programs, the launcher, the settings and the two
+launch scripts) under `generations/` in the installation directory, then switches the `current`
+link to it in one step. The two agent definitions only run `current/rpc.sh` and
+`current/beacon.sh`, so launchd always starts one complete generation, never a mix of two installs.
+An upgrade keeps the previous generation until the new LitePulse and Lighthouse processes listen
+on their ports, for at most `--startup-wait SECONDS` (default 180, the Beacon agent's stop
+allowance; no startup time has been measured yet), and restores the previous generation otherwise.
+`--wait` then waits for a verified balance.
 
 Lighthouse fetches a checkpoint when it starts with an empty database. The Mac LaunchAgents retain
-its existing Beacon database across restarts and upgrades. When the Beacon database passes its
-budget, 2000 MiB by default (the Compose stack's setting), the launcher restarts Lighthouse from
-a fresh checkpoint. Set the budget with `--beacon-db-budget-mib MIB`, from 1 to 4557; the install
+its existing Beacon database across restarts and upgrades. When the Lighthouse data directory
+passes its budget, 2000 MiB by default (the Compose stack's setting), the launcher restarts
+Lighthouse from a fresh checkpoint. It counts the directory as LitePulse's disk guard does: the
+logical length of every regular file, sparse files included. Set the budget with `--beacon-db-budget-mib MIB`, from 1 to 4557; the install
 saves it. On startup Lighthouse dials its cached peers and also discovers new peers.
 
 LitePulse's default disk guard stops it when its execution data exceeds 3 GiB, or when its
 execution data and the Lighthouse data directory together exceed 8 GB. The Beacon budget's upper
 bound keeps the re-checkpoint ahead of the combined limit. The two agent logs are outside both
-limits: the Beacon agent copies a log past 200 MiB to `*.log.1` and truncates it, checking every
-300 seconds, so each log stays near 400 MiB at most. Use the disk figures in `/api/status` and the
+limits: the Beacon agent copies `litepulse.log` or `lighthouse.log` past 200 MiB to `NAME.1` and
+truncates it, so each log stays near 400 MiB at most. It leaves a linked log alone. The launcher
+runs both checks every 300 seconds of wall-clock time, and before restarting a Lighthouse that
+exited, so a Lighthouse that keeps exiting cannot postpone them. Use the disk figures in `/api/status` and the
 service logs to diagnose storage growth.
 
 The default JSON-RPC, Engine API and Beacon REST addresses are `127.0.0.1:8545`,
@@ -78,7 +86,7 @@ firewall policy. The node needs outgoing checkpoint HTTPS, TCP peer connections 
 ~~~sh
 lp="$HOME/Library/Application Support/LitePulse/bin/litepulse"
 "$lp" service status --wait 4500
-"$lp" service logs -n 200 -f
+"$lp" service logs -n 200 -f    # -n 0 -f shows only new lines
 "$lp" service stop
 "$lp" service start
 "$lp" service restart
@@ -86,15 +94,21 @@ lp="$HOME/Library/Application Support/LitePulse/bin/litepulse"
 ~~~
 
 Status requires two running agents, a reachable Beacon REST endpoint, readiness, and a balance
-carrying a verified block hash. Status and start refuse an installation whose last install was
-interrupted between file replacements; run the same install command again. Stopping unloads both
-agents until the next login or explicit start. Uninstall removes the agents and programs and
-preserves the data and logs. Without a GUI session (after logout, over SSH) neither agent is
-loaded, and uninstall removes the plists without contacting launchd. To also remove the managed
+carrying a verified block hash. With `--wait SECONDS`, the limit also bounds each probe. An
+interrupted install leaves the previous generation current; the next install removes the partial
+one. Stopping unloads both agents until the next login or explicit start, and works on an
+interrupted first install too. Uninstall removes the agents and programs and
+preserves the data, settings and logs. It removes both plists first, so a login during the removal
+cannot load them, then unloads any agent that is still loaded. Without a GUI session (after
+logout, over SSH) neither agent is loaded. To also remove the managed
 installation directory, use `service uninstall --purge` on the installed program or the executable
 in the verified image. An installed program always manages its own installation and refuses
-`LITEPULSE_MACOS_INSTANCE` or `LITEPULSE_MACOS_HOME` values that name another one; any other
-program, such as the one in the image, uses those variables to choose. An upgrade after uninstall
+`LITEPULSE_MACOS_INSTANCE` or `LITEPULSE_MACOS_HOME` values that name another one. A program
+inside `Library/Application Support/LitePulse*` whose installation marker is missing or names
+another installation refuses every command rather than guess. Any other program, such as the one
+in the image, uses those variables to choose. An installation made before generations (programs
+in `bin/` and `lib/` directories) is refused: uninstall it with its own program, which keeps the
+data and settings, then install again. An upgrade after uninstall
 uses the retained settings with a newly supplied Lighthouse binary.
 
 See the [native acceptance runbook](../../bench/NODE-TEST-MACOS.md) for the isolated test setup.

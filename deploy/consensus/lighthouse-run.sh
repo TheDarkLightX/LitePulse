@@ -16,11 +16,21 @@
 # disabled, dialing those peers. Once fewer than LH_MIN_PEERS remain, it is
 # restarted with discovery on to find new ones.
 #
-# With LH_LOG_DIR and LH_LOG_LIMIT_MB set (the macOS LaunchAgents set both;
-# the stock settings set neither), each *.log in LH_LOG_DIR that has grown past
-# LH_LOG_LIMIT_MB MiB is copied to *.log.1 and truncated at each database
-# check. Writers open these logs for appending, so they continue at the new
-# end; lines written between the copy and the truncation are lost.
+# The macOS LaunchAgents set three more settings, which the stock settings
+# leave off:
+#   LH_DATADIR_BUDGET_BYTES=N  re-checkpoint once the regular files under
+#                        LH_DATADIR exceed N bytes of logical length, counted
+#                        as LitePulse's disk guard counts them (no symlinks)
+#   LH_LOG_DIR, LH_LOG_NAMES, LH_LOG_LIMIT_MB  each named log in LH_LOG_DIR
+#                        that has grown past LH_LOG_LIMIT_MB MiB is copied to
+#                        NAME.1 (replaced at once) and truncated. Writers open
+#                        these logs for appending, so they continue at the new
+#                        end; lines written between the copy and the
+#                        truncation are lost. A linked log or directory is
+#                        left alone.
+# With any of them set, the checks run every LH_CHECK_SECONDS of wall-clock
+# time across lighthouse restarts, and before each restart, so a lighthouse
+# that keeps exiting cannot postpone them.
 #
 # The LH_* settings below default to the Compose stack's layout; the
 # `litepulse service` units set them for a local install.
@@ -40,7 +50,9 @@ FRESH=${LH_FRESH_START:-false}
 BUDGET_MB=${LH_DB_BUDGET_MB:-0}
 CHECK=${LH_CHECK_SECONDS:-300}
 MIN_PEERS=${LH_MIN_PEERS:-3}
+BUDGET_BYTES=${LH_DATADIR_BUDGET_BYTES:-0}
 LOG_DIR=${LH_LOG_DIR:-}
+LOG_NAMES=${LH_LOG_NAMES:-}
 LOG_LIMIT_MB=${LH_LOG_LIMIT_MB:-0}
 
 # api PATH prints the body of GET http://127.0.0.1:$HTTP_PORT PATH (the image has
@@ -80,13 +92,63 @@ save_peers() {
 
 rotate_logs() {
   [ -n "$LOG_DIR" ] && [ "$LOG_LIMIT_MB" -gt 0 ] 2>/dev/null || return 0
-  for log in "$LOG_DIR"/*.log; do
-    [ -f "$log" ] || continue
+  [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ] || return 0
+  for name in $LOG_NAMES; do
+    case $name in */* | . | ..) continue ;; esac
+    log=$LOG_DIR/$name
+    [ -f "$log" ] && [ ! -L "$log" ] || continue
     size=$(($(wc -c < "$log")))
     if [ "$size" -gt $((LOG_LIMIT_MB * 1048576)) ]; then
-      cp "$log" "$log.1" && : > "$log"
+      rm -f "$log.1.tmp"
+      cp "$log" "$log.1.tmp" && mv -f "$log.1.tmp" "$log.1" && : > "$log"
     fi
   done
+}
+
+# datadir_bytes prints the logical length of the regular files under
+# $DATADIR, skipping symlinks, as LitePulse's disk guard measures it.
+datadir_bytes() {
+  perl -MFile::Find -e '
+    my $t = 0;
+    find({ no_chdir => 1, wanted => sub { lstat $_; $t += -s _ if -f _ } }, $ARGV[0]);
+    print $t;' "$DATADIR" 2>/dev/null
+}
+
+# over_budget reports whether the database has outgrown its budget.
+over_budget() {
+  if [ "$BUDGET_MB" -gt 0 ] 2>/dev/null; then
+    used=$(du -sm "$DATADIR/beacon" 2>/dev/null | cut -f1)
+    if [ "${used:-0}" -gt "$BUDGET_MB" ]; then
+      echo "lighthouse-run: database ${used} MB exceeds LH_DB_BUDGET_MB=${BUDGET_MB}; restarting from a fresh checkpoint"
+      return 0
+    fi
+  fi
+  if [ "$BUDGET_BYTES" -gt 0 ] 2>/dev/null; then
+    used=$(datadir_bytes)
+    if [ "${used:-0}" -gt "$BUDGET_BYTES" ]; then
+      echo "lighthouse-run: data directory ${used} bytes exceeds LH_DATADIR_BUDGET_BYTES=${BUDGET_BYTES}; restarting from a fresh checkpoint"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# With the macOS settings, the checks keep a wall-clock schedule across
+# lighthouse restarts; the stock settings count from each start.
+scheduled=""
+if [ "$BUDGET_BYTES" -gt 0 ] 2>/dev/null \
+  || { [ -n "$LOG_DIR" ] && [ "$LOG_LIMIT_MB" -gt 0 ] 2>/dev/null; }; then
+  scheduled=1
+  next=$(($(date +%s) + CHECK))
+fi
+due() {
+  if [ -n "$scheduled" ]; then
+    [ "$(date +%s)" -ge "$next" ] || return 1
+    next=$(($(date +%s) + CHECK))
+  else
+    [ "$waited" -ge "$CHECK" ] || return 1
+    waited=0
+  fi
 }
 
 peer_count() {
@@ -104,6 +166,10 @@ pid=""
 trap '[ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; [ -n "$pid" ] && wait "$pid"; exit 0' TERM INT
 
 while :; do
+  if [ -n "$scheduled" ] && due; then
+    rotate_logs
+    over_budget && purge="--purge-db"
+  fi
   [ -n "$purge" ] && echo "lighthouse-run: starting from a fresh checkpoint sync (--purge-db)"
   disc=""
   if [ "$discovery" = off ] || { [ "$discover_on_start" = true ] && [ -s "$PEERS" ]; }; then
@@ -152,13 +218,9 @@ while :; do
         break
       fi
     fi
-    [ "$waited" -ge "$CHECK" ] || continue
-    waited=0
+    due || continue
     rotate_logs
-    [ "$BUDGET_MB" -gt 0 ] 2>/dev/null || continue
-    used=$(du -sm "$DATADIR/beacon" 2>/dev/null | cut -f1)
-    if [ "${used:-0}" -gt "$BUDGET_MB" ]; then
-      echo "lighthouse-run: database ${used} MB exceeds LH_DB_BUDGET_MB=${BUDGET_MB}; restarting from a fresh checkpoint"
+    if over_budget; then
       kill -TERM "$pid"
       wait "$pid"
       over=1

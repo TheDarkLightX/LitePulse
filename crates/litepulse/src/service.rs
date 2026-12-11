@@ -1129,11 +1129,11 @@ fn parse_answer(bytes: &[u8]) -> Option<Answer> {
 }
 
 /// LitePulse's readiness: whether it is ready, and the checks that are not.
-fn readiness(address: SocketAddr) -> Result<(bool, Vec<String>), String> {
+fn readiness(address: SocketAddr, deadline: Duration) -> Result<(bool, Vec<String>), String> {
     let answer = exchange(
         address,
         "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        RPC_DEADLINE,
+        deadline,
     )
     .map_err(|error| error.to_string())?;
     let value: Value = serde_json::from_slice(&answer.body).map_err(|error| error.to_string())?;
@@ -1163,7 +1163,7 @@ fn readiness(address: SocketAddr) -> Result<(bool, Vec<String>), String> {
 
 /// Reads the probe address's balance at `latest` and returns the balance with
 /// the block the service verified it against.
-fn balance(address: SocketAddr) -> Result<String, String> {
+fn balance(address: SocketAddr, deadline: Duration) -> Result<String, String> {
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [PROBE_ADDRESS, "latest"],
     })
@@ -1173,7 +1173,7 @@ fn balance(address: SocketAddr) -> Result<String, String> {
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let answer = exchange(address, &request, RPC_DEADLINE).map_err(|error| error.to_string())?;
+    let answer = exchange(address, &request, deadline).map_err(|error| error.to_string())?;
     let value: Value = serde_json::from_slice(&answer.body).map_err(|error| error.to_string())?;
     let quantity = value["result"]
         .as_str()
@@ -1222,7 +1222,7 @@ fn poll_status(
     record: &Record,
     wait: Option<WaitLimit>,
 ) -> Result<i32, Box<dyn Error>> {
-    poll_status_with(record, wait, false, || {
+    poll_status_with(record, wait, false, false, || {
         Ok(UNITS
             .iter()
             .map(|&unit| {
@@ -1249,13 +1249,35 @@ struct ServiceState {
 /// condition. launchd reports the launcher shell's PID, which outlives a
 /// stopped lighthouse child, so the macOS backend sets it; systemd's unit
 /// states keep the Linux condition as it was.
+///
+/// `bounded` makes a `--wait SECONDS` limit bound the probes too: each
+/// probe's deadline is capped by the time left, and a success that arrives
+/// after the limit does not count. The macOS backend sets it; Linux keeps
+/// its timing as it was.
 fn poll_status_with(
     record: &Record,
     wait: Option<WaitLimit>,
     require_beacon: bool,
+    bounded: bool,
     services: impl Fn() -> Result<Vec<ServiceState>, Box<dyn Error>>,
 ) -> Result<i32, Box<dyn Error>> {
     let started = Instant::now();
+    let limit = match wait {
+        // A limit past what the clock can represent is no limit.
+        Some(WaitLimit(Some(limit))) if bounded => started.checked_add(limit),
+        _ => None,
+    };
+    // The probe deadline: the probe's own, or less when the limit is nearer.
+    // An expired limit leaves no time, which the probes report as an error.
+    let within = |own: Duration| -> Result<Duration, String> {
+        match limit {
+            None => Ok(own),
+            Some(limit) => Some(limit.saturating_duration_since(Instant::now()))
+                .filter(|left| !left.is_zero())
+                .map(|left| left.min(own))
+                .ok_or_else(|| "the --wait limit has passed".to_owned()),
+        }
+    };
     let mut last_waiting = String::new();
     loop {
         let units = services()?;
@@ -1264,7 +1286,7 @@ fn poll_status_with(
         let beacon = Beacon::new(&record.beacon_url(), BEACON_BYTES)
             .map_err(|error| error.to_string())
             .and_then(|beacon| {
-                let until = Instant::now() + BEACON_DEADLINE;
+                let until = Instant::now() + within(BEACON_DEADLINE)?;
                 let sync = beacon.syncing(until).map_err(|error| error.to_string())?;
                 let peers = beacon
                     .peer_count(until)
@@ -1281,19 +1303,26 @@ fn poll_status_with(
                     },
                 ))
             });
-        let ready = readiness(record.listen);
+        let ready = within(RPC_DEADLINE).and_then(|left| readiness(record.listen, left));
         let checked = match &ready {
-            Ok((true, _)) => Some(balance(record.listen)),
+            Ok((true, _)) => {
+                Some(within(RPC_DEADLINE).and_then(|left| balance(record.listen, left)))
+            }
             _ => None,
         };
-        let good = running && matches!(checked, Some(Ok(_))) && (!require_beacon || beacon.is_ok());
+        let good = running
+            && matches!(checked, Some(Ok(_)))
+            && (!require_beacon || beacon.is_ok())
+            && limit.is_none_or(|limit| Instant::now() <= limit);
         let in_time = wait
             .is_some_and(|WaitLimit(limit)| limit.is_none_or(|limit| started.elapsed() < limit));
         if !good && !failed && in_time {
             let waiting = match &ready {
                 Ok((_, waiting)) if !waiting.is_empty() => waiting.join("; "),
                 Ok(_) => match (&checked, &beacon) {
-                    (Some(Ok(_)), Err(error)) => format!("lighthouse-pulse REST: {error}"),
+                    (Some(Ok(_)), Err(error)) if require_beacon => {
+                        format!("lighthouse-pulse REST: {error}")
+                    }
                     _ => "the balance check".to_owned(),
                 },
                 Err(error) => {
@@ -1304,7 +1333,7 @@ fn poll_status_with(
                 println!("waiting: {waiting}");
                 last_waiting = waiting;
             }
-            thread::sleep(STATUS_POLL_INTERVAL);
+            thread::sleep(within(STATUS_POLL_INTERVAL).unwrap_or_default());
             continue;
         }
         for state in &units {
@@ -1828,7 +1857,7 @@ mod tests {
         let ready =
             r#"{"ready":true,"checks":[{"id":"head","ok":true,"state":"ok","detail":"x"}]}"#;
         let (address, request) = serve_once(http("200 OK", "", ready));
-        assert_eq!(readiness(address), Ok((true, Vec::new())));
+        assert_eq!(readiness(address, RPC_DEADLINE), Ok((true, Vec::new())));
         assert!(
             request
                 .join()
@@ -1838,12 +1867,12 @@ mod tests {
         let waiting = r#"{"ready":false,"checks":[{"id":"peers","ok":false,"state":"pending","detail":"no peer"}]}"#;
         let (address, _) = serve_once(http("503 Service Unavailable", "", waiting));
         assert_eq!(
-            readiness(address),
+            readiness(address, RPC_DEADLINE),
             Ok((false, vec!["peers pending: no peer".to_owned()]))
         );
         // A status code that contradicts the body is not believed.
         let (address, _) = serve_once(http("200 OK", "", waiting));
-        assert!(readiness(address).is_err());
+        assert!(readiness(address, RPC_DEADLINE).is_err());
 
         let hash = format!("0x{}", "ab".repeat(32));
         let pinned = format!(
@@ -1852,7 +1881,7 @@ mod tests {
         let result = r#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#;
         let (address, request) = serve_once(http("200 OK", &pinned, result));
         assert_eq!(
-            balance(address),
+            balance(address, RPC_DEADLINE),
             Ok(format!("0x5 wei at block 0x10 ({hash})"))
         );
         let request = request.join().unwrap();
@@ -1863,13 +1892,17 @@ mod tests {
         assert!(request.contains(PROBE_ADDRESS));
         // Without the verified block, or with an error, there is no balance to report.
         let (address, _) = serve_once(http("200 OK", "", result));
-        assert!(balance(address).is_err());
+        assert!(balance(address, RPC_DEADLINE).is_err());
         let short = "x-litepulse-state-block-hash: 0xab\r\n";
         let (address, _) = serve_once(http("200 OK", short, result));
-        assert!(balance(address).is_err());
+        assert!(balance(address, RPC_DEADLINE).is_err());
         let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no head yet"}}"#;
         let (address, _) = serve_once(http("200 OK", &pinned, error));
-        assert!(balance(address).unwrap_err().contains("no head yet"));
+        assert!(
+            balance(address, RPC_DEADLINE)
+                .unwrap_err()
+                .contains("no head yet")
+        );
     }
 
     #[test]
@@ -1912,8 +1945,46 @@ mod tests {
             }])
         };
         // systemd's condition is unchanged; launchd's adds the Beacon probe.
-        assert_eq!(poll_status_with(&record, None, false, running).unwrap(), 0);
-        assert_eq!(poll_status_with(&record, None, true, running).unwrap(), 1);
+        assert_eq!(
+            poll_status_with(&record, None, false, false, running).unwrap(),
+            0
+        );
+        assert_eq!(
+            poll_status_with(&record, None, true, true, running).unwrap(),
+            1
+        );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_wait_bounds_its_probes() {
+        // The kernel completes connections to a listener that never accepts
+        // or answers, so each probe would wait its whole deadline.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let record = Record {
+            listen: listener.local_addr().unwrap(),
+            beacon_port: listener.local_addr().unwrap().port(),
+            ..Record::default()
+        };
+        let running = || {
+            Ok(vec![ServiceState {
+                name: "unit".to_owned(),
+                running: true,
+                failed: false,
+                description: "running".to_owned(),
+            }])
+        };
+        let started = Instant::now();
+        let wait = Some(WaitLimit(Some(Duration::from_secs(1))));
+        assert_eq!(
+            poll_status_with(&record, wait, true, true, running).unwrap(),
+            1
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(listener);
     }
 }

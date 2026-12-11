@@ -1,8 +1,28 @@
 //! Per-user macOS LaunchAgents for the loopback LitePulse stack.
+//!
+//! An installation lives in one root directory:
+//!
+//! ```text
+//! ROOT/.litepulse-launchd   marker: the installation's launchd label
+//! ROOT/generations/G/       one complete install: programs, launcher,
+//!                           service.json and the two launch scripts
+//! ROOT/current -> generations/G
+//! ROOT/bin -> current/bin   the stable program path
+//! ROOT/data, ROOT/logs      kept across generations
+//! ```
+//!
+//! The two plists never name a generation: they run `/bin/sh
+//! ROOT/current/rpc.sh` and `/bin/sh ROOT/current/beacon.sh`, and each script
+//! names only its own generation's files. A generation is written completely
+//! before one atomic rename of `current` publishes it, so launchd, at login or
+//! any other time, starts either the previous generation or the new one,
+//! never a mixture of their settings.
 
 use std::{
     fs::{DirBuilder, File, OpenOptions},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink},
+    path::Component,
+    process::{Output, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,22 +32,30 @@ use super::*;
 
 const LABEL: &str = "io.github.thedarklightx.litepulse";
 const MARKER: &str = "<!-- Written by LitePulse's launchd installer. -->";
-/// Each plist names the install that published it, as service.json does, so a
-/// replacement interrupted between renames is detected rather than trusted.
-const GENERATION: (&str, &str) = ("<!-- LitePulse install generation: ", " -->");
 const ROOT_MARKER: &str = ".litepulse-launchd";
+const LITEPULSE: &str = "LitePulse";
+const GENERATIONS: &str = "generations";
+const CURRENT: &str = "current";
+const PREVIEW: &str = "preview";
+const RECORD: &str = "service.json";
+const RPC_SCRIPT: &str = "rpc.sh";
+const BEACON_SCRIPT: &str = "beacon.sh";
 const LIGHTHOUSE_BUILD: &str = "Lighthouse-Pulse/v2.5.1-e671e9d";
 const NOT_INSTALLED: &str = "LitePulse has no LaunchAgent installation here";
-const INTERRUPTED: &str = "service.json and the LaunchAgents come from different installs: an \
-     install was interrupted. Run the same `litepulse service install` command again.";
+const LEGACY: &str = "This installation uses the earlier layout (programs in ROOT/bin and \
+     ROOT/lib). Run `service uninstall` with the program that installed it, which keeps the \
+     data and settings, then install again.";
 const LAUNCHCTL: &str = "/bin/launchctl";
+const LSOF: &str = "/usr/sbin/lsof";
 
 /// The longest file name macOS accepts, in bytes (`NAME_MAX` in
 /// <sys/syslimits.h>).
 const NAME_MAX: usize = 255;
-/// The instance name is longest in the Beacon plist's file name,
-/// `LABEL-NAME.beacon.plist`, so this keeps every managed name within NAME_MAX.
-const INSTANCE_MAX: usize = NAME_MAX - LABEL.len() - "-".len() - ".beacon.plist".len();
+/// The instance name is longest in the Beacon plist's temporary name while it
+/// is written, `.LABEL-NAME.beacon.plist.new`, so this keeps every managed
+/// name within NAME_MAX.
+const INSTANCE_MAX: usize =
+    NAME_MAX - ".".len() - LABEL.len() - "-".len() - ".beacon.plist".len() - ".new".len();
 
 /// The RPC agent's restart and stop windows, as deploy/litepulse.service and
 /// the systemd unit set them: RestartSec=35s matches the incumbent's dial
@@ -52,16 +80,28 @@ const UNLOAD_WINDOWS: u32 = 2;
 /// ExitTimeOut is a whole number of seconds (launchd.plist(5)), so one poll a
 /// second resolves the unload wait to the unit its deadline is written in.
 const UNLOAD_POLL: Duration = Duration::from_secs(1);
+/// A bounded subprocess is polled at 1 ms, then at twice the previous
+/// interval, so a finished command is noticed within max(1 ms, its own run
+/// time) and a long one costs a logarithmic number of polls. 1 ms is the unit
+/// of the millisecond timers the polls replace.
+const FIRST_POLL: Duration = Duration::from_millis(1);
+
+/// No startup time has been measured on a Mac. Until one is, an upgrade allows
+/// the new agents the time the Beacon agent is allowed for an orderly stop:
+/// reopening the same warm database is no more work than closing it. Callers
+/// set `--startup-wait SECONDS`; expiry restores the previous generation.
+const DEFAULT_STARTUP_WAIT_SECONDS: u64 = BEACON_EXIT_TIMEOUT_SECONDS;
+const STARTUP_WAIT_FLAG: &str = "--startup-wait";
 
 /// The re-checkpoint threshold of the Compose stack (COMPOSE_LIGHTHOUSE's
-/// LH_DB_BUDGET_MB), in the launcher's `du -m` units, MiB.
+/// LH_DB_BUDGET_MB), as MiB of the Lighthouse data directory.
 const DEFAULT_BEACON_BUDGET_MIB: u64 = 2000;
 const MIB: u64 = 1 << 20;
 /// LitePulse stops when execution plus Lighthouse data exceed its total disk
 /// limit (disk::DEFAULT_TOTAL_LIMIT, 8 GB), and the execution store alone may
-/// reach disk::DEFAULT_EXECUTION_LIMIT (3 GiB). A larger Beacon budget could
-/// trip the total guard before the launcher re-checkpoints, and every RPC
-/// restart would then fail the same check.
+/// reach disk::DEFAULT_EXECUTION_LIMIT (3 GiB). The launcher measures the
+/// Lighthouse directory as the guard does (logical bytes of regular files), so
+/// a budget at most this large re-checkpoints before the total guard trips.
 const BEACON_BUDGET_MAX_MIB: u64 = (DEFAULT_TOTAL_LIMIT - DEFAULT_EXECUTION_LIMIT - 1) / MIB;
 const _: () = assert!(
     BEACON_BUDGET_MAX_MIB * MIB + DEFAULT_EXECUTION_LIMIT < DEFAULT_TOTAL_LIMIT
@@ -74,6 +114,7 @@ const BEACON_BUDGET_FLAG: &str = "--beacon-db-budget-mib";
 /// own per-file rotation size (`lighthouse bn --help`, --logfile-max-size,
 /// default 200 MB), read as MiB. One rotated copy is kept per log.
 const LOG_LIMIT_MIB: u64 = 200;
+const LOG_NAMES: [&str; 2] = ["litepulse.log", "lighthouse.log"];
 
 const HELP: &str = "\
 Usage: litepulse service COMMAND
@@ -81,7 +122,8 @@ Usage: litepulse service COMMAND
   install [--lighthouse FILE] [--network NAME] [--listen IP:PORT]
           [--engine-port PORT] [--beacon-port PORT] [--p2p-port PORT]
           [--enable-transaction-relay | --no-transaction-relay]
-          [--beacon-db-budget-mib MIB] [--dry-run] [--wait [SECONDS]]
+          [--beacon-db-budget-mib MIB] [--startup-wait SECONDS]
+          [--dry-run] [--wait [SECONDS]]
   start | stop | restart
   status [--wait [SECONDS]]
   logs [-f] [-n LINES]
@@ -93,14 +135,16 @@ A fresh install needs the pinned native lighthouse-pulse binary. The RPC
 services bind only to loopback. Transaction relay defaults to disabled.
 Use --enable-transaction-relay to permit wallet sends or --no-transaction-relay
 to turn relay off. The choice is saved across restarts and upgrades.
-Lighthouse keeps its database across restarts and re-checkpoints when the
-database passes --beacon-db-budget-mib (default 2000, at most 4557, so that
-LitePulse's 8 GB total disk limit is not reached first). The choice is saved.
-An upgrade with --wait keeps the previous programs until both new agents
-answer, and restores them if either does not.
+Lighthouse keeps its database across restarts and re-checkpoints when its
+data directory passes --beacon-db-budget-mib (default 2000, at most 4557, so
+that LitePulse's 8 GB total disk limit is not reached first). The choice is
+saved. Each install is a complete generation that replaces the previous one
+at once. An upgrade keeps the previous generation until both new agents
+listen on their ports, for at most --startup-wait seconds (default 180),
+and restores it otherwise. --wait then waits for a verified balance.
 Status reports readiness, the Beacon node and a verified balance. Uninstall
 keeps data unless --purge is supplied. Logs shows tail's default line count
-unless -n is given. An installed program manages its own installation.
+unless -n is given. An installed program manages only its own installation.
 LITEPULSE_MACOS_INSTANCE names an isolated install. Set LITEPULSE_MACOS_HOME
 on a named instance to use a temporary home; its agents last for this login
 session only.
@@ -116,7 +160,7 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> Result<i32, Bo
         Some("install") => instance.install(args),
         Some("status") => {
             let wait = status_wait(args)?;
-            let saved = instance.installed(true)?;
+            let (_, saved) = instance.installed()?;
             println!(
                 "Configured transaction relay: {}",
                 relay_status(saved.transaction_relay)
@@ -126,9 +170,16 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> Result<i32, Bo
         Some("start" | "stop" | "restart") if args.is_empty() => {
             let action = command.unwrap();
             let _lock = instance.lock(false)?;
-            // Stop also serves an interrupted install; starting needs one
-            // complete generation.
-            instance.installed(action != "stop")?;
+            // Stop needs only the installation's identity: it unloads each
+            // loaded job it can prove is this installation's. Starting needs
+            // a complete installation.
+            if !instance.owned_root()? {
+                return Err(NOT_INSTALLED.into());
+            }
+            instance.refuse_legacy()?;
+            if action != "stop" {
+                instance.installed()?;
+            }
             instance.check_domain()?;
             if action != "start" {
                 instance.stop()?;
@@ -162,31 +213,54 @@ fn check_budget(mib: u64) -> Result<u64, Box<dyn Error>> {
     }
 }
 
-/// Removes the launchd-only Beacon budget option and returns the rest.
-fn take_budget(args: &[String]) -> Result<(Vec<String>, Option<u64>), Box<dyn Error>> {
+/// The launchd-only install options, removed from the shared ones.
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    beacon_budget_mib: Option<u64>,
+    startup_wait: Option<Duration>,
+}
+
+fn take_options(args: &[String]) -> Result<(Vec<String>, Options), Box<dyn Error>> {
     let mut rest = Vec::new();
-    let mut budget = None;
+    let mut options = Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg != BEACON_BUDGET_FLAG {
+        let flag = arg.as_str();
+        if flag != BEACON_BUDGET_FLAG && flag != STARTUP_WAIT_FLAG {
             rest.push(arg.clone());
             continue;
         }
-        let value = args
+        let value: u64 = args
             .next()
             .and_then(|value| value.parse().ok())
-            .ok_or_else(|| format!("{BEACON_BUDGET_FLAG} needs a whole number of MiB"))?;
-        if budget.is_some_and(|previous| previous != value) {
-            return Err(format!("Give {BEACON_BUDGET_FLAG} once").into());
+            .ok_or_else(|| format!("{flag} needs a whole number"))?;
+        let once = || format!("Give {flag} once");
+        if flag == BEACON_BUDGET_FLAG {
+            if options.beacon_budget_mib.is_some() {
+                return Err(once().into());
+            }
+            options.beacon_budget_mib = Some(check_budget(value)?);
+        } else {
+            if options.startup_wait.is_some() {
+                return Err(once().into());
+            }
+            let wait = Duration::from_secs(value);
+            if value == 0 || Instant::now().checked_add(wait).is_none() {
+                return Err(format!(
+                    "{STARTUP_WAIT_FLAG} needs at least 1 second, and a time this clock can reach"
+                )
+                .into());
+            }
+            options.startup_wait = Some(wait);
         }
-        budget = Some(check_budget(value)?);
     }
-    Ok((rest, budget))
+    Ok((rest, options))
 }
 
 fn valid_generation(text: &str) -> bool {
     !text.is_empty()
         && !text.contains("--")
+        && !text.starts_with('-')
         && !text.ends_with('-')
         && text.bytes().all(|c| c.is_ascii_digit() || c == b'-')
 }
@@ -198,16 +272,6 @@ fn new_generation() -> String {
     format!("{nanos}-{}", std::process::id())
 }
 
-fn plist_generation(text: &str) -> Option<&str> {
-    text.lines()
-        .find_map(|line| line.strip_prefix(GENERATION.0)?.strip_suffix(GENERATION.1))
-}
-
-fn plist_disables_relay(text: &str) -> bool {
-    let flag = format!("<string>{DISABLE_TRANSACTION_RELAY}</string>");
-    text.lines().any(|line| line.trim() == flag)
-}
-
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
@@ -216,14 +280,16 @@ struct SavedRecord {
     record: Record,
     transaction_relay: bool,
     beacon_budget_mib: u64,
-    generation: Option<String>,
 }
 
 impl SavedRecord {
-    fn read(layout: &Layout) -> Result<Option<Self>, Box<dyn Error>> {
-        let Some(value) = Record::read_json(layout)? else {
-            return Ok(None);
+    fn read(path: &Path) -> Result<Option<Self>, Box<dyn Error>> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
+        let value: Value = serde_json::from_str(&text).map_err(|_| INVALID_RECORD)?;
         let record = Record::parse(&value).ok_or(INVALID_RECORD)?;
         let transaction_relay = match value.get("transactionRelay") {
             None => false,
@@ -237,21 +303,10 @@ impl SavedRecord {
                 .filter(|mib| check_budget(*mib).is_ok())
                 .ok_or(INVALID_RECORD)?,
         };
-        let generation = match value.get("generation") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .filter(|text| valid_generation(text))
-                    .ok_or(INVALID_RECORD)?
-                    .to_owned(),
-            ),
-        };
         Ok(Some(Self {
             record,
             transaction_relay,
             beacon_budget_mib,
-            generation,
         }))
     }
 
@@ -259,9 +314,6 @@ impl SavedRecord {
         let mut value = self.record.json();
         value["transactionRelay"] = json!(self.transaction_relay);
         value["beaconDbBudgetMib"] = json!(self.beacon_budget_mib);
-        if let Some(generation) = &self.generation {
-            value["generation"] = json!(generation);
-        }
         value
     }
 }
@@ -313,44 +365,71 @@ fn absolute_directory(path: PathBuf) -> Result<PathBuf, Box<dyn Error>> {
 fn root_of(home: &Path, suffix: &str) -> PathBuf {
     home.join("Library")
         .join("Application Support")
-        .join(format!("LitePulse{suffix}"))
+        .join(format!("{LITEPULSE}{suffix}"))
 }
 
-/// The installation an installed program belongs to, as (home, suffix): its
-/// executable is ROOT/bin/litepulse and ROOT carries the managed marker. A
-/// program elsewhere, such as a build or the mounted image, is unbound.
+/// The suffix a root directory name stands for, if it is a valid one.
+fn root_suffix(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(LITEPULSE)?;
+    (rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_instance)).then(|| rest.to_owned())
+}
+
+/// The installation an installed program belongs to, as (home, suffix). Any
+/// program inside a directory `HOME/Library/Application Support/LitePulse*`
+/// is treated as installed there, and must prove it: the directory's name and
+/// its marker must name the same installation. A program that cannot prove
+/// its installation is refused, never sent to the one the environment or the
+/// default would select. A program elsewhere, such as a build or the mounted
+/// image, is unbound.
 fn bound_root(executable: &Path, uid: u32) -> Result<Option<(PathBuf, String)>, Box<dyn Error>> {
-    let Ok(executable) = executable.canonicalize() else {
+    let executable = executable
+        .canonicalize()
+        .map_err(|error| format!("Cannot locate this program ({error})"))?;
+    // APFS is usually case-insensitive, so any spelling of these names is
+    // the managed directory.
+    let named = |path: Option<&Path>, name: &str| {
+        path.and_then(Path::file_name)
+            .and_then(|found| found.to_str())
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    };
+    let Some(root) = executable.ancestors().skip(1).find(|dir| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.get(..LITEPULSE.len()))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LITEPULSE))
+            && named(dir.parent(), "Application Support")
+            && named(dir.parent().and_then(Path::parent), "Library")
+    }) else {
         return Ok(None);
     };
-    let Some(bin) = executable
-        .parent()
-        .filter(|_| executable.ends_with("bin/litepulse"))
-    else {
-        return Ok(None);
+    let unproven = |why: &str| {
+        format!(
+            "This program is inside {}, but {why}, so it cannot tell which installation it \
+             belongs to. Nothing was changed. Use the program in the release image instead.",
+            root.display()
+        )
     };
-    let Some(root) = bin.parent() else {
-        return Ok(None);
-    };
+    let suffix = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(root_suffix)
+        .ok_or_else(|| unproven("the directory name is not an installation name"))?;
     let marker = root.join(ROOT_MARKER);
-    if !regular_file(&marker, uid)? {
-        return Ok(None);
+    let label = match regular_file(&marker, uid) {
+        Ok(true) => fs::read_to_string(&marker)
+            .map_err(|_| unproven("its installation marker cannot be read"))?,
+        Ok(false) => return Err(unproven("its installation marker is missing").into()),
+        Err(_) => return Err(unproven("its installation marker is unsafe").into()),
+    };
+    if label != format!("{LABEL}{suffix}") {
+        return Err(unproven("its installation marker names another installation").into());
     }
-    let unmanaged = || format!("{} is not a LitePulse-managed directory", root.display());
-    let label = fs::read_to_string(&marker)?;
-    let suffix = label
-        .strip_prefix(LABEL)
-        .filter(|suffix| suffix.is_empty() || suffix.strip_prefix('-').is_some_and(valid_instance))
-        .ok_or_else(unmanaged)?;
     let home = root
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
-        .ok_or_else(unmanaged)?;
-    if root_of(home, suffix) != root {
-        return Err(unmanaged().into());
-    }
-    Ok(Some((home.to_owned(), suffix.to_owned())))
+        .ok_or_else(|| unproven("it has no home directory"))?;
+    Ok(Some((home.to_owned(), suffix)))
 }
 
 /// Chooses the installation: an installed program manages its own, and an
@@ -379,6 +458,31 @@ fn resolve(
     Ok((home.to_owned(), request.suffix))
 }
 
+/// The home directory of the user account, from Directory Services: launchd
+/// scans that home's LaunchAgents at login, whatever HOME says.
+fn account_home() -> Option<PathBuf> {
+    let name = Command::new("/usr/bin/id").arg("-un").output().ok()?;
+    let name = String::from_utf8(name.stdout).ok()?;
+    let output = Command::new("/usr/bin/dscl")
+        .args([
+            ".",
+            "-read",
+            &format!("/Users/{}", name.trim()),
+            "NFSHomeDirectory",
+        ])
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    parse_home(&String::from_utf8_lossy(&output.stdout)).and_then(|home| home.canonicalize().ok())
+}
+
+/// `dscl . -read /Users/NAME NFSHomeDirectory` prints the value after the key,
+/// on the same line or, when long, on the next.
+fn parse_home(text: &str) -> Option<PathBuf> {
+    let value = text.trim().strip_prefix("NFSHomeDirectory:")?.trim();
+    (!value.contains('\n') && value.starts_with('/')).then(|| PathBuf::from(value))
+}
+
 /// Whether the GUI domain exists, from `launchctl print gui/UID`.
 fn domain_state(success: bool, output: &str) -> Option<bool> {
     if success {
@@ -390,10 +494,110 @@ fn domain_state(success: bool, output: &str) -> Option<bool> {
     }
 }
 
+/// Runs a command, killing it if it is still running at `deadline`.
+fn output_until(
+    command: &mut Command,
+    deadline: Option<Instant>,
+) -> Result<Output, Box<dyn Error>> {
+    let Some(deadline) = deadline else {
+        return Ok(command.stdin(Stdio::null()).output()?);
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read both pipes while waiting, so a full pipe cannot stall the child.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = reader(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = reader(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let mut pause = FIRST_POLL;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{command:?} did not finish in time").into());
+        }
+        thread::sleep(pause.min(deadline - now));
+        pause = pause.saturating_mul(2);
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn run_until(command: &mut Command, deadline: Option<Instant>) -> Result<(), Box<dyn Error>> {
+    let output = output_until(command, deadline)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{command:?} failed: {} ({})",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into())
+    }
+}
+
+/// The process IDs in `lsof -F p` output.
+fn lsof_pids(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix('p')?.parse().ok())
+        .collect()
+}
+
+/// The file names in `lsof -F n` output, here a process's `txt` entries: its
+/// executable and the libraries it maps, in an order lsof does not promise.
+fn lsof_names(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// How `lsof -i` names a TCP socket address.
+fn lsof_address(address: SocketAddr) -> String {
+    match address {
+        SocketAddr::V4(address) => format!("TCP@{}:{}", address.ip(), address.port()),
+        SocketAddr::V6(address) => format!("TCP@[{}]:{}", address.ip(), address.port()),
+    }
+}
+
+/// Whether exactly the expected process listens: a socket that another
+/// process holds, alone or beside the candidate, is not the candidate's.
+fn only_listener(listeners: &[u32], expected: u32) -> bool {
+    !listeners.is_empty() && listeners.iter().all(|&pid| pid == expected)
+}
+
 struct Instance {
-    layout: Layout,
     library: PathBuf,
     root: PathBuf,
+    units: PathBuf,
     label: String,
     domain: String,
     uid: u32,
@@ -415,32 +619,23 @@ impl Instance {
             env::var("LITEPULSE_MACOS_INSTANCE"),
             env::var_os("LITEPULSE_MACOS_HOME"),
         )?;
-        // HOME only selects the default home and says whether launchd scans
-        // the chosen one at login, so an unusable HOME is treated as unset.
+        // HOME only selects the default home; an unusable HOME is unset.
         let login_home = env::var_os("HOME").and_then(|home| absolute_directory(home.into()).ok());
         let bound = bound_root(&env::current_exe()?, uid)?;
         let (home, suffix) = resolve(request, bound, login_home.as_deref())?;
         if !directory(&home, uid)? {
             return Err("The installation home is missing".into());
         }
-        let session_only = login_home.as_deref() != Some(home.as_path());
+        let session_only = account_home().as_deref() != Some(home.as_path());
         Ok(Self::at(&home, &suffix, uid, session_only))
     }
 
     fn at(home: &Path, suffix: &str, uid: u32, session_only: bool) -> Self {
         let library = home.join("Library");
-        let root = root_of(home, suffix);
-        let layout = Layout {
-            scope: Scope::User,
-            executable: root.join("bin/litepulse"),
-            lib: root.join("lib"),
-            data: root.join("data"),
-            units: library.join("LaunchAgents"),
-        };
         Self {
-            layout,
+            root: root_of(home, suffix),
+            units: library.join("LaunchAgents"),
             library,
-            root,
             label: format!("{LABEL}{suffix}"),
             domain: format!("gui/{uid}"),
             uid,
@@ -464,7 +659,21 @@ impl Instance {
     }
 
     fn plist(&self, label: &str) -> PathBuf {
-        self.layout.units.join(format!("{label}.plist"))
+        self.units.join(format!("{label}.plist"))
+    }
+
+    fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    fn secret(&self) -> PathBuf {
+        self.data().join("jwt.hex")
+    }
+
+    /// Where uninstall keeps the settings for a later install, and where the
+    /// earlier layout kept its record.
+    fn retained_record(&self) -> PathBuf {
+        self.data().join(RECORD)
     }
 
     fn log_directory(&self) -> PathBuf {
@@ -472,22 +681,61 @@ impl Instance {
     }
 
     fn log_paths(&self) -> [PathBuf; 2] {
-        [
-            self.log_directory().join("litepulse.log"),
-            self.log_directory().join("lighthouse.log"),
-        ]
+        LOG_NAMES.map(|name| self.log_directory().join(name))
     }
 
-    // All instances in this home share an advisory lock on Library's inode.
-    // The directory is outside every purge target and needs no lock file.
+    fn generations(&self) -> PathBuf {
+        self.root.join(GENERATIONS)
+    }
+
+    /// The layout of one generation: its programs, with the shared data.
+    fn layout(&self, generation: &Path) -> Layout {
+        Layout {
+            scope: Scope::User,
+            executable: generation.join("bin/litepulse"),
+            lib: generation.join("lib"),
+            data: self.data(),
+            units: self.units.clone(),
+        }
+    }
+
+    /// The fixed arguments of each plist: the shell runs the current
+    /// generation's script.
+    fn script_arguments(&self) -> [[String; 2]; 2] {
+        let current = self.root.join(CURRENT);
+        [RPC_SCRIPT, BEACON_SCRIPT].map(|script| {
+            [
+                "/bin/sh".to_owned(),
+                current.join(script).to_string_lossy().into_owned(),
+            ]
+        })
+    }
+
+    /// A per-installation lock on the root directory. A command that waited
+    /// for it checks that the root it locked is still the installation's,
+    /// since a purge may have removed it meanwhile.
     fn lock(&self, create: bool) -> Result<File, Box<dyn Error>> {
         if create {
-            ensure_directory(&self.library, self.uid)?;
-        } else if !directory(&self.library, self.uid)? {
+            for dir in [
+                &self.library,
+                &self.library.join("Application Support"),
+                &self.root,
+            ] {
+                ensure_directory(dir, self.uid)?;
+            }
+        } else if !directory(&self.library, self.uid)?
+            || !directory(&self.library.join("Application Support"), self.uid)?
+            || !directory(&self.root, self.uid)?
+        {
             return Err(NOT_INSTALLED.into());
         }
-        let file = File::open(&self.library)?;
+        let file = File::open(&self.root)?;
         file.lock()?;
+        let held = file.metadata()?;
+        let named = fs::symlink_metadata(&self.root).ok();
+        if named.is_none_or(|named| (named.dev(), named.ino()) != (held.dev(), held.ino())) {
+            return Err("The installation changed while this command waited; run it again".into());
+        }
         Ok(file)
     }
 
@@ -509,9 +757,33 @@ impl Instance {
         Ok(true)
     }
 
+    /// Takes ownership of an empty root, which only an install interrupted
+    /// before writing the marker leaves. Returns whether the root was managed.
+    fn claim_root(&self) -> Result<bool, Box<dyn Error>> {
+        if fs::read_dir(&self.root)?.next().is_some() {
+            return self.owned_root();
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.root.join(ROOT_MARKER))?;
+        file.write_all(self.label.as_bytes())?;
+        file.sync_all()?;
+        Ok(false)
+    }
+
+    fn refuse_legacy(&self) -> Result<(), Box<dyn Error>> {
+        let bin = fs::symlink_metadata(self.root.join("bin"));
+        if bin.is_ok_and(|bin| bin.is_dir()) || self.root.join("lib").exists() {
+            return Err(LEGACY.into());
+        }
+        Ok(())
+    }
+
     /// The managed plist's text, or None when it is absent.
     fn owned_plist_text(&self, label: &str) -> Result<Option<String>, Box<dyn Error>> {
-        if !directory(&self.layout.units, self.uid)? {
+        if !directory(&self.units, self.uid)? {
             return Ok(None);
         }
         let path = self.plist(label);
@@ -531,36 +803,109 @@ impl Instance {
         Ok(self.owned_plist_text(label)?.is_some())
     }
 
-    fn check_record_path(&self) -> Result<(), Box<dyn Error>> {
-        if directory(&self.layout.data, self.uid)? {
-            regular_file(&self.layout.record(), self.uid)?;
+    /// The generation `current` names, which is complete by construction.
+    fn current_generation(&self) -> Result<Option<PathBuf>, Box<dyn Error>> {
+        let link = self.root.join(CURRENT);
+        let info = match fs::symlink_metadata(&link) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let invalid = || format!("{} is not a managed generation link", link.display());
+        if !info.file_type().is_symlink() || info.uid() != self.uid {
+            return Err(invalid().into());
+        }
+        let target = fs::read_link(&link)?;
+        let mut parts = target.components();
+        let name = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Component::Normal(dir)), Some(Component::Normal(name)), None)
+                if dir == GENERATIONS =>
+            {
+                name.to_str().filter(|name| valid_generation(name))
+            }
+            _ => None,
+        }
+        .ok_or_else(invalid)?;
+        let generation = self.generations().join(name);
+        if !directory(&generation, self.uid)? {
+            return Err(format!("{} names a missing generation", link.display()).into());
+        }
+        Ok(Some(generation))
+    }
+
+    /// The current generation and its settings, of a complete installation.
+    fn installed(&self) -> Result<(PathBuf, SavedRecord), Box<dyn Error>> {
+        if !self.owned_root()? {
+            return Err(NOT_INSTALLED.into());
+        }
+        self.refuse_legacy()?;
+        for label in self.labels() {
+            if !self.owned_plist(&label)? {
+                return Err(NOT_INSTALLED.into());
+            }
+        }
+        let generation = self.current_generation()?.ok_or(NOT_INSTALLED)?;
+        let saved = self.generation_record(&generation)?;
+        saved.record.validate(false)?;
+        Ok((generation, saved))
+    }
+
+    /// A complete generation's settings.
+    fn generation_record(&self, generation: &Path) -> Result<SavedRecord, Box<dyn Error>> {
+        let record = generation.join(RECORD);
+        if !regular_file(&record, self.uid)? {
+            return Err(INVALID_RECORD.into());
+        }
+        Ok(SavedRecord::read(&record)?.ok_or(INVALID_RECORD)?)
+    }
+
+    /// Removes what an interrupted command left: every generation other than
+    /// the current one, and a half-made link. Runs under the lock.
+    fn recover(&self) -> Result<(), Box<dyn Error>> {
+        let current = self.current_generation()?;
+        for name in [".current.new", ".bin.new"] {
+            match fs::remove_file(self.root.join(name)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => (),
+            }
+        }
+        if !directory(&self.generations(), self.uid)? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(self.generations())? {
+            let path = entry?.path();
+            if Some(&path) == current.as_ref() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let generation = name.strip_suffix(".partial").unwrap_or(name);
+            if !valid_generation(generation) || !directory(&path, self.uid)? {
+                return Err(format!("{} is not a managed generation", path.display()).into());
+            }
+            fs::remove_dir_all(&path)?;
         }
         Ok(())
     }
 
-    /// The saved record of a complete installation. With `consistent`, the
-    /// record and both plists must come from one install, and the RPC plist's
-    /// relay flag must match the record, which status reports.
-    fn installed(&self, consistent: bool) -> Result<SavedRecord, Box<dyn Error>> {
-        if !self.owned_root()? {
-            return Err(NOT_INSTALLED.into());
+    /// Publishes `generation` with one atomic rename of `current`, and makes
+    /// sure `bin` points through it.
+    fn switch(&self, generation: &Path) -> Result<(), Box<dyn Error>> {
+        let name = generation.file_name().ok_or("generation without a name")?;
+        let link = |target: &Path, temporary: &str, name: &str| -> io::Result<()> {
+            let temporary = self.root.join(temporary);
+            let _ = fs::remove_file(&temporary);
+            symlink(target, &temporary)?;
+            fs::rename(&temporary, self.root.join(name))
+        };
+        link(&Path::new(GENERATIONS).join(name), ".current.new", CURRENT)?;
+        if fs::read_link(self.root.join("bin")).ok().as_deref() != Some(Path::new("current/bin")) {
+            link(Path::new("current/bin"), ".bin.new", "bin")?;
         }
-        let mut texts = Vec::new();
-        for label in self.labels() {
-            texts.push(self.owned_plist_text(&label)?.ok_or(NOT_INSTALLED)?);
-        }
-        self.check_record_path()?;
-        let saved = SavedRecord::read(&self.layout)?.ok_or(NOT_INSTALLED)?;
-        saved.record.validate(false)?;
-        if consistent
-            && (texts
-                .iter()
-                .any(|text| plist_generation(text) != saved.generation.as_deref())
-                || plist_disables_relay(&texts[0]) == saved.transaction_relay)
-        {
-            return Err(INTERRUPTED.into());
-        }
-        Ok(saved)
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
     }
 
     /// Whether this user's GUI domain exists. An absent domain is reported
@@ -595,9 +940,9 @@ impl Instance {
         Ok(())
     }
 
-    fn job(&self, label: &str) -> Result<Option<Job>, Box<dyn Error>> {
+    fn job(&self, label: &str, deadline: Option<Instant>) -> Result<Option<Job>, Box<dyn Error>> {
         let target = format!("{}/{label}", self.domain);
-        let output = Command::new(LAUNCHCTL).args(["print", &target]).output()?;
+        let output = output_until(Command::new(LAUNCHCTL).args(["print", &target]), deadline)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if output.status.code() == Some(113) || stderr.contains("Could not find service") {
@@ -611,32 +956,28 @@ impl Instance {
         Ok(Some(job))
     }
 
-    /// Whether a loaded job runs this installation's programs, for a job whose
-    /// plist was removed while it stayed loaded. Job::parse has already
-    /// matched its recorded plist path.
-    fn runs_our_program(&self, label: &str, job: &Job) -> Result<bool, Box<dyn Error>> {
-        let path = |p: &Path| p.to_str().map(str::to_owned).ok_or("Unsupported path");
-        let ours = if *label == self.labels()[0] {
-            job.arguments.first() == Some(&path(&self.layout.executable)?)
-        } else {
-            job.arguments == ["/bin/sh".to_owned(), path(&self.layout.launcher())?]
-        };
-        Ok(ours
+    /// Whether a loaded job runs this installation's fixed arguments. With
+    /// the plist path Job::parse matched, this identifies the job even after
+    /// its plist was removed.
+    fn runs_our_program(&self, label: &str, job: &Job) -> bool {
+        let index = usize::from(*label != self.labels()[0]);
+        let expected = &self.script_arguments()[index];
+        job.arguments == expected[..]
             && job
                 .program
                 .as_ref()
-                .is_none_or(|program| Some(program) == job.arguments.first()))
+                .is_none_or(|program| *program == expected[0])
     }
 
     fn load(&self, label: &str) -> Result<bool, Box<dyn Error>> {
         if !self.owned_plist(label)? {
             return Err(NOT_INSTALLED.into());
         }
-        if let Some(job) = self.job(label)? {
+        if let Some(job) = self.job(label, None)? {
             if !job.stopping {
                 return Ok(false);
             }
-            self.wait_for_removal(label)?;
+            self.wait_for_removal(label, self.unload_deadline(label))?;
         }
         run(Command::new(LAUNCHCTL)
             .args(["bootstrap", &self.domain])
@@ -656,30 +997,42 @@ impl Instance {
         Ok(())
     }
 
+    fn unload_deadline(&self, label: &str) -> Instant {
+        Instant::now() + Duration::from_secs(self.exit_timeout(label)) * UNLOAD_WINDOWS
+    }
+
+    /// Unloads a loaded job this installation can prove is its own: its
+    /// recorded plist path is ours and either that plist is ours or the job
+    /// runs our fixed arguments. Every step shares one deadline.
     fn unload(&self, label: &str) -> Result<(), Box<dyn Error>> {
-        let Some(job) = self.job(label)? else {
+        let deadline = self.unload_deadline(label);
+        let Some(job) = self.job(label, Some(deadline))? else {
             return Ok(());
         };
         // A job launchd is already terminating needs no second bootout; a
         // retry after an expired wait resumes waiting for the first one.
         if !job.stopping {
-            if !self.owned_plist(label)? && !self.runs_our_program(label, &job)? {
-                return Err(format!("refusing to unload {label} without its managed plist").into());
+            if !self.owned_plist(label)? && !self.runs_our_program(label, &job) {
+                return Err(
+                    format!("refusing to unload {label}: it is not this installation's").into(),
+                );
             }
-            run(Command::new(LAUNCHCTL).args(["bootout", &format!("{}/{label}", self.domain)]))?;
+            run_until(
+                Command::new(LAUNCHCTL).args(["bootout", &format!("{}/{label}", self.domain)]),
+                Some(deadline),
+            )?;
         }
         // bootout can return while launchd still lists a terminating job.
         // Wait for removal before a restart or install reuses the label.
-        self.wait_for_removal(label)
+        self.wait_for_removal(label, deadline)
     }
 
-    fn wait_for_removal(&self, label: &str) -> Result<(), Box<dyn Error>> {
-        let window = Duration::from_secs(self.exit_timeout(label)) * UNLOAD_WINDOWS;
+    fn wait_for_removal(&self, label: &str, deadline: Instant) -> Result<(), Box<dyn Error>> {
         wait_for_unload(
             label,
-            || self.job(label),
-            Instant::now() + window,
-            || thread::sleep(UNLOAD_POLL),
+            || self.job(label, Some(deadline)),
+            deadline,
+            || thread::sleep(UNLOAD_POLL.min(deadline.saturating_duration_since(Instant::now()))),
         )
     }
 
@@ -690,10 +1043,25 @@ impl Instance {
         Ok(())
     }
 
-    fn plan(&self, args: &[String]) -> Result<(Plan, u64), Box<dyn Error>> {
-        self.check_record_path()?;
-        let (args, budget) = take_budget(args)?;
-        let (record, transaction_relay, saved_budget) = match SavedRecord::read(&self.layout)? {
+    /// The previous settings: the current generation's, or those uninstall
+    /// kept. The second value is the generation an upgrade may reuse
+    /// Lighthouse from.
+    fn previous(&self) -> Result<(Option<SavedRecord>, Option<PathBuf>), Box<dyn Error>> {
+        if let Some(generation) = self.current_generation()? {
+            let saved = self.generation_record(&generation)?;
+            return Ok((Some(saved), Some(generation)));
+        }
+        if directory(&self.data(), self.uid)? && regular_file(&self.retained_record(), self.uid)? {
+            return Ok((SavedRecord::read(&self.retained_record())?, None));
+        }
+        Ok((None, None))
+    }
+
+    fn plan(&self, args: &[String]) -> Result<(Plan, Settings, Options), Box<dyn Error>> {
+        let (args, options) = take_options(args)?;
+        let (saved, generation) = self.previous()?;
+        let layout = self.layout(&generation.unwrap_or_else(|| self.generations().join(PREVIEW)));
+        let (record, transaction_relay, budget) = match saved {
             Some(saved) => (
                 Some(saved.record),
                 saved.transaction_relay,
@@ -701,75 +1069,58 @@ impl Instance {
             ),
             None => (None, false, DEFAULT_BEACON_BUDGET_MIB),
         };
-        let plan = plan_with_record(&self.layout, &args, record, Some(transaction_relay))?;
-        Ok((plan, budget.unwrap_or(saved_budget)))
-    }
-
-    /// The staged file names and their destinations, in publication order.
-    /// Only the RPC plist decides whether relay runs at the next login, so it
-    /// is published first when it turns relay off and last when it turns
-    /// relay on: an interrupted install never leaves relay enabled that the
-    /// requested choice disables. The generation check reports the mix.
-    fn publication(&self, transaction_relay: bool) -> Vec<(&'static str, PathBuf)> {
-        let [rpc, beacon] = self.labels();
-        let rpc = ("rpc.plist", self.plist(&rpc));
-        let mut files = vec![
-            ("litepulse", self.layout.executable.clone()),
-            ("lighthouse", self.layout.lighthouse()),
-            ("launcher", self.layout.launcher()),
-            ("beacon.plist", self.plist(&beacon)),
-            ("service.json", self.layout.record()),
-        ];
-        if transaction_relay {
-            files.push(rpc);
-        } else {
-            files.insert(0, rpc);
-        }
-        files
+        let plan = plan_with_record(&layout, &args, record, Some(transaction_relay))?;
+        let settings = Settings {
+            transaction_relay: plan.transaction_relay.unwrap_or(false),
+            beacon_budget_mib: options.beacon_budget_mib.unwrap_or(budget),
+        };
+        Ok((plan, settings, options))
     }
 
     fn install(&self, args: &[String]) -> Result<i32, Box<dyn Error>> {
-        let layout = &self.layout;
         // Preview is read-only and works without a launchd GUI session.
         if args.iter().any(|arg| arg == "--dry-run") {
-            self.owned_root()?;
-            let (plan, budget) = self.plan(args)?;
-            let settings = Settings {
-                transaction_relay: plan.transaction_relay.unwrap_or(false),
-                beacon_budget_mib: budget,
-            };
-            let plists = self.plists(&plan.record, &settings, None)?;
-            for (label, plist) in self.labels().iter().zip(plists) {
+            if self.owned_root()? {
+                self.refuse_legacy()?;
+            }
+            let (plan, settings, _) = self.plan(args)?;
+            let generation = self.generations().join(PREVIEW);
+            for (label, plist) in self.labels().iter().zip(self.plists()?) {
                 println!("# {}\n{plist}", self.plist(label).display());
+            }
+            for (name, script) in [RPC_SCRIPT, BEACON_SCRIPT].into_iter().zip(self.scripts(
+                &generation,
+                &plan.record,
+                &settings,
+            )?) {
+                println!("# {}\n{script}", generation.join(name).display());
             }
             return Ok(0);
         }
         let lock = self.lock(true)?;
-        let existing = self.owned_root()?;
-        if directory(&layout.lib, self.uid)? {
-            regular_file(&layout.lighthouse(), self.uid)?;
-        }
-        let (plan, budget) = self.plan(args)?;
-        let settings = Settings {
-            transaction_relay: plan.transaction_relay.unwrap_or(false),
-            beacon_budget_mib: budget,
-        };
-        let generation = new_generation();
-        let plists = self.plists(&plan.record, &settings, Some(&generation))?;
+        let existing = self.claim_root()?;
+        self.refuse_legacy()?;
+        self.recover()?;
+        let (plan, settings, options) = self.plan(args)?;
+        let previous = self.current_generation()?;
+        let plists = self.plists()?;
         self.check_domain()?;
-        run(Command::new("/usr/bin/perl").args(["-MIO::Socket::INET", "-e", "1"]))?;
+        run(Command::new("/usr/bin/perl").args(["-MIO::Socket::INET", "-MFile::Find", "-e", "1"]))?;
         let executable = env::current_exe()?;
-        // Name both programs by absolute path: a bare name would make
-        // Command search PATH instead of reading the file checked here.
+        // Read both programs' headers here; run Lighthouse only as staged,
+        // where a volume mounted without execute permission cannot matter.
         let lighthouse = std::path::absolute(&plan.lighthouse)?;
         validate_arm64(&executable)?;
-        check_lighthouse(&lighthouse)?;
+        validate_arm64(&lighthouse)?;
         let labels = self.labels();
         let mut loaded = [false; 2];
         for (i, label) in labels.iter().enumerate() {
             let owned = self.owned_plist(label)?;
-            loaded[i] = self.job(label)?.is_some();
-            if loaded[i] && !(existing && owned) {
+            let job = self.job(label, None)?;
+            loaded[i] = job.is_some();
+            if let Some(job) = job
+                && !(existing && (owned || self.runs_our_program(label, &job)))
+            {
                 return Err(format!("the launchd label {label} is already in use").into());
             }
         }
@@ -777,7 +1128,7 @@ impl Instance {
             check_ports(&plan.record)?;
         }
 
-        let secret = layout.secret();
+        let secret = self.secret();
         let existing_secret = regular_file(&secret, self.uid)?;
         if existing_secret {
             if fs::metadata(&secret)?.mode() & 0o077 != 0 {
@@ -788,26 +1139,13 @@ impl Instance {
             JwtSecret::read(&secret)
                 .map_err(|error| format!("Engine JWT {}: {error}", secret.display()))?;
         }
-
-        ensure_directory(&self.library.join("Application Support"), self.uid)?;
-        if !existing {
-            ensure_directory(&self.root, self.uid)?;
-            let marker = self.root.join(ROOT_MARKER);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(marker)?;
-            file.write_all(self.label.as_bytes())?;
-        }
         for dir in [
-            self.root.join("bin"),
-            layout.lib.clone(),
-            layout.data.clone(),
-            layout.units.clone(),
+            self.data(),
+            self.units.clone(),
             self.log_directory(),
-            layout.data.join("litepulse"),
-            layout.data.join("lighthouse"),
+            self.data().join("litepulse"),
+            self.data().join("lighthouse"),
+            self.generations(),
         ] {
             ensure_directory(&dir, self.uid)?;
         }
@@ -824,88 +1162,88 @@ impl Instance {
             JwtSecret::create(&secret)?;
         }
 
-        let mut update = Update::new(&self.root)?;
-        let stage = update.stage.clone();
-        place(&executable, &stage.join("litepulse"))?;
-        place(&lighthouse, &stage.join("lighthouse"))?;
-        // Check the staged copy itself: it is the file that is installed.
-        validate_arm64(&stage.join("litepulse"))?;
-        check_lighthouse(&stage.join("lighthouse"))?;
-        write(&stage.join("launcher"), LAUNCHER.as_bytes(), 0o600)?;
         let saved = SavedRecord {
             record: plan.record,
             transaction_relay: settings.transaction_relay,
             beacon_budget_mib: settings.beacon_budget_mib,
-            generation: Some(generation),
         };
-        write(
-            &stage.join("service.json"),
-            format!("{:#}\n", saved.json()).as_bytes(),
-            0o600,
+        let generation = self.generations().join(new_generation());
+        self.write_generation(
+            &generation,
+            &executable,
+            &lighthouse,
+            &saved,
+            &settings,
+            |partial| self.check_generation(partial, &plists),
         )?;
-        for (name, plist) in ["rpc.plist", "beacon.plist"].into_iter().zip(&plists) {
-            let path = stage.join(name);
-            write(&path, plist.as_bytes(), 0o600)?;
-            run(Command::new("/usr/bin/plutil")
-                .args(["-lint", "--"])
-                .arg(path))?;
-        }
-        update.prepare(self.publication(settings.transaction_relay), self.uid)?;
+        let staged = self.layout(&generation);
 
         let started = Instant::now();
-        let replacing = update.replaces();
         let result = (|| {
             self.stop()?;
             check_ports(&saved.record)?;
-            update.commit()?;
+            self.switch(&generation)?;
+            // The plists never change between generations; a fresh install
+            // publishes them last, so an interruption leaves nothing for
+            // launchd to load at login.
+            self.publish_plists(&plists)?;
             self.start()?;
-            // An accepted bootstrap does not mean the programs run: keep
-            // the previous files until both agents answer.
-            match plan.wait {
-                Some(wait) if replacing => self.await_agents(&saved.record, wait, started),
-                _ => Ok(()),
+            if previous.is_some() {
+                let wait = options
+                    .startup_wait
+                    .unwrap_or(Duration::from_secs(DEFAULT_STARTUP_WAIT_SECONDS));
+                let deadline = Instant::now()
+                    .checked_add(wait)
+                    .ok_or("startup wait too long")?;
+                self.verify_started(&saved.record, &staged, deadline)?;
             }
+            Ok::<_, Box<dyn Error>>(())
         })();
         if let Err(error) = result {
-            if update.progress > 0 {
-                self.stop().map_err(|stop| {
-                    format!("{error}; rollback could not unload the candidate: {stop}")
-                })?;
-                update.restore().map_err(|restore| {
-                    format!("{error}; rollback could not restore the files: {restore}")
-                })?;
-            }
-            for (label, was_loaded) in labels.iter().zip(loaded) {
-                if was_loaded {
-                    self.load(label).map_err(|restore| {
-                        format!("{error}; could not reload {label}: {restore}")
+            self.stop().map_err(|stop| {
+                format!("{error}; rollback could not unload the candidate: {stop}")
+            })?;
+            match &previous {
+                Some(previous) => {
+                    self.switch(previous).map_err(|restore| {
+                        format!("{error}; could not restore the previous generation: {restore}")
                     })?;
+                    for (label, was_loaded) in labels.iter().zip(loaded) {
+                        if was_loaded {
+                            self.load(label).map_err(|restore| {
+                                format!("{error}; could not reload {label}: {restore}")
+                            })?;
+                        }
+                    }
                 }
+                None => self.withdraw().map_err(|withdraw| {
+                    format!("{error}; could not withdraw the LaunchAgents: {withdraw}")
+                })?,
             }
+            fs::remove_dir_all(&generation)?;
             return Err(error);
         }
-        update.progress = 0;
-        drop(update);
+        // The new generation runs: retire the previous one and any settings
+        // an uninstall kept.
+        self.recover()?;
+        if regular_file(&self.retained_record(), self.uid)? {
+            fs::remove_file(self.retained_record())?;
+        }
         drop(lock);
         if self.session_only {
             println!(
                 "Loaded both LitePulse LaunchAgents for this login session only. Their plists \
-                 are outside this login's LaunchAgents folder, so they do not start at the \
+                 are outside this account's LaunchAgents folder, so they do not start at the \
                  next login."
             );
         } else {
             println!("Loaded both LitePulse LaunchAgents. They start at user login.");
         }
-        if replacing && plan.wait.is_none() {
-            println!(
-                "Without --wait the previous programs were removed once launchd accepted both agents."
-            );
-        }
         println!(
             "RPC endpoint: http://{}\nTransaction relay: {}\nCheck: {} service status",
             saved.record.listen,
             relay_status(settings.transaction_relay),
-            shell_quote(&layout.executable.to_string_lossy())
+            shell_quote(&self.root.join("bin/litepulse").to_string_lossy())
         );
         if let Some(WaitLimit(limit)) = plan.wait {
             let rest = limit.map(|limit| limit.saturating_sub(started.elapsed()));
@@ -915,57 +1253,199 @@ impl Instance {
         }
     }
 
-    /// Waits within the caller's --wait budget until LitePulse answers /ready
-    /// and the local Beacon REST port answers as the pinned Lighthouse build.
-    /// Either agent leaving launchd, or the RPC process exiting and being
-    /// restarted, fails at once. Sync to a verified read is status's wait.
-    fn await_agents(
+    /// Writes a complete generation under a temporary name, then renames it:
+    /// a generation directory without `.partial` is always complete.
+    fn write_generation(
+        &self,
+        generation: &Path,
+        executable: &Path,
+        lighthouse: &Path,
+        saved: &SavedRecord,
+        settings: &Settings,
+        check: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut partial = generation.as_os_str().to_owned();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        for dir in [&partial, &partial.join("bin"), &partial.join("lib")] {
+            DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        let staged = self.layout(&partial);
+        place(executable, &staged.executable)?;
+        place(lighthouse, &staged.lighthouse())?;
+        write(&staged.launcher(), LAUNCHER.as_bytes(), 0o600)?;
+        write(
+            &partial.join(RECORD),
+            format!("{:#}\n", saved.json()).as_bytes(),
+            0o600,
+        )?;
+        // The scripts name the final generation path, which the rename makes
+        // valid.
+        let scripts = self.scripts(generation, &saved.record, settings)?;
+        for (name, script) in [RPC_SCRIPT, BEACON_SCRIPT].into_iter().zip(scripts) {
+            write(&partial.join(name), script.as_bytes(), 0o600)?;
+        }
+        for file in [
+            staged.executable.clone(),
+            staged.lighthouse(),
+            staged.launcher(),
+            partial.join(RECORD),
+            partial.join(RPC_SCRIPT),
+            partial.join(BEACON_SCRIPT),
+        ] {
+            File::open(file)?.sync_all()?;
+        }
+        check(&partial)?;
+        fs::rename(&partial, generation)?;
+        File::open(self.generations())?.sync_all()?;
+        Ok(())
+    }
+
+    /// Checks the copies that will run: Lighthouse by running it, where a
+    /// volume mounted without execute permission cannot matter, and the
+    /// plists with plutil.
+    fn check_generation(&self, partial: &Path, plists: &[String; 2]) -> Result<(), Box<dyn Error>> {
+        let staged = self.layout(partial);
+        validate_arm64(&staged.executable)?;
+        check_lighthouse(&staged.lighthouse())?;
+        for plist in plists {
+            let path = partial.join("lint.plist");
+            write(&path, plist.as_bytes(), 0o600)?;
+            run(Command::new("/usr/bin/plutil")
+                .args(["-lint", "--"])
+                .arg(&path))?;
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn publish_plists(&self, plists: &[String; 2]) -> Result<(), Box<dyn Error>> {
+        for (label, plist) in self.labels().iter().zip(plists) {
+            if self.owned_plist_text(label)?.as_deref() != Some(plist.as_str()) {
+                write(&self.plist(label), plist.as_bytes(), 0o600)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes both plists, so that no later login can load them, and the
+    /// generation link a failed fresh install left.
+    fn withdraw(&self) -> Result<(), Box<dyn Error>> {
+        for label in self.labels() {
+            if self.owned_plist(&label)? {
+                fs::remove_file(self.plist(&label))?;
+            }
+        }
+        for name in [CURRENT, "bin"] {
+            let path = self.root.join(name);
+            if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until `deadline` for both new agents to be running this
+    /// generation's programs and listening: the RPC job's own process on its
+    /// RPC address, and a Lighthouse process of this generation, the child of
+    /// the Beacon job's launcher, on the Beacon REST port. A port another
+    /// process holds does not count. The RPC job exiting fails at once.
+    fn verify_started(
         &self,
         record: &Record,
-        WaitLimit(limit): WaitLimit,
-        started: Instant,
+        generation: &Layout,
+        deadline: Instant,
     ) -> Result<(), Box<dyn Error>> {
         let labels = self.labels();
         let beacon = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), record.beacon_port);
+        // Whether the process maps `program` as text, which only a process
+        // running it does.
+        let runs = |pid: u32, program: &Path| -> Result<bool, Box<dyn Error>> {
+            let output = output_until(
+                Command::new(LSOF).args(["-nP", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"]),
+                Some(deadline),
+            )?;
+            Ok(lsof_names(&String::from_utf8_lossy(&output.stdout))
+                .iter()
+                .any(|path| path.canonicalize().is_ok_and(|path| path == program)))
+        };
+        let listeners = |address: SocketAddr| -> Result<Vec<u32>, Box<dyn Error>> {
+            // lsof exits 1 when nothing matches.
+            let output = output_until(
+                Command::new(LSOF).args([
+                    "-nP",
+                    "-a",
+                    "-i",
+                    &lsof_address(address),
+                    "-sTCP:LISTEN",
+                    "-Fp",
+                ]),
+                Some(deadline),
+            )?;
+            Ok(lsof_pids(&String::from_utf8_lossy(&output.stdout)))
+        };
+        let parent = |pid: u32| -> Result<Option<u32>, Box<dyn Error>> {
+            let output = output_until(
+                Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]),
+                Some(deadline),
+            )?;
+            Ok(String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+        };
+        let rpc_program = generation.executable.canonicalize()?;
+        let lighthouse_program = generation.lighthouse().canonicalize()?;
+        let mut last = String::new();
         loop {
-            for label in &labels {
+            let mut pids = [0; 2];
+            for (i, label) in labels.iter().enumerate() {
                 let job = self
-                    .job(label)?
+                    .job(label, Some(deadline))?
                     .ok_or_else(|| format!("launchd unloaded {label} during startup"))?;
-                if job.runs.is_some_and(|runs| runs > 1) && *label == labels[0] {
+                if i == 0 && job.runs.is_some_and(|runs| runs > 1) {
                     return Err(
                         format!("{label} exited during startup ({})", job.description).into(),
                     );
                 }
+                pids[i] = job.pid.unwrap_or(0);
+                last = job.description;
             }
-            let rpc = readiness(record.listen).is_ok();
-            let lighthouse = exchange(
-                beacon,
-                "GET /eth/v1/node/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                BEACON_DEADLINE,
-            )
-            .is_ok_and(|answer| answer.code == 200 && names_build(&answer.body));
+            let rpc = pids[0] != 0
+                && only_listener(&listeners(record.listen)?, pids[0])
+                && runs(pids[0], &rpc_program)?;
+            let lighthouse = match listeners(beacon)?.as_slice() {
+                [pid] => {
+                    pids[1] != 0
+                        && parent(*pid)? == Some(pids[1])
+                        && runs(*pid, &lighthouse_program)?
+                }
+                _ => false,
+            };
             if rpc && lighthouse {
                 return Ok(());
             }
-            if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!(
-                    "the new agents did not answer within --wait (LitePulse {}, Lighthouse {})",
-                    if rpc { "answered" } else { "silent" },
-                    if lighthouse { "answered" } else { "silent" },
+                    "the new agents did not start within the startup wait (LitePulse {}, \
+                     Lighthouse {}; {last}). Set --startup-wait to allow longer.",
+                    if rpc { "listening" } else { "not listening" },
+                    if lighthouse {
+                        "listening"
+                    } else {
+                        "not listening"
+                    },
                 )
                 .into());
             }
-            thread::sleep(STATUS_POLL_INTERVAL);
+            thread::sleep(STATUS_POLL_INTERVAL.min(deadline - now));
         }
     }
 
     fn status(&self, record: &Record, wait: Option<WaitLimit>) -> Result<i32, Box<dyn Error>> {
         self.check_domain()?;
-        poll_status_with(record, wait, true, || {
+        poll_status_with(record, wait, true, true, || {
             let mut states = Vec::new();
             for label in self.labels() {
-                let job = self.job(&label)?;
+                let job = self.job(&label, None)?;
                 states.push(ServiceState {
                     name: label,
                     running: job.as_ref().is_some_and(|j| j.running),
@@ -978,7 +1458,9 @@ impl Instance {
     }
 
     fn logs(&self, args: &[String]) -> Result<i32, Box<dyn Error>> {
-        self.installed(false)?;
+        if !self.owned_root()? {
+            return Err(NOT_INSTALLED.into());
+        }
         let (follow, lines) = logs_options(args)?;
         let mut tail = Command::new("/usr/bin/tail");
         if let Some(lines) = lines {
@@ -997,75 +1479,101 @@ impl Instance {
         Ok(tail.args(logs).status()?.code().unwrap_or(1))
     }
 
+    /// Withdraws both plists first, so a login during the removal cannot
+    /// load them, then unloads every job this installation can prove is its
+    /// own, and only then removes programs or data.
     fn uninstall(&self, purge: bool) -> Result<i32, Box<dyn Error>> {
-        let _lock = self.lock(false)?;
+        let lock = self.lock(false)?;
         if !self.owned_root()? {
             return Err(NOT_INSTALLED.into());
         }
-        // Without a GUI session (after logout, over SSH) launchd has no
-        // Aqua domain for this user, so neither agent is loaded.
-        let session = self.domain()?;
+        self.refuse_legacy()?;
+        let generation = self.current_generation()?;
+        if let Some(generation) = &generation {
+            self.generation_record(generation)?;
+        }
         for label in self.labels() {
             self.owned_plist(&label)?;
-            if session {
-                self.job(&label)?;
-            }
-        }
-        if session {
-            self.stop()?;
-        } else {
-            println!("No GUI session for this user: neither LaunchAgent is loaded.");
         }
         for label in self.labels() {
             if self.owned_plist(&label)? {
                 fs::remove_file(self.plist(&label))?;
             }
         }
+        // The domain is checked after the plists are gone: a login before
+        // this check is seen here, and one after it finds nothing to load.
+        if self.domain()? {
+            self.stop()?;
+        } else {
+            println!("No GUI session for this user: neither LaunchAgent is loaded.");
+        }
         if purge {
             fs::remove_dir_all(&self.root)?;
+            drop(lock);
             println!(
                 "Removed LitePulse LaunchAgents and {}.",
                 self.root.display()
             );
-        } else {
-            for dir in [self.root.join("bin"), self.layout.lib.clone()] {
-                directory(&dir, self.uid)?;
-            }
-            for program in [
-                &self.layout.executable,
-                &self.layout.lighthouse(),
-                &self.layout.launcher(),
-            ] {
-                if regular_file(program, self.uid)? {
-                    fs::remove_file(program)?;
-                }
-            }
-            println!(
-                "Removed both LaunchAgents and programs. Kept data and logs in {}.",
-                self.root.display()
-            );
+            return Ok(0);
         }
+        if let Some(generation) = generation {
+            ensure_directory(&self.data(), self.uid)?;
+            fs::copy(
+                generation.join(RECORD),
+                self.data().join(".service.json.new"),
+            )?;
+            fs::rename(
+                self.data().join(".service.json.new"),
+                self.retained_record(),
+            )?;
+        }
+        self.withdraw()?;
+        if directory(&self.generations(), self.uid)? {
+            fs::remove_dir_all(self.generations())?;
+        }
+        println!(
+            "Removed both LaunchAgents and programs. Kept data, settings and logs in {}.",
+            self.root.display()
+        );
         Ok(0)
     }
 
-    fn plists(
-        &self,
-        record: &Record,
-        settings: &Settings,
-        generation: Option<&str>,
-    ) -> Result<[String; 2], Box<dyn Error>> {
-        let layout = &self.layout;
-        let (network, checkpoint) = record.consensus();
+    /// The two plists. Their only arguments are the shell and the current
+    /// generation's script, so they are the same for every generation.
+    fn plists(&self) -> Result<[String; 2], Box<dyn Error>> {
         let [rpc, beacon] = self.labels();
         let [rpc_log, beacon_log] = self.log_paths();
-        let path = |p: &Path| -> Result<String, Box<dyn Error>> {
-            p.to_str()
-                .filter(|v| !v.chars().any(char::is_control))
-                .map(str::to_owned)
-                .ok_or_else(|| format!("Unsupported path: {}", p.display()).into())
-        };
+        let [rpc_args, beacon_args] = self.script_arguments();
+        Ok([
+            plist(
+                &rpc,
+                &rpc_args,
+                &checked_path(&rpc_log)?,
+                RPC_THROTTLE_SECONDS,
+                RPC_EXIT_TIMEOUT_SECONDS,
+            ),
+            plist(
+                &beacon,
+                &beacon_args,
+                &checked_path(&beacon_log)?,
+                BEACON_THROTTLE_SECONDS,
+                BEACON_EXIT_TIMEOUT_SECONDS,
+            ),
+        ])
+    }
+
+    /// The generation's two launch scripts. Each names only this generation's
+    /// files and execs, so launchd's PID is the program's own.
+    fn scripts(
+        &self,
+        generation: &Path,
+        record: &Record,
+        settings: &Settings,
+    ) -> Result<[String; 2], Box<dyn Error>> {
+        let layout = self.layout(generation);
+        let (network, checkpoint) = record.consensus();
         let mut rpc_args = vec![
-            path(&layout.executable)?,
+            checked_path(&layout.executable)?,
             "--network".into(),
             record.network.params().name.into(),
             "--listen".into(),
@@ -1073,33 +1581,37 @@ impl Instance {
             "--beacon".into(),
             record.beacon_url(),
             "--datadir".into(),
-            path(&layout.data.join("litepulse"))?,
+            checked_path(&self.data().join("litepulse"))?,
             "--disk.watch".into(),
-            path(&layout.data.join("lighthouse"))?,
+            checked_path(&self.data().join("lighthouse"))?,
             "--authrpc.listen".into(),
             format!("127.0.0.1:{}", record.engine_port),
             "--authrpc.jwtsecret".into(),
-            path(&layout.secret())?,
+            checked_path(&self.secret())?,
         ];
         if !settings.transaction_relay {
             rpc_args.push(DISABLE_TRANSACTION_RELAY.into());
         }
-        let beacon_args = ["/bin/sh".into(), path(&layout.launcher())?];
-        let beacon_env = [
-            ("LH_BINARY", path(&layout.lighthouse())?),
-            ("LH_DATADIR", path(&layout.data.join("lighthouse"))?),
+        let environment = [
+            ("LH_BINARY", checked_path(&layout.lighthouse())?),
+            ("LH_DATADIR", checked_path(&self.data().join("lighthouse"))?),
             ("LH_NETWORK", network.into()),
             ("LH_CHECKPOINT_URL", checkpoint.into()),
             (
                 "LH_EXECUTION_ENDPOINT",
                 format!("http://127.0.0.1:{}", record.engine_port),
             ),
-            ("LH_JWT", path(&layout.secret())?),
+            ("LH_JWT", checked_path(&self.secret())?),
             ("LH_HTTP_ADDRESS", "127.0.0.1".into()),
             ("LH_HTTP_PORT", record.beacon_port.to_string()),
             ("LH_P2P_PORT", record.p2p_port.to_string()),
             ("LH_DISCOVERY_ON_START", "true".into()),
-            ("LH_LOG_DIR", path(&self.log_directory())?),
+            (
+                "LH_DATADIR_BUDGET_BYTES",
+                (settings.beacon_budget_mib * MIB).to_string(),
+            ),
+            ("LH_LOG_DIR", checked_path(&self.log_directory())?),
+            ("LH_LOG_NAMES", LOG_NAMES.join(" ")),
             ("LH_LOG_LIMIT_MB", LOG_LIMIT_MIB.to_string()),
         ]
         .into_iter()
@@ -1107,7 +1619,8 @@ impl Instance {
             let value = match key {
                 // Warm restarts: keep the Beacon database across starts.
                 "LH_FRESH_START" => "false".into(),
-                "LH_DB_BUDGET_MB" => settings.beacon_budget_mib.to_string(),
+                // The byte budget above replaces the Compose stack's du check.
+                "LH_DB_BUDGET_MB" => "0".into(),
                 "LIGHTHOUSE_EXTRA_FLAGS" => {
                     format!("{value} --disable-upnp --disable-enr-auto-update")
                 }
@@ -1115,27 +1628,32 @@ impl Instance {
             };
             (key, value)
         }));
-        Ok([
-            plist(
-                &rpc,
-                &rpc_args,
-                [],
-                &path(&rpc_log)?,
-                generation,
-                RPC_THROTTLE_SECONDS,
-                RPC_EXIT_TIMEOUT_SECONDS,
-            ),
-            plist(
-                &beacon,
-                &beacon_args,
-                beacon_env,
-                &path(&beacon_log)?,
-                generation,
-                BEACON_THROTTLE_SECONDS,
-                BEACON_EXIT_TIMEOUT_SECONDS,
-            ),
-        ])
+        let header = "#!/bin/sh\n";
+        let rpc = format!(
+            "{header}exec {}\n",
+            rpc_args
+                .iter()
+                .map(|arg| shell_quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let exports: String = environment
+            .map(|(key, value)| format!("export {key}={}\n", shell_quote(&value)))
+            .collect();
+        let beacon = format!(
+            "{header}{exports}exec /bin/sh {}\n",
+            shell_quote(&checked_path(&layout.launcher())?)
+        );
+        Ok([rpc, beacon])
     }
+}
+
+/// A path as plist or script text: valid UTF-8 without control characters.
+fn checked_path(path: &Path) -> Result<String, Box<dyn Error>> {
+    path.to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Unsupported path: {}", path.display()).into())
 }
 
 /// The launchd-only settings an install saves beside the shared record.
@@ -1144,6 +1662,7 @@ struct Settings {
     beacon_budget_mib: u64,
 }
 
+/// `-n 0` follows new output only, as tail does.
 fn logs_options(args: &[String]) -> Result<(bool, Option<u64>), Box<dyn Error>> {
     let usage = "Use litepulse service logs with optional -f and -n LINES";
     let mut follow = false;
@@ -1156,7 +1675,6 @@ fn logs_options(args: &[String]) -> Result<(bool, Option<u64>), Box<dyn Error>> 
                 lines = Some(
                     args.next()
                         .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|&value| value > 0)
                         .ok_or(usage)?,
                 );
             }
@@ -1164,19 +1682,6 @@ fn logs_options(args: &[String]) -> Result<(bool, Option<u64>), Box<dyn Error>> 
         }
     }
     Ok((follow, lines))
-}
-
-/// Whether a Beacon `/eth/v1/node/version` body names the pinned build. The
-/// REST version appends the platform, as in `BUILD/aarch64-macos`.
-fn names_build(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).is_ok_and(|value| {
-        value["data"]["version"].as_str().is_some_and(|version| {
-            version == LIGHTHOUSE_BUILD
-                || version
-                    .strip_prefix(LIGHTHOUSE_BUILD)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    })
 }
 
 /// Runs `FILE --version` by absolute path and requires the pinned build.
@@ -1275,33 +1780,17 @@ fn xml(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn plist(
-    label: &str,
-    args: &[String],
-    environment: impl IntoIterator<Item = (&'static str, String)>,
-    log: &str,
-    generation: Option<&str>,
-    throttle: u64,
-    timeout: u64,
-) -> String {
+fn plist(label: &str, args: &[String], log: &str, throttle: u64, timeout: u64) -> String {
     let args: String = args
         .iter()
         .map(|value| format!("    <string>{}</string>\n", xml(value)))
         .collect();
-    let environment: String = [("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into())]
-        .into_iter()
-        .chain(environment)
-        .map(|(key, value)| format!("    <key>{key}</key><string>{}</string>\n", xml(&value)))
-        .collect();
-    let log = xml(log);
-    let generation = generation
-        .map(|generation| format!("{}{generation}{}\n", GENERATION.0, GENERATION.1))
-        .unwrap_or_default();
+    let (label, log) = (xml(label), xml(log));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 {MARKER}
-{generation}<plist version="1.0">
+<plist version="1.0">
 <dict>
   <key>Label</key><string>{label}</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -1310,7 +1799,8 @@ fn plist(
 {args}  </array>
   <key>EnvironmentVariables</key>
   <dict>
-{environment}  </dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>{throttle}</integer>
   <key>ExitTimeOut</key><integer>{timeout}</integer>
@@ -1324,6 +1814,7 @@ fn plist(
 
 struct Job {
     running: bool,
+    pid: Option<u32>,
     stopping: bool,
     runs: Option<u32>,
     program: Option<String>,
@@ -1359,6 +1850,7 @@ impl Job {
             .unwrap_or("-");
         Some(Self {
             running: state == "running" && pid.parse::<u32>().is_ok_and(|pid| pid > 0),
+            pid: pid.parse().ok().filter(|&pid| pid > 0),
             stopping: state == "SIGTERMed",
             runs: runs.parse().ok(),
             program: get("program").map(str::to_owned),
@@ -1387,85 +1879,10 @@ fn wait_for_unload(
     Ok(())
 }
 
-/// Stage a whole replacement before stopping the running installation. Hard
-/// links preserve the previous files and modes while each rename is atomic.
-struct Update {
-    stage: PathBuf,
-    /// Staged name, destination, and whether a previous file existed.
-    files: Vec<(&'static str, PathBuf, bool)>,
-    progress: usize,
-}
-
-impl Update {
-    fn new(root: &Path) -> io::Result<Self> {
-        let stage = root.join(format!(".install-{}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&stage)?;
-        Ok(Self {
-            stage,
-            files: Vec::new(),
-            progress: 0,
-        })
-    }
-
-    fn prepare(
-        &mut self,
-        files: impl IntoIterator<Item = (&'static str, PathBuf)>,
-        uid: u32,
-    ) -> Result<(), Box<dyn Error>> {
-        for (name, path) in files {
-            let old = regular_file(&path, uid)?;
-            if old {
-                fs::hard_link(&path, self.stage.join(format!("{name}.previous")))?;
-            }
-            self.files.push((name, path, old));
-        }
-        Ok(())
-    }
-
-    /// Whether the update replaces an earlier installation's files.
-    fn replaces(&self) -> bool {
-        self.files.iter().any(|(_, _, old)| *old)
-    }
-
-    fn commit(&mut self) -> io::Result<()> {
-        for (name, path, _) in &self.files {
-            fs::rename(self.stage.join(name), path)?;
-            self.progress += 1;
-        }
-        Ok(())
-    }
-
-    fn restore(&mut self) -> io::Result<()> {
-        while self.progress > 0 {
-            let (name, path, old) = &self.files[self.progress - 1];
-            if *old {
-                fs::rename(self.stage.join(format!("{name}.previous")), path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-            self.progress -= 1;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Update {
-    fn drop(&mut self) {
-        if self.progress == 0 {
-            let _ = fs::remove_dir_all(&self.stage);
-        } else {
-            eprintln!(
-                "Install recovery files were kept at {}",
-                self.stage.display()
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::fs::TryLockError;
 
     struct Sandbox {
         home: PathBuf,
@@ -1477,25 +1894,49 @@ mod tests {
             let home =
                 env::temp_dir().join(format!("litepulse-launchd-{name}-{}", std::process::id()));
             DirBuilder::new().mode(0o700).create(&home).unwrap();
+            let home = home.canonicalize().unwrap();
             let uid = fs::metadata(&home).unwrap().uid();
-            let library = home.join("Library");
-            let root = library.join("Application Support/LitePulse-macos-&-test");
-            let instance = Instance {
-                layout: Layout {
-                    scope: Scope::User,
-                    executable: root.join("bin/litepulse"),
-                    lib: root.join("lib"),
-                    data: root.join("data"),
-                    units: library.join("LaunchAgents"),
-                },
-                library,
-                root,
-                label: format!("{LABEL}-test"),
-                domain: format!("gui/{uid}"),
-                uid,
-                session_only: false,
-            };
+            // `&` checks the plist's XML escaping and the scripts' quoting.
+            let instance = Instance::at(&home, "-macos-&-test", uid, false);
             Self { home, instance }
+        }
+
+        /// An installed generation with stand-in programs, made current.
+        fn generation(&self, name: &str, relay: bool, engine_port: u16) -> PathBuf {
+            let instance = &self.instance;
+            drop(instance.lock(true).unwrap());
+            if !instance.root.join(ROOT_MARKER).exists() {
+                instance.claim_root().unwrap();
+            }
+            for dir in [
+                instance.data(),
+                instance.units.clone(),
+                instance.generations(),
+            ] {
+                ensure_directory(&dir, instance.uid).unwrap();
+            }
+            let program = self.home.join("program");
+            fs::write(&program, "stand-in").unwrap();
+            let saved = SavedRecord {
+                record: Record {
+                    engine_port,
+                    ..Record::default()
+                },
+                transaction_relay: relay,
+                beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
+            };
+            let generation = instance.generations().join(name);
+            instance
+                .write_generation(
+                    &generation,
+                    &program,
+                    &program,
+                    &saved,
+                    &settings(relay),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            generation
         }
     }
 
@@ -1505,30 +1946,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn launch_agents_use_loopback_and_the_pinned_beacon_settings() {
-        let sandbox = Sandbox::new("plist");
-        let [rpc, beacon] = sandbox
-            .instance
-            .plists(&Record::default(), &settings(false), None)
+    fn settings(transaction_relay: bool) -> Settings {
+        Settings {
+            transaction_relay,
+            beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
+        }
+    }
+
+    /// The arguments a script's last line passes, as the shell parses them.
+    fn script_arguments(script: &str) -> Vec<String> {
+        let printed = script.replace("\nexec ", "\nprintf '%s\\n' ");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(printed)
+            .output()
             .unwrap();
-        assert!(rpc.contains("<string>127.0.0.1:8545</string>"));
-        assert!(rpc.contains("<string>127.0.0.1:8551</string>"));
-        assert!(rpc.contains("<string>http://127.0.0.1:5052</string>"));
-        assert!(rpc.contains("<string>--no-transaction-relay</string>"));
-        assert!(beacon.contains("<key>LH_HTTP_ADDRESS</key><string>127.0.0.1</string>"));
-        assert!(beacon.contains("<string>https://checkpoint.pulsechain.com</string>"));
-        assert!(beacon.contains("<key>LH_FRESH_START</key><string>false</string>"));
-        assert!(beacon.contains("<key>LH_DB_BUDGET_MB</key><string>2000</string>"));
-        assert!(beacon.contains("<key>LH_LOG_LIMIT_MB</key><string>200</string>"));
-        assert!(beacon.contains("LitePulse-macos-&amp;-test/logs</string>"));
-        assert!(beacon.contains("<key>LH_DISCOVERY_ON_START</key><string>true</string>"));
-        assert!(beacon.contains("--disable-upnp --disable-enr-auto-update"));
-        assert!(rpc.contains("LitePulse-macos-&amp;-test/data/jwt.hex"));
-        assert!(beacon.contains("LitePulse-macos-&amp;-test/data/jwt.hex"));
-        for text in [&rpc, &beacon] {
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn plists_are_fixed_and_each_generation_names_its_own_settings() {
+        let sandbox = Sandbox::new("plist");
+        let instance = &sandbox.instance;
+        let [rpc_plist, beacon_plist] = instance.plists().unwrap();
+        let current = instance.root.join(CURRENT);
+        for (text, script) in [(&rpc_plist, RPC_SCRIPT), (&beacon_plist, BEACON_SCRIPT)] {
+            assert!(text.contains("<string>/bin/sh</string>"));
+            let path = xml(&current.join(script).to_string_lossy());
+            assert!(text.contains(&format!("<string>{path}</string>")), "{text}");
             assert!(text.contains("<key>KeepAlive</key><true/>"));
             assert!(text.contains("<key>Umask</key><integer>63</integer>"));
+            assert!(!text.contains("8545") && !text.contains(GENERATIONS));
             if cfg!(target_os = "macos") {
                 let path = sandbox.home.join("test.plist");
                 fs::write(&path, text).unwrap();
@@ -1538,13 +1991,140 @@ mod tests {
                 .unwrap();
             }
         }
+        assert!(rpc_plist.contains("macos-&amp;-test.rpc"));
+
+        let generation = instance.generations().join("7-7");
+        let [rpc, beacon] = instance
+            .scripts(&generation, &Record::default(), &settings(false))
+            .unwrap();
+        let args = script_arguments(&rpc);
+        assert_eq!(args[0], generation.join("bin/litepulse").to_str().unwrap());
+        for expected in [
+            "127.0.0.1:8545",
+            "127.0.0.1:8551",
+            "http://127.0.0.1:5052",
+            DISABLE_TRANSACTION_RELAY,
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == expected),
+                "{expected}: {args:?}"
+            );
+        }
+        assert!(
+            args.iter()
+                .any(|arg| arg.ends_with("LitePulse-macos-&-test/data/jwt.hex"))
+        );
+        for expected in [
+            "export LH_HTTP_ADDRESS='127.0.0.1'",
+            "export LH_CHECKPOINT_URL='https://checkpoint.pulsechain.com'",
+            "export LH_FRESH_START='false'",
+            "export LH_DB_BUDGET_MB='0'",
+            "export LH_DATADIR_BUDGET_BYTES='2097152000'",
+            "export LH_DISCOVERY_ON_START='true'",
+            "export LH_LOG_NAMES='litepulse.log lighthouse.log'",
+            "export LH_LOG_LIMIT_MB='200'",
+        ] {
+            assert!(beacon.lines().any(|line| line == expected), "{expected}");
+        }
+        assert!(beacon.contains("--disable-upnp --disable-enr-auto-update"));
+        let launcher = script_arguments(&beacon);
+        assert_eq!(
+            launcher,
+            [
+                "/bin/sh",
+                generation.join("lib/lighthouse-run.sh").to_str().unwrap()
+            ]
+        );
+        let [relay, _] = instance
+            .scripts(&generation, &Record::default(), &settings(true))
+            .unwrap();
+        assert!(
+            !script_arguments(&relay)
+                .iter()
+                .any(|arg| arg == DISABLE_TRANSACTION_RELAY)
+        );
+    }
+
+    #[test]
+    fn every_interruption_leaves_launchd_one_complete_generation() {
+        // A relay-disable upgrade that also moves the Engine port: the
+        // reported mixed pair needs the RPC and Beacon scripts to disagree.
+        for interrupted in 0..4 {
+            let sandbox = Sandbox::new(&format!("switch-{interrupted}"));
+            let instance = &sandbox.instance;
+            let old = sandbox.generation("1-1", true, 8551);
+            instance.switch(&old).unwrap();
+            instance
+                .publish_plists(&instance.plists().unwrap())
+                .unwrap();
+            // Steps of an install: write the generation, rename it complete,
+            // switch `current`, publish the (unchanged) plists.
+            if interrupted >= 1 {
+                let new = sandbox.generation("2-2", false, 9551);
+                if interrupted == 1 {
+                    let mut partial = new.clone().into_os_string();
+                    partial.push(".partial");
+                    fs::rename(&new, partial).unwrap();
+                }
+                if interrupted >= 3 {
+                    instance.switch(&new).unwrap();
+                    instance
+                        .publish_plists(&instance.plists().unwrap())
+                        .unwrap();
+                }
+            }
+            // What launchd starts at the next login: the scripts `current`
+            // names, which must agree with each other and the record.
+            let current = instance.root.join(CURRENT);
+            let rpc = script_arguments(&fs::read_to_string(current.join(RPC_SCRIPT)).unwrap());
+            let beacon = fs::read_to_string(current.join(BEACON_SCRIPT)).unwrap();
+            let (generation, saved) = instance.installed().unwrap();
+            let engine = format!("127.0.0.1:{}", saved.record.engine_port);
+            assert!(rpc.contains(&engine), "{interrupted}: {rpc:?}");
+            assert!(
+                beacon.contains(&format!("'http://{engine}'")),
+                "{interrupted}"
+            );
+            assert_eq!(
+                rpc.iter().any(|arg| arg == DISABLE_TRANSACTION_RELAY),
+                !saved.transaction_relay
+            );
+            assert_eq!(saved.transaction_relay, interrupted < 3, "{interrupted}");
+            assert!(rpc[0].starts_with(generation.to_str().unwrap()));
+            // The next command removes everything but the current generation.
+            instance.recover().unwrap();
+            let left: Vec<_> = fs::read_dir(instance.generations())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(left, [generation]);
+            assert!(fs::read_link(instance.root.join("bin")).unwrap() == Path::new("current/bin"));
+            // A failed fresh install withdraws what login could load.
+            instance.withdraw().unwrap();
+            assert!(!instance.plist(&instance.labels()[0]).exists());
+            assert!(instance.current_generation().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_managed_generation_entries_are_recovered() {
+        let sandbox = Sandbox::new("recover");
+        let instance = &sandbox.instance;
+        let generation = sandbox.generation("1-1", false, 8551);
+        instance.switch(&generation).unwrap();
+        fs::create_dir(instance.generations().join("notes")).unwrap();
+        assert!(instance.recover().is_err());
+        assert!(instance.generations().join("notes").exists());
+        fs::remove_dir(instance.generations().join("notes")).unwrap();
+        fs::remove_file(instance.root.join(CURRENT)).unwrap();
+        symlink("../elsewhere", instance.root.join(CURRENT)).unwrap();
+        assert!(instance.current_generation().is_err());
     }
 
     #[test]
     fn relay_defaults_off_and_survives_install_options_and_upgrades() {
         let sandbox = Sandbox::new("relay");
         let instance = &sandbox.instance;
-        let layout = &instance.layout;
         let args = |flag: Option<&str>| {
             ["--lighthouse", "/tmp/pinned-lighthouse", "--dry-run"]
                 .into_iter()
@@ -1552,62 +2132,35 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        let fresh = instance.plan(&args(None)).unwrap().0;
-        assert_eq!(fresh.transaction_relay, Some(false));
-
-        fs::create_dir_all(&layout.data).unwrap();
-        fs::write(layout.record(), Record::default().json().to_string()).unwrap();
-        let legacy = instance.plan(&args(None)).unwrap().0;
-        assert_eq!(legacy.transaction_relay, Some(false));
-
-        let enabled = instance
-            .plan(&args(Some(ENABLE_TRANSACTION_RELAY)))
-            .unwrap()
-            .0;
-        assert_eq!(enabled.transaction_relay, Some(true));
-        let [rpc, beacon] = instance
-            .plists(&enabled.record, &settings(true), None)
-            .unwrap();
-        assert!(!rpc.contains(DISABLE_TRANSACTION_RELAY));
-        assert!(rpc.contains("<string>127.0.0.1:8545</string>"));
-        assert!(rpc.contains("<string>127.0.0.1:8551</string>"));
-        assert!(beacon.contains("<key>LH_HTTP_ADDRESS</key><string>127.0.0.1</string>"));
-
-        let saved = SavedRecord {
-            record: enabled.record,
+        let relay = |flag| instance.plan(&args(flag)).unwrap().1.transaction_relay;
+        assert!(!relay(None));
+        drop(instance.lock(true).unwrap());
+        instance.claim_root().unwrap();
+        fs::create_dir_all(instance.data()).unwrap();
+        let record = instance.retained_record();
+        fs::write(&record, Record::default().json().to_string()).unwrap();
+        assert!(!relay(None));
+        assert!(relay(Some(ENABLE_TRANSACTION_RELAY)));
+        let mut saved = SavedRecord {
+            record: Record::default(),
             transaction_relay: true,
             beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
-            generation: None,
         };
-        fs::write(layout.record(), saved.json().to_string()).unwrap();
-        let upgrade = instance.plan(&args(None)).unwrap().0;
-        assert_eq!(upgrade.transaction_relay, Some(true));
-
-        let disabled = instance
-            .plan(&args(Some(DISABLE_TRANSACTION_RELAY)))
-            .unwrap()
-            .0;
-        assert_eq!(disabled.transaction_relay, Some(false));
-        let [rpc, _] = instance
-            .plists(&disabled.record, &settings(false), None)
-            .unwrap();
-        assert!(rpc.contains(DISABLE_TRANSACTION_RELAY));
-        let saved = SavedRecord {
-            record: disabled.record,
-            transaction_relay: false,
-            beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
-            generation: None,
-        };
-        fs::write(layout.record(), saved.json().to_string()).unwrap();
-        assert_eq!(
-            instance.plan(&args(None)).unwrap().0.transaction_relay,
-            Some(false)
-        );
-
+        fs::write(&record, saved.json().to_string()).unwrap();
+        assert!(relay(None));
+        assert!(!relay(Some(DISABLE_TRANSACTION_RELAY)));
+        saved.transaction_relay = false;
+        fs::write(&record, saved.json().to_string()).unwrap();
+        assert!(!relay(None));
         let mut invalid = saved.json();
         invalid["transactionRelay"] = json!("true");
-        fs::write(layout.record(), invalid.to_string()).unwrap();
+        fs::write(&record, invalid.to_string()).unwrap();
         assert!(instance.plan(&args(None)).is_err());
+
+        // A current generation's settings take precedence over kept ones.
+        let generation = sandbox.generation("3-3", true, 8551);
+        instance.switch(&generation).unwrap();
+        assert!(relay(None));
     }
 
     #[test]
@@ -1634,7 +2187,6 @@ mod tests {
             );
         }
         assert!(instance.plan(&args(&["--listen", "[::1]:8545"])).is_ok());
-        assert!(super::plan(&instance.layout, &args(&[])).is_err());
         let missing = [
             "--lighthouse",
             ENABLE_TRANSACTION_RELAY,
@@ -1646,240 +2198,75 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unmanaged_or_redirected_install_roots() {
+    fn refuses_unmanaged_redirected_or_earlier_layout_roots() {
         let sandbox = Sandbox::new("guard");
         let instance = &sandbox.instance;
         let _lock = instance.lock(true).unwrap();
-        ensure_directory(instance.root.parent().unwrap(), instance.uid).unwrap();
-        assert!(!instance.owned_root().unwrap());
-        symlink(&sandbox.home, &instance.root).unwrap();
-        assert!(instance.owned_root().is_err());
-        fs::remove_file(&instance.root).unwrap();
-        ensure_directory(&instance.root, instance.uid).unwrap();
-        assert!(instance.owned_root().is_err());
+        // An empty root is claimed; anything else needs the marker.
+        assert!(!instance.claim_root().unwrap());
+        assert!(instance.owned_root().unwrap());
+        fs::remove_file(instance.root.join(ROOT_MARKER)).unwrap();
+        fs::write(instance.root.join("other"), "").unwrap();
+        assert!(instance.claim_root().is_err());
         fs::write(instance.root.join(ROOT_MARKER), &instance.label).unwrap();
         assert!(instance.owned_root().unwrap());
+        fs::create_dir(instance.root.join("bin")).unwrap();
+        assert_eq!(instance.refuse_legacy().unwrap_err().to_string(), LEGACY);
+        let other = Instance::at(&sandbox.home, "-redirected", instance.uid, false);
+        symlink(&sandbox.home, &other.root).unwrap();
+        assert!(other.owned_root().is_err());
         assert!(!valid_instance("../other"));
         assert!(!valid_instance("-other"));
         assert!(valid_instance("test-1"));
     }
 
     #[test]
-    fn launchd_status_requires_the_expected_plist_and_live_pid() {
-        let plist = Path::new("/Users/me/Library/LaunchAgents/test.plist");
-        let text = format!(
-            "gui/501/test = {{\n\tpath = {}\n\tstate = running\n\tpid = 41\n\truns = 6\n}}",
-            plist.display()
-        );
-        let job = Job::parse(&text, plist).unwrap();
-        assert!(job.running);
-        assert!(job.description.contains("runs 6"));
-        assert!(!job.stopping);
-        let stopping =
-            Job::parse(&text.replace("state = running", "state = SIGTERMed"), plist).unwrap();
-        assert!(stopping.stopping);
-        assert!(
-            !Job::parse(&text.replace("pid = 41", "pid = 0"), plist)
-                .unwrap()
-                .running
-        );
-        assert!(Job::parse(&text, Path::new("/tmp/other.plist")).is_none());
-    }
-
-    #[test]
-    fn successful_bootout_does_not_mean_the_job_is_gone() {
-        let mut reports = ["SIGTERMed", "SIGTERMed"]
-            .map(|state| Job {
-                running: false,
-                stopping: true,
-                runs: None,
-                program: None,
-                arguments: Vec::new(),
-                description: state.to_owned(),
-            })
-            .into_iter();
-        let mut pauses = 0;
-        wait_for_unload(
-            "isolated.beacon",
-            || Ok(reports.next()),
-            Instant::now() + Duration::from_secs(30),
-            || pauses += 1,
-        )
-        .unwrap();
-        assert_eq!(pauses, 2);
-    }
-
-    #[test]
-    fn stopping_job_timeout_names_the_job_and_its_state() {
-        let error = wait_for_unload(
-            "isolated.rpc",
-            || {
-                Ok(Some(Job {
-                    running: false,
-                    stopping: true,
-                    runs: None,
-                    program: None,
-                    arguments: Vec::new(),
-                    description: "SIGTERMed, pid 41".to_owned(),
-                }))
-            },
-            Instant::now(),
-            || panic!("expired deadline should end the wait"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("isolated.rpc: SIGTERMed"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_missing_gui_domain_explains_the_desktop_requirement() {
-        let mut sandbox = Sandbox::new("missing-gui");
-        sandbox.instance.domain = "gui/18446744073709551616".to_owned();
-        let error = sandbox.instance.check_domain().unwrap_err().to_string();
-        assert!(error.contains("logged-in desktop account"), "{error}");
-    }
-
-    #[test]
-    fn a_partial_upgrade_puts_the_previous_programs_back() {
-        let sandbox = Sandbox::new("upgrade");
-        let old = sandbox.home.join("old");
-        let added = sandbox.home.join("added");
-        let missing_candidate = sandbox.home.join("missing");
-        fs::write(&old, "original").unwrap();
+    fn each_installation_has_its_own_lock() {
+        let sandbox = Sandbox::new("lock");
         let uid = sandbox.instance.uid;
-
-        let mut update = Update::new(&sandbox.home).unwrap();
-        fs::write(update.stage.join("a"), "replacement").unwrap();
-        fs::write(update.stage.join("b"), "new file").unwrap();
-        update
-            .prepare(
-                [
-                    ("a", old.clone()),
-                    ("b", added.clone()),
-                    ("c", missing_candidate),
-                ],
-                uid,
-            )
-            .unwrap();
-        assert!(update.replaces());
-        assert!(update.commit().is_err());
-        assert_eq!(fs::read_to_string(&old).unwrap(), "replacement");
-        assert!(added.exists());
-        update.restore().unwrap();
-        assert_eq!(fs::read_to_string(&old).unwrap(), "original");
-        assert!(!added.exists());
-    }
-
-    fn settings(transaction_relay: bool) -> Settings {
-        Settings {
-            transaction_relay,
-            beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
-        }
-    }
-
-    /// One install generation's content for a staged file name.
-    fn content(instance: &Instance, name: &str, relay: bool, generation: &str) -> String {
-        let [rpc, beacon] = instance
-            .plists(&Record::default(), &settings(relay), Some(generation))
-            .unwrap();
-        match name {
-            "rpc.plist" => rpc,
-            "beacon.plist" => beacon,
-            "service.json" => SavedRecord {
-                record: Record::default(),
-                transaction_relay: relay,
-                beacon_budget_mib: DEFAULT_BEACON_BUDGET_MIB,
-                generation: Some(generation.to_owned()),
-            }
-            .json()
-            .to_string(),
-            program => format!("{program} {generation}"),
-        }
+        let first = Instance::at(&sandbox.home, "-first", uid, false);
+        let second = Instance::at(&sandbox.home, "-second", uid, false);
+        let _held = first.lock(true).unwrap();
+        let _other = second.lock(true).unwrap();
+        let again = File::open(&first.root).unwrap();
+        assert!(matches!(again.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(
+            Instance::at(&sandbox.home, "-missing", uid, false)
+                .lock(false)
+                .is_err()
+        );
     }
 
     #[test]
-    fn an_interrupted_install_never_leaves_relay_on_unreported() {
-        for (old, new) in [(true, false), (false, true), (true, true), (false, false)] {
-            for renamed in 0..=6 {
-                let sandbox = Sandbox::new(&format!("interrupt-{old}-{new}-{renamed}"));
-                let instance = &sandbox.instance;
-                let layout = &instance.layout;
-                for dir in [
-                    &instance.root.join("bin"),
-                    &layout.lib,
-                    &layout.data,
-                    &layout.units,
-                ] {
-                    fs::create_dir_all(dir).unwrap();
-                }
-                fs::write(instance.root.join(ROOT_MARKER), &instance.label).unwrap();
-                // The previous complete installation.
-                for (name, path) in instance.publication(old) {
-                    fs::write(path, content(instance, name, old, "1-1")).unwrap();
-                }
-                instance.installed(true).unwrap();
-                // The process stops after `renamed` renames: no rollback runs.
-                let mut update = Update::new(&instance.root).unwrap();
-                for (name, _) in instance.publication(new) {
-                    fs::write(update.stage.join(name), content(instance, name, new, "2-2"))
-                        .unwrap();
-                }
-                update
-                    .prepare(instance.publication(new), instance.uid)
-                    .unwrap();
-                if let Some((name, _, _)) = update.files.get(renamed) {
-                    fs::remove_file(update.stage.join(name)).unwrap();
-                }
-                assert_eq!(update.commit().is_ok(), renamed == 6);
-                assert_eq!(update.progress, renamed);
-                update.progress = 0;
-
-                // The next login loads whatever RPC plist is in place.
-                let rpc = fs::read_to_string(instance.plist(&instance.labels()[0])).unwrap();
-                let relay_runs = !plist_disables_relay(&rpc);
-                let case = format!("relay {old} -> {new}, interrupted after {renamed}");
-                assert!(
-                    !relay_runs || (old && new) || (old && renamed == 0) || (new && renamed == 6),
-                    "{case}: relay runs although the requested choice disables it"
-                );
-                match instance.installed(true) {
-                    Ok(saved) => assert_eq!(saved.transaction_relay, relay_runs, "{case}"),
-                    Err(error) => {
-                        assert_eq!(error.to_string(), INTERRUPTED, "{case}");
-                        assert!((1..6).contains(&renamed), "{case}");
-                    }
-                }
-                // Stop and uninstall still accept the mixed installation.
-                instance.installed(false).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn an_installed_program_manages_only_its_own_installation() {
+    fn an_installed_program_must_prove_its_installation() {
         let sandbox = Sandbox::new("bound");
-        let home = sandbox.home.canonicalize().unwrap();
+        let home = sandbox.home.clone();
         let uid = sandbox.instance.uid;
         let named = Instance::at(&home, "-named", uid, false);
         let default = Instance::at(&home, "", uid, false);
-        for instance in [&named, &default] {
-            fs::create_dir_all(instance.root.join("bin")).unwrap();
+        let program = |instance: &Instance| {
+            let path = instance.generations().join("1-1/bin/litepulse");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(instance.root.join(ROOT_MARKER), &instance.label).unwrap();
-            fs::write(&instance.layout.executable, "program").unwrap();
-        }
-        let bound = bound_root(&named.layout.executable, uid).unwrap();
+            fs::write(&path, "program").unwrap();
+            path
+        };
+        let named_program = program(&named);
+        let default_program = program(&default);
+        let bound = bound_root(&named_program, uid).unwrap();
         assert_eq!(bound, Some((home.clone(), "-named".to_owned())));
         // A fresh shell's environment selects the default installation; the
         // named installation's program still manages only its own.
-        let fresh = Request::parse(Err(env::VarError::NotPresent), None).unwrap();
-        let (chosen, suffix) = resolve(fresh, bound.clone(), Some(&home)).unwrap();
+        let fresh = || Request::parse(Err(env::VarError::NotPresent), None).unwrap();
+        let named_request = || Request::parse(Ok("named".to_owned()), None).unwrap();
+        let (chosen, suffix) = resolve(fresh(), bound.clone(), Some(&home)).unwrap();
         assert_eq!(Instance::at(&chosen, &suffix, uid, false).root, named.root);
-        let same = Request::parse(Ok("named".to_owned()), None).unwrap();
         assert_eq!(
-            resolve(same, bound.clone(), Some(&home)).unwrap().1,
+            resolve(named_request(), bound.clone(), Some(&home))
+                .unwrap()
+                .1,
             "-named"
         );
-        // An environment that names another installation is refused.
         let other = Request::parse(Ok("other".to_owned()), None).unwrap();
         assert!(resolve(other, bound.clone(), Some(&home)).is_err());
         let elsewhere = Request::parse(
@@ -1888,95 +2275,129 @@ mod tests {
         )
         .unwrap();
         assert!(resolve(elsewhere, bound, Some(&home)).is_err());
-        let default_bound = bound_root(&default.layout.executable, uid).unwrap();
+        let default_bound = bound_root(&default_program, uid).unwrap();
         assert_eq!(default_bound, Some((home.clone(), String::new())));
-        let named_request = Request::parse(Ok("named".to_owned()), None).unwrap();
-        assert!(resolve(named_request, default_bound, Some(&home)).is_err());
+        assert!(resolve(named_request(), default_bound, Some(&home)).is_err());
         // A build or the mounted image is not bound to an installation.
         let build = home.join("build/bin/litepulse");
         fs::create_dir_all(build.parent().unwrap()).unwrap();
         fs::write(&build, "program").unwrap();
         assert_eq!(bound_root(&build, uid).unwrap(), None);
-        let fresh = Request::parse(Err(env::VarError::NotPresent), None).unwrap();
         assert_eq!(
-            resolve(fresh, None, Some(&home)).unwrap(),
+            resolve(fresh(), None, Some(&home)).unwrap(),
             (home.clone(), String::new())
         );
-        // A marker that does not match its directory is refused.
+        // A restore that dropped or changed the marker: the program refuses
+        // rather than fall back to the default installation.
         fs::write(named.root.join(ROOT_MARKER), format!("{LABEL}-other")).unwrap();
-        assert!(bound_root(&named.layout.executable, uid).is_err());
+        assert!(bound_root(&named_program, uid).is_err());
+        fs::remove_file(named.root.join(ROOT_MARKER)).unwrap();
+        let error = bound_root(&named_program, uid).unwrap_err().to_string();
+        assert!(error.contains("marker is missing"), "{error}");
+        // A managed-looking directory that is no installation name.
+        let odd = home.join("Library/Application Support/LitePulse-Bad/bin/litepulse");
+        fs::create_dir_all(odd.parent().unwrap()).unwrap();
+        fs::write(&odd, "program").unwrap();
+        assert!(bound_root(&odd, uid).is_err());
     }
 
     #[test]
-    fn the_beacon_budget_is_saved_and_stays_below_the_rpc_disk_limit() {
+    fn options_budgets_and_limits() {
         let compose = COMPOSE_LIGHTHOUSE
             .iter()
             .find(|(key, _)| *key == "LH_DB_BUDGET_MB")
             .unwrap();
         assert_eq!(compose.1, DEFAULT_BEACON_BUDGET_MIB.to_string());
         assert_eq!(BEACON_BUDGET_MAX_MIB, 4557);
-
-        let sandbox = Sandbox::new("budget");
-        let instance = &sandbox.instance;
-        let args = |extra: &[&str]| {
-            ["--lighthouse", "/tmp/pinned-lighthouse", "--dry-run"]
-                .into_iter()
-                .chain(extra.iter().copied())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+        // The help text states the limits the constants define.
+        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        for stated in [
+            format!("(default {DEFAULT_BEACON_BUDGET_MIB}, at most {BEACON_BUDGET_MAX_MIB},"),
+            format!("{STARTUP_WAIT_FLAG} seconds (default {DEFAULT_STARTUP_WAIT_SECONDS})"),
+            format!("{BEACON_BUDGET_FLAG} MIB"),
+        ] {
+            assert!(help.contains(&stated), "{stated}");
+        }
+        let take = |args: &[&str]| {
+            take_options(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
         };
+        let (rest, options) = take(&[
+            "--dry-run",
+            BEACON_BUDGET_FLAG,
+            "3000",
+            STARTUP_WAIT_FLAG,
+            "600",
+        ])
+        .unwrap();
+        assert_eq!(rest, ["--dry-run"]);
         assert_eq!(
-            instance.plan(&args(&[])).unwrap().1,
-            DEFAULT_BEACON_BUDGET_MIB
-        );
-        assert_eq!(
-            instance
-                .plan(&args(&[BEACON_BUDGET_FLAG, "3000"]))
-                .unwrap()
-                .1,
-            3000
+            options,
+            Options {
+                beacon_budget_mib: Some(3000),
+                startup_wait: Some(Duration::from_secs(600)),
+            }
         );
         for bad in [
             &[BEACON_BUDGET_FLAG][..],
             &[BEACON_BUDGET_FLAG, "0"],
             &[BEACON_BUDGET_FLAG, "4558"],
+            &[STARTUP_WAIT_FLAG, "0"],
+            &[STARTUP_WAIT_FLAG, "1", STARTUP_WAIT_FLAG, "1"],
         ] {
-            assert!(instance.plan(&args(bad)).is_err(), "{bad:?}");
+            assert!(take(bad).is_err(), "{bad:?}");
         }
-        let [_, beacon] = instance
-            .plists(
-                &Record::default(),
-                &Settings {
-                    transaction_relay: false,
-                    beacon_budget_mib: 3000,
-                },
-                None,
-            )
-            .unwrap();
-        assert!(beacon.contains("<key>LH_DB_BUDGET_MB</key><string>3000</string>"));
-
-        fs::create_dir_all(&instance.layout.data).unwrap();
+        let sandbox = Sandbox::new("budget");
+        let instance = &sandbox.instance;
+        let plan = |extra: &[&str]| {
+            let args: Vec<String> = ["--lighthouse", "/tmp/pinned-lighthouse", "--dry-run"]
+                .iter()
+                .chain(extra)
+                .map(|arg| arg.to_string())
+                .collect();
+            instance
+                .plan(&args)
+                .map(|(_, settings, _)| settings.beacon_budget_mib)
+        };
+        assert_eq!(plan(&[]).unwrap(), DEFAULT_BEACON_BUDGET_MIB);
+        assert_eq!(plan(&[BEACON_BUDGET_FLAG, "3000"]).unwrap(), 3000);
+        fs::create_dir_all(instance.data()).unwrap();
         let mut saved = SavedRecord {
             record: Record::default(),
             transaction_relay: false,
             beacon_budget_mib: 3000,
-            generation: None,
         };
-        fs::write(instance.layout.record(), saved.json().to_string()).unwrap();
-        assert_eq!(instance.plan(&args(&[])).unwrap().1, 3000);
+        fs::write(instance.retained_record(), saved.json().to_string()).unwrap();
+        assert_eq!(plan(&[]).unwrap(), 3000);
         saved.beacon_budget_mib = 0;
-        fs::write(instance.layout.record(), saved.json().to_string()).unwrap();
-        assert!(instance.plan(&args(&[])).is_err());
+        fs::write(instance.retained_record(), saved.json().to_string()).unwrap();
+        assert!(plan(&[]).is_err());
+
+        assert_eq!(INSTANCE_MAX, 203);
+        assert!(valid_instance(&"a".repeat(INSTANCE_MAX)));
+        assert!(!valid_instance(&"a".repeat(INSTANCE_MAX + 1)));
+        let options =
+            |args: &[&str]| logs_options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(options(&[]).unwrap(), (false, None));
+        assert_eq!(options(&["-f", "-n", "0"]).unwrap(), (true, Some(0)));
+        for bad in [&["-n"][..], &["-n", "x"], &["-f", "-f"], &["-x"]] {
+            assert!(options(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            shell_quote("/Users/a b/Library/Application Support/LitePulse/bin/litepulse"),
+            "'/Users/a b/Library/Application Support/LitePulse/bin/litepulse'"
+        );
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert!(valid_generation("1765000000000000000-4242"));
+        for bad in ["", "1--2", "1-", "-1", "1 2", "a", "preview"] {
+            assert!(!valid_generation(bad), "{bad}");
+        }
     }
 
     #[test]
     fn the_unload_wait_covers_each_plists_exit_timeout() {
         let sandbox = Sandbox::new("exit-timeout");
         let instance = &sandbox.instance;
-        let plists = instance
-            .plists(&Record::default(), &settings(false), None)
-            .unwrap();
-        for (label, text) in instance.labels().iter().zip(plists) {
+        for (label, text) in instance.labels().iter().zip(instance.plists().unwrap()) {
             let timeout = instance.exit_timeout(label);
             assert!(text.contains(&format!(
                 "<key>ExitTimeOut</key><integer>{timeout}</integer>"
@@ -1987,48 +2408,41 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_job_without_its_plist_is_recognised_by_its_programs() {
-        let sandbox = Sandbox::new("orphan");
+    fn launchd_reports_are_parsed_and_owned_jobs_recognised() {
+        let sandbox = Sandbox::new("jobs");
         let instance = &sandbox.instance;
         let [rpc, beacon] = instance.labels();
-        let print = |label: &str, program: &str, arguments: &[&str]| {
+        let print = |label: &str, state: &str, arguments: &[&str]| {
             let arguments: String = arguments.iter().map(|a| format!("\t\t{a}\n")).collect();
             let text = format!(
-                "gui/501/{label} = {{\n\tpath = {}\n\tstate = running\n\tprogram = {program}\n\
-                 \targuments = {{\n{arguments}\t}}\n\tpid = 41\n\truns = 1\n}}",
+                "gui/501/{label} = {{\n\tpath = {}\n\tstate = {state}\n\tprogram = /bin/sh\n\
+                 \targuments = {{\n{arguments}\t}}\n\tpid = 41\n\truns = 6\n}}",
                 instance.plist(label).display()
             );
             Job::parse(&text, &instance.plist(label)).unwrap()
         };
-        let executable = instance.layout.executable.to_str().unwrap();
-        let launcher = instance.layout.launcher();
-        let launcher = launcher.to_str().unwrap();
-        let job = print(&rpc, executable, &[executable, "--network", "pulsechain"]);
-        assert_eq!(job.runs, Some(1));
-        assert_eq!(job.arguments.len(), 3);
-        assert!(instance.runs_our_program(&rpc, &job).unwrap());
+        let [rpc_args, beacon_args] = instance.script_arguments();
+        let rpc_args: Vec<&str> = rpc_args.iter().map(String::as_str).collect();
+        let beacon_args: Vec<&str> = beacon_args.iter().map(String::as_str).collect();
+        let job = print(&rpc, "running", &rpc_args);
+        assert!(job.running && !job.stopping);
+        assert_eq!((job.pid, job.runs), (Some(41), Some(6)));
+        assert!(job.description.contains("runs 6"));
+        assert!(instance.runs_our_program(&rpc, &job));
+        assert!(!instance.runs_our_program(&beacon, &job));
+        assert!(instance.runs_our_program(&beacon, &print(&beacon, "running", &beacon_args)));
         assert!(
-            !instance
-                .runs_our_program(&rpc, &print(&rpc, "/bin/sh", &["/bin/sh"]))
-                .unwrap()
+            !instance.runs_our_program(&rpc, &print(&rpc, "running", &["/bin/sh", "/tmp/x.sh"]))
         );
-        assert!(
-            instance
-                .runs_our_program(&beacon, &print(&beacon, "/bin/sh", &["/bin/sh", launcher]))
-                .unwrap()
+        assert!(print(&rpc, "SIGTERMed", &rpc_args).stopping);
+        let text = format!(
+            "\tpath = {}\n\tstate = running\n\tpid = 0\n",
+            instance.plist(&rpc).display()
         );
-        assert!(
-            !instance
-                .runs_our_program(
-                    &beacon,
-                    &print(&beacon, "/bin/sh", &["/bin/sh", "/tmp/x.sh"])
-                )
-                .unwrap()
-        );
-    }
+        let idle = Job::parse(&text, &instance.plist(&rpc)).unwrap();
+        assert!(!idle.running && idle.pid.is_none());
+        assert!(Job::parse(&text, Path::new("/tmp/other.plist")).is_none());
 
-    #[test]
-    fn only_a_reported_missing_domain_counts_as_no_session() {
         assert_eq!(domain_state(true, ""), Some(true));
         assert_eq!(
             domain_state(
@@ -2038,56 +2452,189 @@ mod tests {
             Some(false)
         );
         assert_eq!(domain_state(false, "Operation not permitted"), None);
+        assert_eq!(
+            parse_home("NFSHomeDirectory: /Users/me\n"),
+            Some(PathBuf::from("/Users/me"))
+        );
+        assert_eq!(
+            parse_home("NFSHomeDirectory:\n /Users/a long name\n"),
+            Some(PathBuf::from("/Users/a long name"))
+        );
+        assert_eq!(parse_home("No such key: NFSHomeDirectory"), None);
     }
 
     #[test]
-    fn lighthouse_is_checked_by_absolute_path() {
-        // A bare name would make Command search PATH instead of running the
-        // file whose header was read.
+    fn startup_is_proved_by_the_candidates_own_listening_processes() {
+        assert_eq!(lsof_pids("p41\nfcwd\np42\n"), [41, 42]);
+        assert_eq!(
+            lsof_names("p41\nftxt\nn/usr/lib/dyld\nftxt\nn/Users/me/gen/bin/litepulse\n"),
+            [
+                PathBuf::from("/usr/lib/dyld"),
+                PathBuf::from("/Users/me/gen/bin/litepulse")
+            ]
+        );
+        assert_eq!(
+            lsof_address("127.0.0.1:8545".parse().unwrap()),
+            "TCP@127.0.0.1:8545"
+        );
+        assert_eq!(
+            lsof_address("[::1]:8545".parse().unwrap()),
+            "TCP@[::1]:8545"
+        );
+        assert!(only_listener(&[41], 41));
+        // Another LitePulse on the port, alone or beside the candidate.
+        assert!(!only_listener(&[77], 41));
+        assert!(!only_listener(&[41, 77], 41));
+        assert!(!only_listener(&[], 41));
+    }
+
+    #[test]
+    fn subprocesses_end_at_their_deadline() {
+        let started = Instant::now();
+        let error = output_until(
+            Command::new("/bin/sleep").arg("5"),
+            Some(started + Duration::from_millis(100)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("did not finish in time"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let output = output_until(
+            Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]),
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(
+            (output.stdout.as_slice(), output.stderr.as_slice()),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+    }
+
+    #[test]
+    fn successful_bootout_does_not_mean_the_job_is_gone() {
+        let job = |state: &str| Job {
+            running: false,
+            pid: None,
+            stopping: true,
+            runs: None,
+            program: None,
+            arguments: Vec::new(),
+            description: state.to_owned(),
+        };
+        let mut reports = [job("SIGTERMed"), job("SIGTERMed")].into_iter();
+        let mut pauses = 0;
+        wait_for_unload(
+            "isolated.beacon",
+            || Ok(reports.next()),
+            Instant::now() + Duration::from_secs(30),
+            || pauses += 1,
+        )
+        .unwrap();
+        assert_eq!(pauses, 2);
+        let error = wait_for_unload(
+            "isolated.rpc",
+            || Ok(Some(job("SIGTERMed, pid 41"))),
+            Instant::now(),
+            || panic!("expired deadline should end the wait"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("isolated.rpc: SIGTERMed"));
+    }
+
+    #[test]
+    fn the_launcher_reads_every_setting_and_keeps_its_schedule_across_restarts() {
+        let sandbox = Sandbox::new("launcher");
+        let instance = &sandbox.instance;
+        let generation = instance.generations().join("1-1");
+        let [_, beacon] = instance
+            .scripts(&generation, &Record::default(), &settings(false))
+            .unwrap();
+        for line in beacon
+            .lines()
+            .filter_map(|line| line.strip_prefix("export "))
+        {
+            let name = line.split('=').next().unwrap();
+            assert!(LAUNCHER.contains(&format!("${{{name}")), "{name}");
+        }
+
+        // A stand-in lighthouse that records its arguments and exits at once,
+        // so every check must happen between restarts.
+        let home = &sandbox.home;
+        let calls = home.join("calls");
+        let program = home.join("lighthouse");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let data = home.join("data");
+        fs::create_dir(&data).unwrap();
+        // Sparse: one MiB of logical length with almost nothing allocated,
+        // which LitePulse's disk guard counts and `du` does not.
+        File::create(data.join("sparse"))
+            .unwrap()
+            .set_len(MIB)
+            .unwrap();
+        let logs = home.join("logs");
+        fs::create_dir(&logs).unwrap();
+        let big = vec![b'x'; 2 * MIB as usize];
+        fs::write(logs.join("litepulse.log"), &big).unwrap();
+        fs::write(logs.join("other.log"), &big).unwrap();
+        fs::write(home.join("elsewhere.log"), &big).unwrap();
+        symlink(home.join("elsewhere.log"), logs.join("lighthouse.log")).unwrap();
+        let launcher = home.join("lighthouse-run.sh");
+        fs::write(&launcher, LAUNCHER).unwrap();
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut child = Command::new("/bin/sh")
+            .arg(&launcher)
+            .env("LH_BINARY", &program)
+            .env("LH_DATADIR", &data)
+            .env("LH_HTTP_PORT", port.to_string())
+            .env("LH_CHECK_SECONDS", "1")
+            .env("LH_DATADIR_BUDGET_BYTES", "1000")
+            .env("LH_LOG_DIR", &logs)
+            .env("LH_LOG_NAMES", LOG_NAMES.join(" "))
+            .env("LH_LOG_LIMIT_MB", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Each restart takes the launcher's 5 s pause, and a start that
+        // outlives `kill -0` its 10 s poll; allow several of both.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let starts = || fs::read_to_string(&calls).unwrap_or_default();
+        while starts().lines().count() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let starts = starts();
+        let starts: Vec<_> = starts.lines().collect();
+        assert!(!starts[0].contains("--purge-db"), "{starts:?}");
+        assert!(starts[1].contains("--purge-db"), "{starts:?}");
+        let size = |path: &Path| fs::symlink_metadata(path).unwrap().len();
+        assert_eq!(size(&logs.join("litepulse.log")), 0);
+        assert_eq!(size(&logs.join("litepulse.log.1")), 2 * MIB);
+        assert_eq!(size(&logs.join("other.log")), 2 * MIB);
+        assert_eq!(size(&home.join("elsewhere.log")), 2 * MIB);
+        assert!(!logs.join("lighthouse.log.1").exists());
+        assert!(!logs.join("litepulse.log.1.tmp").exists());
+    }
+
+    #[test]
+    fn lighthouse_is_run_only_by_absolute_path() {
         let error = check_lighthouse(Path::new("sh")).unwrap_err().to_string();
         assert!(error.contains("absolute path"), "{error}");
-        assert_eq!(
-            std::path::absolute("lighthouse").unwrap(),
-            env::current_dir().unwrap().join("lighthouse")
-        );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn the_beacon_answers_as_the_pinned_build() {
-        let body = |version: &str| format!(r#"{{"data":{{"version":"{version}"}}}}"#);
-        assert!(names_build(
-            body("Lighthouse-Pulse/v2.5.1-e671e9d/aarch64-macos").as_bytes()
-        ));
-        assert!(names_build(body(LIGHTHOUSE_BUILD).as_bytes()));
-        assert!(!names_build(
-            body("Lighthouse-Pulse/v2.5.1-e671e9dX/aarch64-macos").as_bytes()
-        ));
-        assert!(!names_build(
-            body("Lighthouse/v5.0.0/aarch64-macos").as_bytes()
-        ));
-        assert!(!names_build(b"not json"));
-    }
-
-    #[test]
-    fn printed_commands_and_options_are_exact() {
-        assert_eq!(
-            shell_quote("/Users/a b/Library/Application Support/LitePulse/bin/litepulse"),
-            "'/Users/a b/Library/Application Support/LitePulse/bin/litepulse'"
-        );
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
-        let options =
-            |args: &[&str]| logs_options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
-        assert_eq!(options(&[]).unwrap(), (false, None));
-        assert_eq!(options(&["-f", "-n", "500"]).unwrap(), (true, Some(500)));
-        for bad in [&["-n"][..], &["-n", "0"], &["-f", "-f"], &["-x"]] {
-            assert!(options(bad).is_err(), "{bad:?}");
-        }
-        assert_eq!(INSTANCE_MAX, 208);
-        assert!(valid_instance(&"a".repeat(INSTANCE_MAX)));
-        assert!(!valid_instance(&"a".repeat(INSTANCE_MAX + 1)));
-        assert!(valid_generation("1765000000000000000-4242"));
-        for bad in ["", "1--2", "1-", "1 2", "a"] {
-            assert!(!valid_generation(bad), "{bad}");
-        }
+    fn a_missing_gui_domain_explains_the_desktop_requirement() {
+        let mut sandbox = Sandbox::new("missing-gui");
+        sandbox.instance.domain = "gui/18446744073709551616".to_owned();
+        let error = sandbox.instance.check_domain().unwrap_err().to_string();
+        assert!(error.contains("logged-in desktop account"), "{error}");
     }
 }

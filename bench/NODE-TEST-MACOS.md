@@ -127,11 +127,15 @@ successful 32-byte ERC-20 responses from the same contract at the pinned block. 
 search includes Transfer logs, and its fee-history rule arbitrates reward-only differences with
 go-ethereum’s percentile calculation. Retain those notes alongside the raw replies.
 
-The grader loads the comparison driver from a clean export of the pinned commit, so local edits in
-`$PR_CHECKOUT` do not change it. Each round also saves `launchctl print` of the RPC agent and reads
-the relay switch from the loaded job's arguments. The block below runs in a subshell and stops at the
-first failing step. Round 2 starts no earlier than 600 seconds after the recorded start of round 1,
-the spacing of `bench/NODE-TEST-0.2.0.md` at the pinned commit.
+The grader loads the comparison driver from a clean export of the pinned commit, checks every
+exported file against the commit's blobs and refuses any driver module loaded from elsewhere, so
+local edits in `$PR_CHECKOUT` cannot change it. Around the C9 request each round reads the RPC
+agent's pid, the program that pid runs and the arguments of the install generation it runs, and
+requires the same process, the compared listen address and `--no-transaction-relay` before and
+after. Round 2 needs a round 1 that passed every check, a new shared block, and a start no earlier
+than 600 seconds after round 1's recorded start, the spacing of `bench/NODE-TEST-0.2.0.md` at the
+pinned commit. The block below runs in a subshell. Each step ends it on failure, and the subshell's
+exit status is the failing step's, recorded in `$OUT/rounds.exit`.
 
 ~~~sh
 (
@@ -139,16 +143,17 @@ the spacing of `bench/NODE-TEST-0.2.0.md` at the pinned commit.
   grade() {
     python3 bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" --out "$OUT" "$@"
   }
-  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-1 > "$OUT/round-1.log" 2>&1
+  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-1 > "$OUT/round-1.log" 2>&1 || exit
   # The recorded start has a fraction; the added second covers the part cut by `cut`.
   next=$(( $(cut -d. -f1 "$OUT/round-1.started") + 600 + 1 ))
   now=$(date +%s)
-  [ "$now" -ge "$next" ] || sleep $(( next - now ))
-  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-2 > "$OUT/round-2.log" 2>&1
-  "$lp" service restart > "$OUT/restart.txt" 2>&1
-  "$lp" service status --wait 4500 >> "$OUT/restart.txt" 2>&1
-  grade --restart-from "$OUT/round-2.jsonl" > "$OUT/restart-balances.log" 2>&1
-) || echo "stopped: see the last log in $OUT"
+  [ "$now" -ge "$next" ] || sleep $(( next - now )) || exit
+  grade --rpc-target "$DOMAIN/$LABEL.rpc" --round round-2 > "$OUT/round-2.log" 2>&1 || exit
+  "$lp" service restart > "$OUT/restart.txt" 2>&1 || exit
+  "$lp" service status --wait 4500 >> "$OUT/restart.txt" 2>&1 || exit
+  grade --restart-from "$OUT/round-2.jsonl" > "$OUT/restart-balances.log" 2>&1 || exit
+)
+echo $? > "$OUT/rounds.exit"
 ~~~
 
 Also save the dashboard HTML (with `Accept: text/html`), the readiness JSON and the metrics response.

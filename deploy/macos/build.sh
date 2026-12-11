@@ -23,13 +23,8 @@ fi
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 revision=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" diff --quiet HEAD -- || fail "commit the source changes before recording a build"
-# The build compiles a clean export of $revision, so untracked or ignored files in the checkout
-# cannot enter it. An export omits submodule contents and applies export attributes; refuse both.
-[ -z "$(git -C "$repo" ls-tree -r "$revision" | awk '$1 == "160000"')" ] \
-    || fail "the commit has submodules, which an export leaves empty"
-if git -C "$repo" grep -q -e export-ignore -e export-subst "$revision" -- .gitattributes '*/.gitattributes'; then
-    fail "export attributes would change the exported sources"
-fi
+# The build compiles a verified export of $revision outside the checkout, so untracked or ignored
+# files and the checkout's Cargo configuration cannot enter it.
 toolchain=1.97.1
 target=aarch64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=15.0
@@ -46,13 +41,47 @@ check_lock() {
     [ "${digest%% *}" = "$2" ] || fail "$1 does not match the pinned lockfile hash"
 }
 
+# Cargo reads .cargo/config.toml from every directory above the one it builds in, so a build
+# tree inside the checkout would read the checkout's untracked configuration.
+parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P) || fail "the build directory's parent must exist"
+case $parent/ in "$repo"/*) fail "choose a build directory outside the checkout $repo" ;; esac
 mkdir -- "$1" || fail "use a new directory for the build receipts and binaries"
 out=$(CDPATH= cd -- "$1" && pwd -P)
 mkdir "$out/payload" "$out/litepulse-src"
-git -C "$repo" archive --format=tar -o "$out/litepulse-src.tar" "$revision"
+# Export the commit's exact bytes. Attributes from the tree, the checkout's info/attributes or the
+# user's configuration could omit (export-ignore), rewrite (export-subst, eol, filters) or keep
+# files, so the export runs through a throwaway Git directory that shares the checkout's objects
+# and unsets every attribute that changes an archive.
+export_git=$out/export.git
+git init -q --bare "$export_git"
+objects=$(CDPATH= cd -- "$(git -C "$repo" rev-parse --git-common-dir)/objects" && pwd -P)
+printf '%s\n' "$objects" > "$export_git/objects/info/alternates"
+printf '* -text -eol -crlf -filter -ident -diff -working-tree-encoding -export-ignore -export-subst\n' \
+    > "$export_git/info/attributes"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$export_git" archive --format=tar \
+    -o "$out/litepulse-src.tar" "$revision"
+rm -rf "$export_git"
 tar -x -f "$out/litepulse-src.tar" -C "$out/litepulse-src"
 rm "$out/litepulse-src.tar"
 src=$out/litepulse-src
+# Require every tracked file in the export with the commit's exact bytes (its blob id), and
+# nothing else. Paths Git would quote, links and submodules cannot be compared this way and are
+# refused.
+git -C "$repo" ls-tree -r --full-tree "$revision" | awk -F '\t' '
+    { split($1, meta, " ") }
+    (meta[1] != "100644" && meta[1] != "100755") || meta[2] != "blob" || $2 ~ /^"/ { bad = 1; exit }
+    { print meta[3] " " $2 }
+    END { exit bad }
+' > "$out/tracked.txt" || fail "the commit holds a link, submodule or quoted path that the export check cannot compare"
+cut -d' ' -f2- "$out/tracked.txt" | sort > "$out/tracked-paths.txt"
+(cd "$src" && find . -type f | sed 's|^\./||' | sort) > "$out/exported-paths.txt"
+[ -z "$(cd "$src" && find . ! -type f ! -type d)" ] || fail "the export holds a file that is not regular"
+cmp -s "$out/tracked-paths.txt" "$out/exported-paths.txt" || fail "the export's files differ from the commit's"
+cut -d' ' -f2- "$out/tracked.txt" | sed "s|^|$src/|" \
+    | git -C "$repo" hash-object --no-filters --stdin-paths > "$out/exported-ids.txt"
+cut -d' ' -f1 "$out/tracked.txt" | cmp -s - "$out/exported-ids.txt" \
+    || fail "an exported file differs from the commit's bytes"
+rm "$out/tracked.txt" "$out/tracked-paths.txt" "$out/exported-paths.txt" "$out/exported-ids.txt"
 check_lock "$src/Cargo.lock" "$litepulse_lock"
 
 {
@@ -68,6 +97,18 @@ check_lock "$src/Cargo.lock" "$litepulse_lock"
     xcrun clang --version
     cmake --version
     printf 'CMAKE_POLICY_VERSION_MINIMUM=%s\n' "${CMAKE_POLICY_VERSION_MINIMUM:-unset}"
+    # Record any Cargo configuration outside the export that the LitePulse build reads.
+    dir=$out
+    while :; do
+        for config in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+            [ ! -e "$config" ] || printf 'Cargo configuration above the build: %s\n' "$config"
+        done
+        [ "$dir" != / ] || break
+        dir=$(dirname -- "$dir")
+    done
+    for config in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
+        [ ! -e "$config" ] || printf 'Cargo home configuration: %s\n' "$config"
+    done
 } > "$out/payload/build-info.txt"
 
 build() {

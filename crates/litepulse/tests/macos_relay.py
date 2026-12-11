@@ -13,6 +13,7 @@ import platform
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -30,36 +31,67 @@ RPC_KEYS = {
 }
 
 
-def rpc_plist(preview, label):
-    documents = re.findall(rb"<\?xml\b.*?</plist>", preview, re.DOTALL)
-    plans = [plistlib.loads(document) for document in documents]
+def preview_blocks(preview):
+    """The install preview's blocks by path: each block follows a line `# /ABSOLUTE/PATH`."""
+    blocks, path = {}, None
+    for line in preview.decode().splitlines(keepends=True):
+        if line.startswith("# /"):
+            path = line[2:].rstrip("\n")
+            if path in blocks:
+                raise ValueError(f"the install preview names {path} twice")
+            blocks[path] = ""
+        elif path is None:
+            raise ValueError("the install preview does not start with a path line")
+        else:
+            blocks[path] += line
+    return blocks
+
+
+def exec_arguments(script):
+    """The argument vector of a generated rpc.sh: `#!/bin/sh`, then one `exec ARG...` line."""
+    lines = [line for line in script.splitlines() if line.strip()]
+    if len(lines) != 2 or lines[0] != "#!/bin/sh" or not lines[1].startswith("exec "):
+        raise ValueError("unrecognized rpc.sh in the install preview")
+    return shlex.split(lines[1])[1:]
+
+
+def rpc_plan(preview, label, root):
+    """The RPC LaunchAgent and the arguments its generation script runs, from the preview."""
+    blocks = preview_blocks(preview)
+    plans = [plistlib.loads(text.strip().encode()) for text in blocks.values() if text.lstrip().startswith("<?xml")]
     if len(plans) != 2 or any(not isinstance(plan, dict) for plan in plans):
         raise ValueError("expected exactly two LaunchAgent plists in the install preview")
     by_label = {plan.get("Label"): plan for plan in plans}
     if set(by_label) != {f"{label}.rpc", f"{label}.beacon"}:
         raise ValueError("install preview does not match the isolated instance")
-    return by_label[f"{label}.rpc"]
+    script = blocks.get(str(root / "generations" / "preview" / "rpc.sh"))
+    if script is None:
+        raise ValueError("the install preview has no RPC generation script")
+    return by_label[f"{label}.rpc"], exec_arguments(script)
 
 
-def fixture_plist(preview, label, installed, data, log, beacon_url, endpoint, enabled):
+def fixture_plist(preview, label, root, installed, data, log, beacon_url, endpoint, enabled):
     """Change only the listeners' ports and peer roster, never the relay flag."""
-    job = rpc_plist(preview, label)
+    job, script_args = rpc_plan(preview, label, root)
     if set(job) != RPC_KEYS or job["EnvironmentVariables"] != {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}:
         raise ValueError("unrecognized RPC LaunchAgent settings")
     if (job["LimitLoadToSessionType"] != "Aqua" or job["KeepAlive"] is not True or
             job["StandardOutPath"] != str(log) or job["StandardErrorPath"] != str(log)):
         raise ValueError("unexpected RPC launch policy or log destination")
+    if job["ProgramArguments"] != ["/bin/sh", str(root / "current" / "rpc.sh")]:
+        raise ValueError(f"unexpected RPC LaunchAgent program: {job['ProgramArguments']!r}")
 
     expected_args = [
-        str(installed), "--network", "pulsechain",
+        str(root / "generations" / "preview" / "bin" / "litepulse"), "--network", "pulsechain",
         "--listen", "127.0.0.1:8545", "--beacon", beacon_url,
         "--datadir", str(data / "litepulse"), "--disk.watch", str(data / "lighthouse"),
         "--authrpc.listen", "127.0.0.1:8551", "--authrpc.jwtsecret", str(data / "jwt.hex"),
     ]
     relay = [] if enabled else ["--no-transaction-relay"]
-    args = job["ProgramArguments"]
-    if args != expected_args + relay:
-        raise ValueError(f"unexpected RPC arguments for {'opted-in' if enabled else 'default'} preview: {args!r}")
+    if script_args != expected_args + relay:
+        raise ValueError(f"unexpected RPC arguments for {'opted-in' if enabled else 'default'} preview: {script_args!r}")
+    # The fixture runs its own copy of the program with the previewed arguments.
+    args = job["ProgramArguments"] = [str(installed), *script_args[1:]]
     if not re.fullmatch(r"enode://[0-9a-fA-F]{128}@127\.0\.0\.1:[1-9][0-9]{0,4}", endpoint):
         raise ValueError("peer fixture is not a loopback enode")
 
@@ -138,7 +170,7 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
     shutil.copy2(binary, installed)
     with open(data / "jwt.hex", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as jwt:
         jwt.write(secrets.token_hex(32) + "\n")
-    job = fixture_plist(preview, label, installed, data, log, beacon.url, endpoint, enabled)
+    job = fixture_plist(preview, label, install, installed, data, log, beacon.url, endpoint, enabled)
     allowance = unload_allowance(job)
     # Keep generated plists outside the login's LaunchAgents directory. Only the
     # unique fixture RPC label is ever bootstrapped, then booted out on context exit.
