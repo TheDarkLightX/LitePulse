@@ -6,9 +6,9 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>LitePulse: the most efficient PulseChain RPC you can run yourself</title>
-<meta name="description" content="LitePulse is a verified PulseChain RPC that runs in 87 MB of memory and about 120 MB of disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
+<meta name="description" content="LitePulse is a verified PulseChain RPC that runs in under 90 MB of memory and about 140 MB of disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
 <meta property="og:title" content="LitePulse: the most efficient PulseChain RPC you can run yourself">
-<meta property="og:description" content="87 MB of memory, about 120 MB of disk, every answer checked against your own consensus client. No full node, no RPC provider.">
+<meta property="og:description" content="Under 90 MB of memory, about 140 MB of disk, every answer checked against your own consensus client. No full node, no RPC provider.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://thedarklightx.github.io/LitePulse/icon-512.png">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
@@ -50,7 +50,7 @@
   <div class="wrap">
     <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
     <h1>The most efficient PulseChain RPC <span class="accent">you can run yourself.</span></h1>
-    <p class="lede">87 MB of memory, about 120 MB of disk, ready in minutes. LitePulse serves your wallet, dapps and
+    <p class="lede">Under 90 MB of memory, about 140 MB of disk, ready in minutes. LitePulse serves your wallet, dapps and
       scripts from ordinary PulseChain peers and checks every answer against your own consensus client. No full node.
       No RPC provider.</p>
 
@@ -74,13 +74,13 @@
       <li>
         <span class="k">Memory</span>
         <span class="num">87 MB</span>
-        <span class="what">peak for the RPC service, 5.7× less than the Go light service on the same machine
-          (<a href="#efficiency">details</a>)</span>
+        <span class="what">peak for the RPC service in three runs, 2.5× less than the current Go light client on the same
+          machine (<a href="#efficiency">details</a>)</span>
       </li>
       <li>
         <span class="k">Disk</span>
-        <span class="num">120 MB</span>
-        <span class="what">for the whole setup, consensus client included, where a go-pulse full node asks for 1 TB
+        <span class="num">140 MB</span>
+        <span class="what">at most for the whole setup, consensus client included, where a go-pulse full node asks for 1 TB
           (<a href="#efficiency">details</a>)</span>
       </li>
       <li>
@@ -92,8 +92,8 @@
       <li>
         <span class="k">Speed</span>
         <span class="num">12×</span>
-        <span class="what">faster than the Go light service on a cold <code>eth_feeHistory</code>, the largest of 10
-          faster request types out of 23, on an earlier build (<a href="#speed">details</a>)</span>
+        <span class="what">faster than the Go version it was forked from on a cold <code>eth_feeHistory</code>, the
+          largest of 10 faster request types out of 23, on an earlier build (<a href="#speed">details</a>)</span>
       </li>
     </ul>
   </div>
@@ -106,30 +106,30 @@
       <h2>A fraction of a full node.</h2>
     </div>
     <div class="body">
-      <p class="lead"><strong>LitePulse keeps almost nothing on disk and peaks at 87 MB of memory, 5.7× less than the Go
-        light service it came from, on the same machine and workload.</strong> A go-pulse full node asks for at least
+      <p class="lead"><strong>LitePulse keeps almost nothing on disk and peaked at 58–87 MB of memory in three runs, at
+        least 2.5× less than DevJuyoung's current Go light client (216 MB) on the same machine and workload.</strong> A go-pulse full node asks for at least
         8 GB of memory and 1 TB of disk. Our search found no lighter self-hosted PulseChain RPC.</p>
       <div class="table-wrap">
         <table class="compare">
           <thead>
-            <tr><th scope="col"></th><th scope="col">LitePulse</th><th scope="col">Go light service</th><th scope="col">go-pulse full node</th></tr>
+            <tr><th scope="col"></th><th scope="col">LitePulse</th><th scope="col">Go light client</th><th scope="col">go-pulse full node</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Memory, peak</th><td>87 MB</td><td>495 MB</td><td>8 GB minimum</td></tr>
-            <tr><th scope="row">Disk</th><td>20 KB</td><td>111 MB</td><td>1 TB minimum</td></tr>
-            <tr><th scope="row">Program</th><td>4.9 MB</td><td>60.5 MB</td><td></td></tr>
-            <tr><th scope="row">Start to ready</th><td>25–80 s</td><td>857 s</td><td></td></tr>
+            <tr><th scope="row">Memory, peak</th><td>58–87 MB</td><td>216 MB</td><td>8 GB minimum</td></tr>
+            <tr><th scope="row">Disk</th><td>20 KB</td><td>76 MB</td><td>1 TB minimum</td></tr>
+            <tr><th scope="row">Program</th><td>4.9 MB</td><td>60.7 MB</td><td></td></tr>
           </tbody>
         </table>
       </div>
-      <p class="note">Each also needs a consensus client. lighthouse-pulse, which the installer sets up, peaked at 934 MB
-        and 986 MB of memory and used 119 MB and 122 MB of disk in the same runs; LitePulse restarts it from a fresh
-        checkpoint when its database passes 2 GB. Measured on 11 December 2026 on GitHub-hosted Ubuntu machines
-        (4 CPUs, 16 GB) with systemd's own accounting, from a start with lighthouse-pulse already synced through one
-        round of 80 or more requests: LitePulse 0.2.0 in two runs, the Go light service built from the same repository in
-        one. LitePulse's start was a restart, the Go light service's a first start. The full-node figures are go-pulse's stated
-        mainnet requirements, not measured here.</p>
+      <p class="note">Each also needs a consensus client. lighthouse-pulse, which the installer sets up, peaked at
+        934–1,064 MB of memory and used 119–140 MB of disk in the same runs; LitePulse restarts it from a fresh checkpoint
+        when its database passes 2 GB. Measured on 11 December 2026 on GitHub-hosted Ubuntu machines (4 CPUs, 16 GB) with
+        systemd's own accounting, each service from its start, with lighthouse-pulse already synced, through one round of
+        75 or more requests: LitePulse 0.2.0 in three runs; the Go light client at DevJuyoung's commit <code>53fae7a</code>
+        (9 December 2026) in one, in the same run as LitePulse's 58 MB. The full-node figures are go-pulse's stated mainnet
+        requirements, not measured here.</p>
       <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48703782751">Run 48703782751</a> · <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48704118414">Run 48704118414</a> ·
+        <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48721135787">Run 48721135787</a> ·
         <a href="https://gitlab.com/pulsechaincom/go-pulse/-/blob/master/README.md#hardware-requirements">go-pulse requirements</a></p>
     </div>
   </div>
@@ -197,16 +197,17 @@
   <div class="wrap split">
     <div class="side">
       <p class="eyebrow">03 · Speed</p>
-      <h2>Up to 12× faster than the Go light service.</h2>
+      <h2>Up to 12× faster than the Go version it came from.</h2>
     </div>
     <div class="body">
-      <p class="lead"><strong>Faster than the Go light service in 10 of 23 request types, at least twice as fast in 7, up to
+      <p class="lead"><strong>Faster than the Go version it was forked from in 10 of 23 request types, at least twice as fast in 7, up to
         12×.</strong> Measured on 4 December 2026 at commit <code>b18b238</code>,
-        an earlier build than 0.2.0, against the Go light service it was forked from, built from the same commit. Both ran on
+        an earlier build than 0.2.0, against the Go light client's 27 November 2026 version that it was forked from, built from the same commit;
+        DevJuyoung's later versions have not been timed. Both ran on
         one core of an AMD Ryzen Threadripper 1950X with the same 13 mainnet peers. Medians of eight runs.</p>
       <figure class="chart-card">
 <svg class="chart" viewBox="0 0 794 494" role="img" aria-labelledby="chart-title chart-desc" xmlns="http://www.w3.org/2000/svg">
-<title id="chart-title">Median response time, Go light service against LitePulse</title>
+<title id="chart-title">Median response time, the 27 November Go version against LitePulse</title>
 <desc id="chart-desc">Ten request types where LitePulse was faster, on a logarithmic time axis from 0.3 to 300 milliseconds.</desc>
 <line class="grid" x1="317.1" x2="317.1" y1="32" y2="466"/>
 <text class="tick" x="317.1" y="482" text-anchor="middle">1 ms</text>
@@ -214,75 +215,75 @@
 <text class="tick" x="483.8" y="482" text-anchor="middle">10 ms</text>
 <line class="grid" x1="650.5" x2="650.5" y1="32" y2="466"/>
 <text class="tick" x="650.5" y="482" text-anchor="middle">100 ms</text>
-<rect class="b-go" x="230" y="7" width="10" height="10"/><text class="legend" x="246" y="16">Go light service</text>
+<rect class="b-go" x="230" y="7" width="10" height="10"/><text class="legend" x="246" y="16">Go (27 Nov)</text>
 <rect class="b-rust" x="340" y="7" width="10" height="10"/><text class="legend" x="356" y="16">LitePulse (Rust)</text>
 <text class="tick" x="790" y="16" text-anchor="end">LitePulse is</text>
 <text class="m" x="218" y="53" text-anchor="end">eth_feeHistory</text>
 <text class="ph" x="218" y="68" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="44" width="214.9" height="9"><title>Go light service: 5.84 ms</title></rect>
+<rect class="b-go" x="230" y="44" width="214.9" height="9"><title>Go (27 Nov): 5.84 ms</title></rect>
 <text class="v" x="450.9" y="53">5.84 ms</text>
 <rect class="b-rust" x="230" y="58" width="35.1" height="9"><title>LitePulse: 0.487 ms</title></rect>
 <text class="v vr" x="271.1" y="67">0.487 ms</text>
 <text class="ratio" x="790" y="61" text-anchor="end">12×</text>
 <text class="m" x="218" y="95" text-anchor="end">eth_getLogs</text>
 <text class="ph" x="218" y="110" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="86" width="197.8" height="9"><title>Go light service: 4.61 ms</title></rect>
+<rect class="b-go" x="230" y="86" width="197.8" height="9"><title>Go (27 Nov): 4.61 ms</title></rect>
 <text class="v" x="433.8" y="95">4.61 ms</text>
 <rect class="b-rust" x="230" y="100" width="41.2" height="9"><title>LitePulse: 0.53 ms</title></rect>
 <text class="v vr" x="277.2" y="109">0.53 ms</text>
 <text class="ratio" x="790" y="103" text-anchor="end">8.7×</text>
 <text class="m" x="218" y="137" text-anchor="end">eth_getBlockByHash</text>
 <text class="ph" x="218" y="152" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="128" width="332.1" height="9"><title>Go light service: 29.5 ms</title></rect>
+<rect class="b-go" x="230" y="128" width="332.1" height="9"><title>Go (27 Nov): 29.5 ms</title></rect>
 <text class="v" x="568.1" y="137">29.5 ms</text>
 <rect class="b-rust" x="230" y="142" width="176.6" height="9"><title>LitePulse: 3.44 ms</title></rect>
 <text class="v vr" x="412.6" y="151">3.44 ms</text>
 <text class="ratio" x="790" y="145" text-anchor="end">8.6×</text>
 <text class="m" x="218" y="179" text-anchor="end">eth_getLogs</text>
 <text class="ph" x="218" y="194" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="170" width="186.6" height="9"><title>Go light service: 3.95 ms</title></rect>
+<rect class="b-go" x="230" y="170" width="186.6" height="9"><title>Go (27 Nov): 3.95 ms</title></rect>
 <text class="v" x="422.6" y="179">3.95 ms</text>
 <rect class="b-rust" x="230" y="184" width="43.3" height="9"><title>LitePulse: 0.546 ms</title></rect>
 <text class="v vr" x="279.3" y="193">0.546 ms</text>
 <text class="ratio" x="790" y="187" text-anchor="end">7.2×</text>
 <text class="m" x="218" y="221" text-anchor="end">eth_getBlockByHash</text>
 <text class="ph" x="218" y="236" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="212" width="337.8" height="9"><title>Go light service: 31.9 ms</title></rect>
+<rect class="b-go" x="230" y="212" width="337.8" height="9"><title>Go (27 Nov): 31.9 ms</title></rect>
 <text class="v" x="573.8" y="221">31.9 ms</text>
 <rect class="b-rust" x="230" y="226" width="208.5" height="9"><title>LitePulse: 5.35 ms</title></rect>
 <text class="v vr" x="444.5" y="235">5.35 ms</text>
 <text class="ratio" x="790" y="229" text-anchor="end">6.0×</text>
 <text class="m" x="218" y="263" text-anchor="end">eth_feeHistory</text>
 <text class="ph" x="218" y="278" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="254" width="182.6" height="9"><title>Go light service: 3.74 ms</title></rect>
+<rect class="b-go" x="230" y="254" width="182.6" height="9"><title>Go (27 Nov): 3.74 ms</title></rect>
 <text class="v" x="418.6" y="263">3.74 ms</text>
 <rect class="b-rust" x="230" y="268" width="66.5" height="9"><title>LitePulse: 0.752 ms</title></rect>
 <text class="v vr" x="302.5" y="277">0.752 ms</text>
 <text class="ratio" x="790" y="271" text-anchor="end">5.0×</text>
 <text class="m" x="218" y="305" text-anchor="end">eth_getTransactionReceipt</text>
 <text class="ph" x="218" y="320" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="296" width="203.1" height="9"><title>Go light service: 4.96 ms</title></rect>
+<rect class="b-go" x="230" y="296" width="203.1" height="9"><title>Go (27 Nov): 4.96 ms</title></rect>
 <text class="v" x="439.1" y="305">4.96 ms</text>
 <rect class="b-rust" x="230" y="310" width="89.3" height="9"><title>LitePulse: 1.03 ms</title></rect>
 <text class="v vr" x="325.3" y="319">1.03 ms</text>
 <text class="ratio" x="790" y="313" text-anchor="end">4.8×</text>
 <text class="m" x="218" y="347" text-anchor="end">eth_getStorageAt</text>
 <text class="ph" x="218" y="362" text-anchor="end">first read</text>
-<rect class="b-go" x="230" y="338" width="447.4" height="9"><title>Go light service: 145 ms</title></rect>
+<rect class="b-go" x="230" y="338" width="447.4" height="9"><title>Go (27 Nov): 145 ms</title></rect>
 <text class="v" x="683.4" y="347">145 ms</text>
 <rect class="b-rust" x="230" y="352" width="349.3" height="9"><title>LitePulse: 37.4 ms</title></rect>
 <text class="v vr" x="585.3" y="361">37.4 ms</text>
 <text class="ratio" x="790" y="355" text-anchor="end">3.9×</text>
 <text class="m" x="218" y="389" text-anchor="end">eth_getBalance</text>
 <text class="ph" x="218" y="404" text-anchor="end">after a new block</text>
-<rect class="b-go" x="230" y="380" width="433.1" height="9"><title>Go light service: 119 ms</title></rect>
+<rect class="b-go" x="230" y="380" width="433.1" height="9"><title>Go (27 Nov): 119 ms</title></rect>
 <text class="v" x="669.1" y="389">119 ms</text>
 <rect class="b-rust" x="230" y="394" width="346.1" height="9"><title>LitePulse: 35.8 ms</title></rect>
 <text class="v vr" x="582.1" y="403">35.8 ms</text>
 <text class="ratio" x="790" y="397" text-anchor="end">3.3×</text>
 <text class="m" x="218" y="431" text-anchor="end">eth_getStorageAt</text>
 <text class="ph" x="218" y="446" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="422" width="107.2" height="9"><title>Go light service: 1.32 ms</title></rect>
+<rect class="b-go" x="230" y="422" width="107.2" height="9"><title>Go (27 Nov): 1.32 ms</title></rect>
 <text class="v" x="343.2" y="431">1.32 ms</text>
 <rect class="b-rust" x="230" y="436" width="49.0" height="9"><title>LitePulse: 0.59 ms</title></rect>
 <text class="v vr" x="285.0" y="445">0.59 ms</text>
