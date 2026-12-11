@@ -1,6 +1,6 @@
 //! The per-user macOS installation has one root and one LaunchAgent.
-//! state.json is the commit record. current selects a complete generation;
-//! a pending generation may start only while its installer holds its lease.
+//! state.json is the commit record. The launcher enters through a complete
+//! generation, then the supervisor selects the verified or leased generation.
 
 mod platform;
 mod supervisor;
@@ -39,12 +39,14 @@ const LAUNCHER_SCRIPT: &str = include_str!("../../../../deploy/macos/launch-agen
 // argument on a separate line, so this argument has no newlines.
 const LAUNCH_GUARD: &str = r#"root=${1%/*}; [ "$(CDPATH= cd -P "$root" && pwd -P)" = "$root" ] && [ -f "$1" ] && [ ! -L "$1" ] && exec /bin/sh "$1""#;
 const RUN_LEASE: &str = ".supervisor.lock";
+const SERVING: &str = "serving.json";
 const BEACON_RECHECKPOINT: &str = ".beacon-recheckpoint";
 const LIGHTHOUSE_BUILD: &str = "Lighthouse-Pulse/v2.5.1-e671e9d";
 const NOT_INSTALLED: &str = "LitePulse has no LaunchAgent installation here";
 const LEGACY: &str = "This root uses an unreleased layout. Run `litepulse service uninstall --purge`     with the new binary to remove the earlier agents, programs and data, then install again.";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const LSOF: &str = "/usr/sbin/lsof";
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Match the incumbent execution peer's dial history between process starts.
 const THROTTLE_SECONDS: u64 = 35;
@@ -54,7 +56,7 @@ const RPC_GRACE: Duration = litepulse::runtime::SHUTDOWN_GRACE.saturating_mul(2)
 const BEACON_GRACE: Duration = Duration::from_secs(180);
 /// launchd.plist(5) expresses ExitTimeOut in whole seconds. Poll at that resolution.
 const UNLOAD_POLL: Duration = Duration::from_secs(1);
-/// Allow the longest child's stop, one in-flight Beacon HTTP operation, one
+/// Allow the longest child's stop, one in-flight serving observation, one
 /// observation of the stop flag and one observation of forced exit.
 const EXIT_SECONDS: u64 =
     BEACON_GRACE.as_secs() + BEACON_DEADLINE.as_secs() + 2 * UNLOAD_POLL.as_secs();
@@ -74,8 +76,8 @@ const MIB: u64 = 1 << 20;
 const BEACON_BUDGET_MAX_MIB: u64 = (DEFAULT_TOTAL_LIMIT - DEFAULT_EXECUTION_LIMIT) / (2 * MIB);
 const _: () = assert!(DEFAULT_BEACON_BUDGET_MIB <= BEACON_BUDGET_MAX_MIB);
 const BEACON_BUDGET_FLAG: &str = "--beacon-db-budget-mib";
-/// Lighthouse bn --logfile-max-size defaults to 200 MB. Use the same
-/// sampled threshold, in MiB, for each captured output stream.
+/// Lighthouse bn --logfile-max-size defaults to 200 MB. Keep the existing
+/// macOS segment size, expressed in MiB, for each captured output stream.
 const LOG_LIMIT: u64 = 200 * MIB;
 const LOG_NAMES: [&str; 3] = ["litepulse.log", "lighthouse.log", "supervisor.log"];
 
@@ -96,10 +98,10 @@ Install one user LaunchAgent on Apple Silicon in ~/Library/Application Support/L
 It starts Lighthouse and LitePulse at desktop login. Stop unloads the job for
 this session. A fresh install needs the pinned native lighthouse-pulse binary.
 RPC services bind to loopback. Transaction relay defaults to disabled.
-The Beacon database is kept across restarts and re-checkpointed on budget.
-Every install proves that its own listener answers /ready before activation
-commits. --wait also waits for a verified balance. Uninstall keeps data,
-settings and logs unless --purge is supplied.
+The Beacon database is kept across restarts and re-checkpointed on budget
+after activation. Every install proves that its own pair serves before
+committing. --wait starts a separate verified-balance wait after commit.
+Uninstall keeps data, settings and logs unless --purge is supplied.
 ";
 
 type ServiceResult<T> = Result<T, Box<dyn Error>>;
@@ -119,10 +121,12 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> ServiceResult<
             Native installs use the account home and one fixed root. Use Docker for another node."
             .into());
     }
-    let wait = if command == Some("status") {
-        status_wait(args)?
-    } else {
-        None
+    let wait = match command {
+        Some("status") => status_wait(args)?,
+        Some("install" | "logs") => None,
+        Some("start" | "stop" | "restart" | "uninstall") if args.is_empty() => None,
+        Some("uninstall") if args == ["--purge"] => None,
+        _ => return Err(HELP.into()),
     };
     let deadline = wait_deadline(wait)?;
     let instance = Instance::current(deadline.unwrap_or_else(control_deadline))?;
@@ -130,43 +134,20 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> ServiceResult<
         return instance.purge();
     }
 
-    let install = command == Some("install");
-    let preview = install && args.iter().any(|arg| arg == "--dry-run");
-    let lock = instance.lock(
-        install && !preview,
-        deadline.unwrap_or_else(control_deadline),
-    )?;
-    if lock.is_none() && !preview {
-        return Err(NOT_INSTALLED.into());
+    if command == Some("install") {
+        return instance.install_command(args);
     }
-    let state = if let Some(lock) = &lock {
-        match instance.root_kind()? {
-            RootKind::Current => (),
-            RootKind::Legacy => return Err(LEGACY.into()),
-            RootKind::Empty if install && !preview => instance.claim_root(lock)?,
-            RootKind::Empty if preview && platform::empty(lock)? => {
-                return instance.preview(args, &State::default());
-            }
-            _ => return Err(NOT_INSTALLED.into()),
-        }
-        instance.recover(deadline)?
-    } else {
-        State::default()
-    };
-
+    let lock = instance
+        .lock(false, deadline.unwrap_or_else(control_deadline))?
+        .ok_or(NOT_INSTALLED)?;
+    match instance.root_kind()? {
+        RootKind::Current => (),
+        RootKind::Legacy => return Err(LEGACY.into()),
+        RootKind::Empty => return Err(NOT_INSTALLED.into()),
+    }
     match command {
-        Some("install") if preview => instance.preview(args, &state),
-        Some("install") => {
-            let (saved, wait, until) = instance.install(args, &state)?;
-            drop(lock);
-            if wait.is_some() {
-                instance.status(&saved.record, wait, until)
-            } else {
-                Ok(0)
-            }
-        }
         Some("status") => {
-            let saved = instance.installed(&state)?;
+            let saved = instance.installed(&instance.state()?)?;
             drop(lock);
             println!(
                 "Configured transaction relay: {}",
@@ -174,15 +155,17 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> ServiceResult<
             );
             instance.status(&saved.record, wait, deadline)
         }
-        Some("start" | "stop" | "restart") if args.is_empty() => {
+        Some("start" | "stop" | "restart") => {
             let action = command.unwrap();
+            if action != "stop" {
+                instance.installed(&instance.state()?)?;
+            }
             let until = control_deadline();
             instance.check_domain(until)?;
             if action != "start" {
                 instance.unload(LABEL, until)?;
             }
             if action != "stop" {
-                instance.installed(&state)?;
                 instance.start(Instant::now() + STARTUP_WAIT, true)?;
             }
             Ok(0)
@@ -192,7 +175,7 @@ pub(super) fn dispatch(command: Option<&str>, args: &[String]) -> ServiceResult<
             drop(lock);
             Ok(tail.status()?.code().unwrap_or(1))
         }
-        Some("uninstall") if args.is_empty() => instance.uninstall(&state),
+        Some("uninstall") => instance.uninstall(&instance.state()?),
         _ => Err(HELP.into()),
     }
 }
@@ -204,6 +187,9 @@ fn control_deadline() -> Instant {
 fn wait_deadline(wait: Option<WaitLimit>) -> ServiceResult<Option<Instant>> {
     wait.and_then(|WaitLimit(limit)| limit)
         .map(|limit| {
+            if limit.is_zero() {
+                return Err("--wait needs a positive number of seconds".into());
+            }
             Instant::now()
                 .checked_add(limit)
                 .ok_or("--wait exceeds the system clock".into())
@@ -223,6 +209,16 @@ fn check_budget(mib: u64) -> ServiceResult<u64> {
             "{BEACON_BUDGET_FLAG} needs 1 to {BEACON_BUDGET_MAX_MIB} MiB to leave room              for the execution store and Beacon growth between samples"
         ).into())
     }
+}
+
+fn startup_wait(seconds: u64) -> ServiceResult<Duration> {
+    let wait = Duration::from_secs(seconds);
+    if wait.is_zero() || Instant::now().checked_add(wait).is_none() {
+        return Err(
+            format!("{STARTUP_WAIT_FLAG} needs a positive time this clock can reach").into(),
+        );
+    }
+    Ok(wait)
 }
 
 #[derive(Default)]
@@ -255,11 +251,7 @@ fn take_options(args: &[String]) -> ServiceResult<(Vec<String>, Options)> {
             if options.startup_wait.is_some() {
                 return Err(once().into());
             }
-            let wait = Duration::from_secs(value);
-            if value == 0 || Instant::now().checked_add(wait).is_none() {
-                return Err(format!("{flag} needs a positive time this clock can reach").into());
-            }
-            options.startup_wait = Some(wait);
+            options.startup_wait = Some(startup_wait(value)?);
         }
     }
     Ok((rest, options))
@@ -291,6 +283,7 @@ struct SavedRecord {
     record: Record,
     transaction_relay: bool,
     beacon_budget_mib: u64,
+    startup_wait: Duration,
 }
 
 impl SavedRecord {
@@ -307,6 +300,10 @@ impl SavedRecord {
             beacon_budget_mib: check_budget(
                 value["beaconDbBudgetMib"].as_u64().ok_or(INVALID_RECORD)?,
             )?,
+            startup_wait: match value.get("startupWaitSeconds") {
+                Some(seconds) => startup_wait(seconds.as_u64().ok_or(INVALID_RECORD)?)?,
+                None => STARTUP_WAIT,
+            },
         }))
     }
 
@@ -314,6 +311,7 @@ impl SavedRecord {
         let mut value = self.record.json();
         value["transactionRelay"] = json!(self.transaction_relay);
         value["beaconDbBudgetMib"] = json!(self.beacon_budget_mib);
+        value["startupWaitSeconds"] = json!(self.startup_wait.as_secs());
         value
     }
 }
@@ -421,6 +419,10 @@ impl Instance {
         self.data().join("jwt.hex")
     }
 
+    fn store(&self) -> PathBuf {
+        self.data().join("lighthouse")
+    }
+
     fn retained_record(&self) -> PathBuf {
         self.data().join(RECORD)
     }
@@ -473,8 +475,6 @@ impl Instance {
         lock_until(&dir, deadline)?;
         let named = directory(&self.root, self.uid)?.ok_or("LitePulse root was removed; retry")?;
         same_inode(&dir, &named)?;
-        // Refuse a redirected generations directory even for purge, before touching the job.
-        directory(&self.generations(), self.uid)?;
         Ok(Some(dir))
     }
 
@@ -493,8 +493,15 @@ impl Instance {
 
     fn claim_root(&self, root: &File) -> ServiceResult<()> {
         let marker = self.root.join(ROOT_MARKER);
+        self.check_unclaimed_root()?;
+        write_atomic(&marker, ROOT_ID.as_bytes())?;
+        root.sync_all()?;
+        Ok(())
+    }
+
+    fn check_unclaimed_root(&self) -> ServiceResult<()> {
         // An interrupted first marker write can leave only its reserved temporary file.
-        let temp = temporary(&marker)?;
+        let temp = temporary(&self.root.join(ROOT_MARKER))?;
         for entry in fs::read_dir(&self.root)? {
             if entry?.path() != temp || regular(&temp, self.uid, OFlags::RDONLY)?.is_none() {
                 return Err(
@@ -502,8 +509,6 @@ impl Instance {
                 );
             }
         }
-        write_atomic(&marker, ROOT_ID.as_bytes())?;
-        root.sync_all()?;
         Ok(())
     }
 
@@ -561,32 +566,26 @@ impl Instance {
         Ok(())
     }
 
-    /// Purge has its own recovery path. It abandons activation by withdrawing
-    /// the job and removing the tree even when the commit record is damaged.
-    fn recover(&self, deadline: Option<Instant>) -> ServiceResult<State> {
-        let mut state = self.state()?;
-        if let Some(pending) = &state.pending {
-            let stop = deadline.unwrap_or_else(control_deadline);
+    fn restore(&self, state: &State, previous_job: PreviousJob) -> ServiceResult<()> {
+        let stop = control_deadline();
+        if previous_job == PreviousJob::Absent {
             self.withdraw(&[LABEL])?;
-            if self.domain(stop)? {
-                self.unload(LABEL, stop)?;
-            }
-            let lease = self.lease(stop)?;
-            self.current_link(state.verified.as_deref())?;
-            if pending.previous_job != PreviousJob::Absent {
-                self.publish_plist()?;
-            }
-            drop(lease);
-            let start = deadline.unwrap_or_else(|| Instant::now() + STARTUP_WAIT);
-            if pending.previous_job == PreviousJob::Loaded && self.domain(start)? {
-                self.start(start, true)?;
-            }
-            state.pending = None;
-            self.save_state(&state)?;
-        } else {
-            self.current_link(state.verified.as_deref())?;
         }
-        Ok(state)
+        if self.domain(stop)? {
+            self.unload(LABEL, stop)?;
+        }
+        let lease = self.lease(stop)?;
+        self.current_link(state.verified.as_deref())?;
+        self.save_state(state)?;
+        if previous_job != PreviousJob::Absent {
+            self.publish_plist()?;
+        }
+        drop(lease);
+        let start = Instant::now() + STARTUP_WAIT;
+        if previous_job == PreviousJob::Loaded && self.domain(start)? {
+            self.start(start, true)?;
+        }
+        Ok(())
     }
 
     fn lease(&self, deadline: Instant) -> ServiceResult<File> {
@@ -603,6 +602,7 @@ impl Instance {
         let Some(_) = directory(&self.generations(), self.uid)? else {
             return Ok(());
         };
+        platform::open_dir(&self.root)?.sync_all()?;
         for entry in fs::read_dir(self.generations())? {
             let entry = entry?;
             let name = entry.file_name();
@@ -615,7 +615,7 @@ impl Instance {
             }
             let path = entry.path();
             if let Some(dir) = directory(&path, self.uid)? {
-                platform::remove_tree(&path, &dir, false)?;
+                platform::remove_tree(&path, &dir)?;
             }
         }
         Ok(())
@@ -634,7 +634,7 @@ impl Instance {
         self.generation_record(name)
     }
 
-    fn plan(&self, args: &[String], state: &State) -> ServiceResult<(Plan, SavedRecord, Duration)> {
+    fn plan(&self, args: &[String], state: &State) -> ServiceResult<(Plan, SavedRecord)> {
         let (args, options) = take_options(args)?;
         let (layout, previous) = match state.verified.as_deref() {
             Some(name) => (
@@ -652,26 +652,31 @@ impl Instance {
         let budget = previous
             .as_ref()
             .map_or(DEFAULT_BEACON_BUDGET_MIB, |saved| saved.beacon_budget_mib);
+        let wait = previous
+            .as_ref()
+            .map_or(STARTUP_WAIT, |saved| saved.startup_wait);
         let plan = plan_with_record(
             &layout,
             &args,
             previous.map(|saved| saved.record),
             Some(relay),
         )?;
+        // Validate the balance wait before a root is claimed or any job changes.
+        wait_deadline(plan.wait)?;
         let saved = SavedRecord {
             record: plan.record.clone(),
             transaction_relay: plan.transaction_relay.unwrap_or(false),
             beacon_budget_mib: options.beacon_budget_mib.unwrap_or(budget),
+            startup_wait: options.startup_wait.unwrap_or(wait),
         };
-        Ok((plan, saved, options.startup_wait.unwrap_or(STARTUP_WAIT)))
+        Ok((plan, saved))
     }
 
-    fn preview(&self, args: &[String], state: &State) -> ServiceResult<i32> {
-        let (_, saved, _) = self.plan(args, state)?;
+    fn preview(&self, saved: &SavedRecord) -> ServiceResult<i32> {
         println!("# {}\n{}", self.plist_path(LABEL).display(), self.plist()?);
         println!("# Generation settings\n{:#}", saved.json());
         let layout = self.layout(&self.generations().join("preview"));
-        let rpc = supervisor::rpc_command(&layout, &saved);
+        let rpc = supervisor::rpc_command(&layout, saved);
         let arguments = std::iter::once(rpc.get_program())
             .chain(rpc.get_args())
             .map(|arg| arg.to_str().ok_or("Invalid RPC argument"))
@@ -680,12 +685,62 @@ impl Instance {
         Ok(0)
     }
 
-    fn install(
-        &self,
-        args: &[String],
-        state: &State,
-    ) -> ServiceResult<(SavedRecord, Option<WaitLimit>, Option<Instant>)> {
-        let (plan, saved, wait) = self.plan(args, state)?;
+    fn install_state(&self, root: Option<&File>) -> ServiceResult<State> {
+        match self.root_kind()? {
+            RootKind::Current
+                if self
+                    .root
+                    .join(platform::PURGE_DIR)
+                    .symlink_metadata()
+                    .is_ok() =>
+            {
+                Err("A purge was interrupted; finish it with service uninstall --purge".into())
+            }
+            RootKind::Current => self.state(),
+            RootKind::Legacy => Err(LEGACY.into()),
+            RootKind::Empty => {
+                if root.is_some() {
+                    self.check_unclaimed_root()?;
+                }
+                Ok(State::default())
+            }
+        }
+    }
+
+    fn install_command(&self, args: &[String]) -> ServiceResult<i32> {
+        let deadline = control_deadline();
+        let root = self.lock(false, deadline)?;
+        let mut state = self.install_state(root.as_ref())?;
+        let (mut plan, mut saved) = self.plan(args, &state)?;
+        if plan.dry_run {
+            return self.preview(&saved);
+        }
+        let root = if let Some(root) = root {
+            root
+        } else {
+            let root = self.lock(true, deadline)?.ok_or(NOT_INSTALLED)?;
+            state = self.install_state(Some(&root))?;
+            (plan, saved) = self.plan(args, &state)?;
+            root
+        };
+        if self.root_kind()? == RootKind::Empty {
+            self.claim_root(&root)?;
+        }
+        if let Some(pending) = state.pending.take() {
+            self.restore(&state, pending.previous_job)?;
+        }
+        self.install(&plan, &saved, &state)?;
+        let until = wait_deadline(plan.wait)?;
+        drop(root);
+        if plan.wait.is_some() {
+            self.status(&saved.record, plan.wait, until)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn install(&self, plan: &Plan, saved: &SavedRecord, state: &State) -> ServiceResult<()> {
+        let wait = saved.startup_wait;
         let prepare = Instant::now()
             .checked_add(wait)
             .ok_or("Startup wait exceeds the system clock")?;
@@ -719,14 +774,21 @@ impl Instance {
         let lighthouse = std::path::absolute(&plan.lighthouse)?;
         validate_arm64(&executable)?;
         validate_arm64(&lighthouse)?;
+        run_until(
+            Command::new("/usr/bin/perl").args(["-MIO::Socket::INET", "-e", "1"]),
+            prepare,
+        )?;
+        if state.verified.is_some() {
+            self.current_link(state.verified.as_deref())?;
+        }
         self.prune(state)?;
         self.prepare_root()?;
         let name = new_generation();
         let generation = self.generation(&name)?;
-        self.stage(&generation, &executable, &lighthouse, &saved, prepare)?;
+        self.stage(&generation, &executable, &lighthouse, saved, prepare)?;
         let gate = directory(&generation, self.uid)?.ok_or("The staged generation disappeared")?;
         lock_until(&gate, prepare)?;
-        let until = wait_deadline(plan.wait)?;
+        remaining(prepare)?;
         let pending = State {
             verified: state.verified.clone(),
             pending: Some(Pending {
@@ -734,44 +796,49 @@ impl Instance {
                 previous_job,
             }),
         };
-        self.save_state(&pending)?;
-
+        let committed = State {
+            verified: Some(name.clone()),
+            pending: None,
+        };
         let result = (|| {
-            // Withdraw eligibility at login before stopping the previous job.
-            self.withdraw(&[LABEL])?;
             let stop = control_deadline();
-            let stop = until.map_or(stop, |until| until.min(stop));
+            // Keep the login entry point published. Publish pending only once
+            // the old supervisor can no longer start store maintenance.
             self.unload(LABEL, stop)?;
             let lease = self.lease(stop)?;
             check_ports(&saved.record)?;
+            self.save_state(&pending)?;
             self.current_link(Some(&name))?;
             self.publish_plist()?;
             drop(lease);
             let deadline = Instant::now()
                 .checked_add(wait)
                 .ok_or("Startup wait exceeds the system clock")?;
-            let deadline = until.map_or(deadline, |until| until.min(deadline));
-            self.start(deadline, false)?;
+            self.start(deadline, true)?;
+            // Flush the replacement before the live-pair sample. Promotion
+            // then needs only the rename and its directory sync.
+            let commit = platform::prepare_atomic(
+                &self.root.join(STATE),
+                &serde_json::to_vec_pretty(&committed)?,
+            )?;
             self.verify_started(&saved.record, &generation, deadline)?;
             remaining(deadline)?;
-            Ok::<_, Box<dyn Error>>(())
+            Ok::<_, Box<dyn Error>>(commit)
         })();
-        if let Err(error) = result {
-            drop(gate);
-            self.recover(None)
-                .map_err(|restore| format!("{error}; rollback remains pending: {restore}"))?;
-            return Err(error);
-        }
-
-        let committed = State {
-            verified: Some(name),
-            pending: None,
+        let commit = match result {
+            Ok(commit) => commit,
+            Err(error) => {
+                drop(gate);
+                self.restore(state, previous_job)
+                    .map_err(|restore| format!("{error}; rollback remains pending: {restore}"))?;
+                return Err(error);
+            }
         };
-        // A sync error after rename can leave the new record visible. Keep both
-        // complete generations in that case and let the next command recover.
-        self.save_state(&committed)?;
+        // Recovery follows the durable record. Keep both programs through this
+        // decision, including a crash between observation and publication. The
+        // next install prunes from a stable record after restoring its link.
+        commit.publish()?;
         drop(gate);
-        self.prune(&committed)?;
         remove_file(&self.retained_record())?;
         println!("Loaded the LitePulse LaunchAgent. It starts at desktop login.");
         println!(
@@ -780,16 +847,17 @@ impl Instance {
             relay_status(saved.transaction_relay),
             shell_quote(&checked_path(&self.root.join("bin/litepulse"))?),
         );
-        Ok((saved, plan.wait, until))
+        Ok(())
     }
 
     fn prepare_root(&self) -> ServiceResult<()> {
+        platform::store_directory(&self.root, &self.store(), self.uid)?;
         for dir in [
             self.data(),
             self.log_directory(),
             self.generations(),
             self.data().join("litepulse"),
-            self.data().join("lighthouse"),
+            self.store(),
         ] {
             ensure_directory(&dir, self.uid)?;
         }
@@ -808,8 +876,8 @@ impl Instance {
             }
         }
         if let Some(secret) = regular(&self.secret(), self.uid, OFlags::RDONLY)? {
-            if secret.metadata()?.mode() & 0o077 != 0 {
-                return Err("The Engine JWT file must be private".into());
+            if secret.metadata()?.mode() & 0o777 != 0o600 {
+                return Err("The Engine JWT file must have mode 0600".into());
             }
             JwtSecret::read(self.secret()).map_err(|error| format!("Engine JWT: {error}"))?;
         } else {
@@ -823,8 +891,6 @@ impl Instance {
         if read_text(&path, self.uid)?.as_deref() != Some(LAUNCHER_SCRIPT) {
             write_atomic(&path, LAUNCHER_SCRIPT.as_bytes())?;
         }
-        platform::open_dir(&self.log_directory())?.sync_all()?;
-        platform::open_dir(&self.root)?.sync_all()?;
         Ok(())
     }
 
@@ -851,6 +917,10 @@ impl Instance {
             platform::open_dir(dest.parent().unwrap())?.sync_all()?;
         }
         check_lighthouse(&layout.lighthouse(), deadline)?;
+        write_atomic(
+            &layout.launcher(),
+            supervisor::beacon_launcher()?.as_bytes(),
+        )?;
         write_atomic(
             &partial.join(RECORD),
             format!("{:#}\n", saved.json()).as_bytes(),
@@ -942,9 +1012,11 @@ impl Instance {
     }
 
     fn domain(&self, deadline: Instant) -> ServiceResult<bool> {
-        let output = output_until(
+        let output = platform::capture(
             Command::new(LAUNCHCTL).args(["print", &self.domain]),
             deadline,
+            platform::INSPECTION_BYTES,
+            false,
         )?;
         if output.status.success() {
             Ok(true)
@@ -1075,24 +1147,23 @@ impl Instance {
         deadline: Instant,
     ) -> ServiceResult<()> {
         let layout = self.layout(generation);
-        let beacon = (Ipv4Addr::LOCALHOST, record.beacon_port).into();
-        let engine = (Ipv4Addr::LOCALHOST, record.engine_port).into();
+        let acknowledged = generation.join(SERVING);
         loop {
             remaining(deadline)?;
             let job = self
                 .job(LABEL, deadline)?
                 .ok_or("launchd unloaded the candidate during startup")?;
-            if let Some(parent) = job.pid.filter(|_| job.running)
-                && executable_is(parent, &layout.executable)
-                && let Some(rpc) = listener(record.listen, parent, &layout.executable, deadline)?
-                && listener(engine, parent, &layout.executable, deadline)? == Some(rpc)
-                && listener(beacon, parent, &layout.lighthouse(), deadline)?.is_some()
-                && readiness_until(record.listen, deadline.min(Instant::now() + RPC_DEADLINE))
-                    .is_ok()
-                && listener(record.listen, parent, &layout.executable, deadline)? == Some(rpc)
+            if job.running
+                && let Some(text) = read_text(&acknowledged, self.uid)?
+                && let Ok(pair) = serde_json::from_str::<ServingPair>(&text)
+                && job.pid == Some(pair.supervisor)
+                && executable_is(pair.supervisor, &layout.executable, deadline)?
+                && parent_pid(pair.launcher, deadline)? == Some(pair.supervisor)
+                && ServingPair::observe(record, &layout, pair.supervisor, pair.launcher, deadline)?
+                    == Some(pair)
                 && self
                     .job(LABEL, deadline)?
-                    .is_some_and(|job| job.running && job.pid == Some(parent))
+                    .is_some_and(|job| job.running && job.pid == Some(pair.supervisor))
             {
                 remaining(deadline)?;
                 return Ok(());
@@ -1230,6 +1301,14 @@ impl Instance {
             return Ok(0);
         }
         let root = lock.ok_or(NOT_INSTALLED)?;
+        // Preserve the refusal of a redirected generations directory before withdrawal.
+        directory(&self.generations(), self.uid)?;
+        platform::store_directory(&self.root, &self.store(), self.uid)?;
+        platform::store_directory(
+            &self.root,
+            &self.root.join(platform::PURGE_DIR).join("data/lighthouse"),
+            self.uid,
+        )?;
         // This is also recovery of an interrupted install or purge. No service
         // record, generation link, JWT or data file is needed to identify jobs.
         self.withdraw(&labels)?;
@@ -1239,7 +1318,7 @@ impl Instance {
             }
         }
         let _lease = self.cleanup_lease(deadline)?;
-        platform::remove_tree(&self.root, &root, true)?;
+        platform::purge_tree(&self.root, &root, self.uid)?;
         println!(
             "Removed LitePulse LaunchAgents and {}.",
             self.root.display()
@@ -1266,7 +1345,7 @@ impl Instance {
 {args}  </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PATH</key><string>{SYSTEM_PATH}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -1350,7 +1429,13 @@ fn validate_arm64(path: &Path) -> ServiceResult<()> {
 }
 
 fn check_lighthouse(path: &Path, deadline: Instant) -> ServiceResult<()> {
-    let output = output_until(Command::new(path).arg("--version"), deadline)?;
+    // The pinned version is a short line. Allow one service I/O buffer on each stream.
+    let output = platform::capture(
+        Command::new(path).arg("--version"),
+        deadline,
+        SERVICE_IO_BUFFER,
+        true,
+    )?;
     if !output.status.success()
         || !String::from_utf8_lossy(&output.stdout)
             .split_ascii_whitespace()
@@ -1447,6 +1532,42 @@ fn lsof_address(address: SocketAddr) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ServingPair {
+    supervisor: u32,
+    launcher: u32,
+    beacon: u32,
+    rpc: u32,
+}
+
+impl ServingPair {
+    fn observe(
+        record: &Record,
+        layout: &Layout,
+        supervisor: u32,
+        launcher: u32,
+        deadline: Instant,
+    ) -> ServiceResult<Option<Self>> {
+        let engine = (Ipv4Addr::LOCALHOST, record.engine_port).into();
+        let beacon = (Ipv4Addr::LOCALHOST, record.beacon_port).into();
+        let Some(rpc) = listener(record.listen, supervisor, &layout.executable, deadline)? else {
+            return Ok(None);
+        };
+        if listener(engine, supervisor, &layout.executable, deadline)? != Some(rpc) {
+            return Ok(None);
+        }
+        Ok(
+            listener(beacon, launcher, &layout.lighthouse(), deadline)?.map(|beacon| Self {
+                supervisor,
+                launcher,
+                beacon,
+                rpc,
+            }),
+        )
+    }
+}
+
 fn listener(
     address: SocketAddr,
     parent: u32,
@@ -1475,35 +1596,47 @@ fn listener(
     let Some(Ok(pid)) = pids.next() else {
         return Ok(None);
     };
-    if pid == 0 || pids.any(|other| other.ok() != Some(pid)) || !executable_is(pid, executable) {
+    if pid == 0
+        || pids.any(|other| other.ok() != Some(pid))
+        || !executable_is(pid, executable, deadline)?
+    {
         return Ok(None);
     }
+    Ok((parent_pid(pid, deadline)? == Some(parent)).then_some(pid))
+}
+
+fn parent_pid(pid: u32, deadline: Instant) -> ServiceResult<Option<u32>> {
     let output = output_until(
         Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]),
         deadline,
     )?;
-    let actual_parent = String::from_utf8_lossy(&output.stdout).trim().parse().ok();
-    Ok((output.status.success() && actual_parent == Some(parent)).then_some(pid))
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+        .flatten())
 }
 
 #[cfg(target_os = "macos")]
-fn executable_is(pid: u32, expected: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // libproc fills at most the supplied number of bytes, including a NUL.
-    let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    length > 0
-        && std::ffi::CStr::from_bytes_until_nul(&path)
-            .is_ok_and(|path| OsStrExt::as_bytes(expected.as_os_str()) == path.to_bytes())
+fn executable_is(pid: u32, expected: &Path, deadline: Instant) -> ServiceResult<bool> {
+    let pid = pid.to_string();
+    // Intersect PID, text mappings and this exact staged file. Only the PID
+    // field needs parsing, even when the account path contains spaces.
+    let output = output_until(
+        Command::new(LSOF)
+            .args(["-a", "-p", &pid, "-d", "txt", "-Fp"])
+            .arg(expected),
+        deadline,
+    )?;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.strip_prefix('p') == Some(pid.as_str())))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn executable_is(pid: u32, expected: &Path) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path == expected)
+fn executable_is(pid: u32, expected: &Path, _deadline: Instant) -> ServiceResult<bool> {
+    Ok(fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path == expected))
 }
 
 #[cfg(test)]
@@ -1577,11 +1710,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_linked_root_components_and_generations() {
+    fn refuses_a_linked_root_and_keeps_the_controller_lock_independent_of_programs() {
         let test = Sandbox::new("root");
         let service = &test.service;
         symlink(&test.home, service.generations()).unwrap();
-        assert!(service.lock(false, control_deadline()).is_err());
+        assert!(service.lock(false, control_deadline()).unwrap().is_some());
+        assert!(service.prune(&State::default()).is_err());
         fs::remove_file(service.generations()).unwrap();
         let saved = test.home.join("saved");
         fs::rename(&service.root, &saved).unwrap();
@@ -1614,17 +1748,98 @@ mod tests {
                 .root_kind()
                 .is_ok_and(|kind| kind == RootKind::Current)
         );
-        assert!(platform::remove_tree(&service.root, &dir, true).is_err());
+        assert!(platform::purge_tree(&service.root, &dir, service.uid).is_err());
         assert!(nested.join(ROOT_MARKER).exists());
         assert!(service.root.join(ROOT_MARKER).exists());
         fs::remove_dir_all(nested).unwrap();
         let beacon = service.root.join("beacon");
         fs::create_dir(&beacon).unwrap();
         symlink(&sentinel, beacon.join("restored-file")).unwrap();
-        assert!(platform::check_recheckpoint(&beacon, service.uid).is_err());
-        platform::remove_tree(&service.root, &dir, true).unwrap();
+        assert!(platform::check_recheckpoint(&service.root, &beacon, service.uid).is_err());
+        let staged = service.root.join(platform::PURGE_DIR);
+        ensure_directory(&staged, service.uid).unwrap();
+        fs::rename(service.root.join(STATE), staged.join(STATE)).unwrap();
+        platform::purge_tree(&service.root, &dir, service.uid).unwrap();
         assert_eq!(fs::read(sentinel).unwrap(), b"outside");
         assert!(service.lock(false, control_deadline()).unwrap().is_none());
+    }
+
+    #[test]
+    fn store_walk_rejects_links_to_its_components() {
+        let test = Sandbox::new("store");
+        let service = &test.service;
+        let outside = test.home.join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, service.data()).unwrap();
+        assert!(platform::store_directory(&service.root, &service.store(), service.uid).is_err());
+        fs::remove_file(service.data()).unwrap();
+        ensure_directory(&service.data(), service.uid).unwrap();
+        symlink(&outside, service.store()).unwrap();
+        assert!(
+            platform::check_recheckpoint(&service.root, &service.store(), service.uid).is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn store_walk_rejects_a_mount_at_any_component() {
+        for path in ["/proc", "/proc/sys"] {
+            assert!(platform::store_directory(Path::new("/"), Path::new(path), 0).is_err());
+        }
+    }
+
+    #[test]
+    fn preview_preserves_a_pending_trial_and_rejects_a_zero_wait() {
+        let test = Sandbox::new("preview");
+        let service = &test.service;
+        ensure_directory(&service.units, service.uid).unwrap();
+        ensure_directory(&service.generations(), service.uid).unwrap();
+        let pending = "1-2";
+        ensure_directory(&service.generation(pending).unwrap(), service.uid).unwrap();
+        service
+            .save_state(&State {
+                verified: None,
+                pending: Some(Pending {
+                    generation: pending.into(),
+                    previous_job: PreviousJob::Absent,
+                }),
+            })
+            .unwrap();
+        service.current_link(Some(pending)).unwrap();
+        service.publish_plist().unwrap();
+        let original = fs::read(service.root.join(STATE)).unwrap();
+        let mut args = ["--lighthouse", "/missing", "--dry-run"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(service.install_command(&args).unwrap(), 0);
+        args.extend(["--wait".into(), "0".into()]);
+        assert!(
+            service
+                .install_command(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("positive")
+        );
+        assert_eq!(fs::read(service.root.join(STATE)).unwrap(), original);
+        assert_eq!(
+            fs::read_link(service.root.join(CURRENT)).unwrap(),
+            Path::new(GENERATIONS).join(pending)
+        );
+        assert!(service.owned_plist(LABEL).unwrap());
+    }
+
+    #[test]
+    fn subprocess_capture_refuses_flooding_either_pipe() {
+        for line in ["printf 12345", "printf 12345 >&2"] {
+            let result = platform::capture(
+                Command::new("/bin/sh").args(["-c", line]),
+                control_deadline(),
+                // The fixture emits one byte more than its declared cap.
+                4,
+                true,
+            );
+            assert!(result.unwrap_err().to_string().contains("output exceeded"));
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import subprocess
 import sysconfig
 import tarfile
@@ -29,6 +30,8 @@ CHECKS = ("C3", "C4", "C5", "C6", "C7", "C8", "C9")
 # bench/NODE-TEST-0.2.0.md at PR_HEAD, Step 3: "Repeat step 3 one more time with a new N, at least
 # 10 minutes later."
 ROUND_SPACING_SECONDS = 10 * 60
+# bench/NODE-TEST-0.2.0.md at PR_HEAD, reference comparison fixture counts.
+ROUND_SAMPLES = {"senders": 10, "recipients": 10, "contracts": 5, "transactions": 5}
 # Every C7 request of the pinned driver's plan(). A round passes C7 only when each one answered;
 # a block without transactions leaves the two transaction lookups unasked.
 C7_METHODS = frozenset({
@@ -55,6 +58,9 @@ C7_SHAPE_OMISSIONS = {
 LAUNCHCTL = "/bin/launchctl"
 LSOF = "/usr/sbin/lsof"
 LABEL = "io.github.thedarklightx.litepulse"
+# Default Engine and Beacon REST ports in crates/litepulse/src/service.rs, Record::default.
+ENGINE_PORT = 8551
+BEACON_PORT = 5052
 # Darwin's libproc contract, bsd/sys/proc_info.h and bsd/sys/sysctl.h.
 PROC_PIDPATHINFO_MAXSIZE = 4096
 CTL_KERN = 1
@@ -62,6 +68,21 @@ KERN_ARGMAX = 8
 KERN_PROCARGS2 = 49
 DISABLE_RELAY = "--no-transaction-relay"
 ENABLE_RELAY = "--enable-transaction-relay"
+
+
+class DeadlineExpired(Exception):
+    """The runner's qualification window ended. Cleanup can now run."""
+
+
+def seconds_left(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise DeadlineExpired
+    return left
+
+
+def expire(_signal, _frame):
+    raise DeadlineExpired
 
 
 def read_rows(path):
@@ -242,6 +263,67 @@ def c9_relay(before, after, url):
     return True, why_second
 
 
+def exact_listener(text, port):
+    """Return the unique PID only if all listeners on the port bind to 127.0.0.1."""
+    addresses = [line[1:] for line in text.splitlines() if line.startswith("n")]
+    return listener_pid(text) if addresses and set(addresses) == {f"127.0.0.1:{port}"} else None
+
+
+def stack_evidence(ports, destination, deadline):
+    """Verify all three loopback sockets, including the launcher between Beacon and the job."""
+    commands = []
+    target = f"gui/{os.geteuid()}/{LABEL}"
+
+    def run(*args):
+        command = subprocess.run(args, capture_output=True, text=True, timeout=seconds_left(deadline))
+        commands.append({"args": args, "status": command.returncode, "output": command.stdout})
+        return command.stdout if command.returncode == 0 else ""
+
+    def sockets():
+        return [exact_listener(run(LSOF, "-nP", "-i", f"TCP:{p}", "-sTCP:LISTEN", "-Fpn"), p)
+                for p in ports]
+
+    def parent(pid):
+        value = run("/bin/ps", "-o", "ppid=", "-p", str(pid)).strip()
+        return int(value) if value.isdecimal() and int(value) else None
+
+    identities = None
+    try:
+        rpc, engine, lighthouse = sockets()
+        if not rpc or rpc != engine or not lighthouse or lighthouse == rpc:
+            raise ValueError("expected three loopback listeners belonging to LitePulse and Lighthouse")
+        job = parse_job(run(LAUNCHCTL, "print", target))
+        rpc_exe, rpc_argv = process_identity(rpc)
+        supervisor = parent(rpc)
+        relay, reason = relay_disabled({"pid": rpc, "parent": supervisor, "job": job,
+                                       "executable": rpc_exe, "arguments": rpc_argv},
+                                      f"http://127.0.0.1:{ports[0]}")
+        if relay is not True:
+            raise ValueError(reason)
+        generation = Path(rpc_exe).parent.parent
+        beacon_exe, _ = process_identity(lighthouse)
+        launcher = parent(lighthouse)
+        if (not launcher or parent(launcher) != supervisor
+                or beacon_exe != str(generation / "lib/lighthouse")
+                or process_identity(supervisor)[0] != rpc_exe):
+            raise ValueError("the supervisor and Lighthouse do not run the serving generation")
+        launcher_exe, launcher_argv = process_identity(launcher)
+        if (not launcher_exe or Path(launcher_exe).parent != Path("/bin")
+                or not launcher_argv or launcher_argv[1:] != [str(generation / "lib/lighthouse-run.sh")]):
+            raise ValueError("Lighthouse is not a child of the serving generation's launcher")
+        if sockets() != [rpc, engine, lighthouse] or parse_job(run(LAUNCHCTL, "print", target)) != job:
+            raise ValueError("the listener or supervisor changed during the snapshot")
+        identities = {"supervisor": supervisor, "rpc": rpc, "lighthouse": lighthouse, "generation": str(generation)}
+        return identities
+    finally:
+        destination.write_text(json.dumps({"identities": identities, "commands": commands}, indent=2) + "\n")
+
+
+def different_stack(previous, current):
+    return (previous and current and previous["generation"] == current["generation"]
+            and all(previous[role] != current[role] for role in ("supervisor", "rpc", "lighthouse")))
+
+
 def refused_as_expected(reply):
     error = (reply or {}).get("error")
     return ("result" not in reply and isinstance(error, dict)
@@ -351,6 +433,41 @@ def c7_problem(tool, row, pin):
     return None
 
 
+def full_block_problem(probes, pin, local):
+    """Check the exact LitePulse response the driver uses to select fixtures."""
+    if not pin or pin.get("transactions") is None:
+        return "BLOCKED", "no ordered transaction roster from the block selection"
+    if len(probes) != 1:
+        return "BLOCKED", "expected one full-block planning probe"
+    probe = probes[0]
+    if probe["url"] != local or probe["params"] != [pin["hash"], True]:
+        return "FAIL", "full-block probe does not request the selected hash"
+    reply = probe["reply"] or {}
+    if "result" not in reply:
+        return "BLOCKED", "the full-block probe gave no result"
+    block = reply["result"]
+    if not isinstance(block, dict) or any(block.get(key) != pin[key] for key in ("hash", "number", "stateRoot")):
+        return "FAIL", "full-block reply does not name the selected hash, height and state root"
+    transactions = block.get("transactions")
+    if not isinstance(transactions, list) or len(transactions) != len(pin["transactions"]) or not all(
+        tx_matches(tx, pin, "hash", index=index)
+        and isinstance(tx.get("from"), str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", tx["from"])
+        and (tx.get("to") is None or isinstance(tx["to"], str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", tx["to"]))
+        for index, tx in enumerate(transactions)
+    ):
+        return "FAIL", "full-block reply does not supply the selected transactions in order"
+    return None
+
+
+def complete_transaction_samples(items, sampled):
+    methods = defaultdict(set)
+    lookups = {"eth_getTransactionByHash", "eth_getTransactionReceipt"}
+    for row in items:
+        if row["method"] in lookups:
+            methods[row["params"][0]].add(row["method"])
+    return bool(sampled) and methods == {tx: lookups for tx in sampled}
+
+
 def omitted(mine, other, where):
     """Paths of keys the reference's reply has and LitePulse's lacks, at any depth."""
     if isinstance(mine, dict) and isinstance(other, dict):
@@ -398,8 +515,9 @@ def grade(tool, rows, relay=None, pin=None):
             if any(verdict == "FAIL" for verdict, _ in problems):
                 grades[check] = "FAIL"
                 continue
-            complete = (pin is not None and pin["transactions"] is not None and not problems
+            complete = (pin is not None and pin.get("sampled") is not None and not problems
                         and {row["method"] for row in items} == C7_METHODS
+                        and complete_transaction_samples(items, pin["sampled"])
                         and all(row["verdict"] == "same" for row in items))
         else:
             complete = bool(items) and all(
@@ -414,7 +532,7 @@ def grade(tool, rows, relay=None, pin=None):
     return grades
 
 
-def restart_balances(tool, previous, destination):
+def restart_balances(tool, previous, destination, same_stack=None):
     addresses = {
         row["params"][0]: row["params"][1]["blockHash"] for row in read_rows(previous)
         if row["check"] == "C4" and row["method"] == "eth_getBalance"
@@ -469,6 +587,9 @@ def restart_balances(tool, previous, destination):
         grade = "FAIL"
     else:
         grade = "FAIL" if "different" in grades else "BLOCKED" if "unavailable" in grades else "PASS"
+    if grade == "PASS" and same_stack is not None and not same_stack():
+        print("C11 FAIL: the serving pair changed during the balance recheck")
+        return 1
     print(f"C11 {grade}: balance recheck at {number} ({block_hash})")
     return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[grade]
 
@@ -516,11 +637,11 @@ def canonical_blocks(tool, number):
     ]
 
 
-def round_with_receipt(tool, params, directory, evidence=None):
+def round_with_receipt(tool, params, directory, evidence=None, deadline=None):
     """Save the exact before and after block replies used by the pinned referee. `evidence(when)`
     reads the RPC process immediately before and after the C9 request; its results are returned."""
     original_call, original_shared_block = tool.call, tool.shared_block
-    before, after = [], []
+    before, after, full_blocks = [], [], []
     selected = None
     invalid_checked_at = None
     c9 = {}
@@ -533,11 +654,23 @@ def round_with_receipt(tool, params, directory, evidence=None):
             c9["before"] = evidence("before")
         began = time.time()
         reply = problem = None
+        full = None
+        if url == tool.LITEPULSE and method == "eth_getBlockByHash" and arguments[1:] == [True]:
+            full = {"url": url, "params": arguments, "reply": None, "error": None}
+            full_blocks.append(full)
         try:
             reply = original_call(url, method, arguments, *args, **kwargs)
+            if full is not None:
+                full["reply"] = reply
+                if full_block_problem(full_blocks, selected, tool.LITEPULSE):
+                    # Keep the actual reply in the receipt. An invalid planning result
+                    # stops the pinned driver before it can select incomplete fixtures.
+                    return {"result": None}
             return reply
         except tool.NoReply as error:
             problem = str(error)
+            if full is not None:
+                full["error"] = problem
             raise
         finally:
             finished = time.time()
@@ -557,6 +690,14 @@ def round_with_receipt(tool, params, directory, evidence=None):
         nonlocal selected
         number, block_hash, problem = original_shared_block(reference)
         selected = {"number": number, "hash": block_hash, "problem": problem, "chosen_at": time.time()}
+        chosen = [probe for probe in before if probe["params"] == [number, False]]
+        if state_root_proof(chosen, [tool.LITEPULSE, reference], number, block_hash) == "PASS":
+            blocks = [probe["reply"]["result"] for probe in chosen]
+            roster = blocks[0].get("transactions")
+            if (isinstance(roster, list) and all(map(hash32, roster)) and len(set(roster)) == len(roster)
+                    and roster == blocks[1].get("transactions")):
+                selected.update(stateRoot=blocks[0]["stateRoot"], transactions=roster,
+                                sampled=roster[:params.transactions])
         return number, block_hash, problem
 
     tool.call, tool.shared_block = call, shared_block
@@ -564,6 +705,8 @@ def round_with_receipt(tool, params, directory, evidence=None):
         result, canonical = tool.one_round(params, directory)
     finally:
         tool.call, tool.shared_block = original_call, original_shared_block
+        if deadline is not None:
+            seconds_left(deadline)
         pin = [selected["number"], False] if selected and selected["number"] else None
         chosen_before = [probe for probe in before if pin is not None and probe["params"] == pin]
         chosen_after = [probe for probe in after if pin is not None and probe["params"] == pin]
@@ -571,13 +714,6 @@ def round_with_receipt(tool, params, directory, evidence=None):
         block_hash = selected["hash"] if selected else None
         number = selected["number"] if selected else None
         selection = state_root_proof(chosen_before, expected, number, block_hash)
-        if selection == "PASS":
-            blocks = [probe["reply"]["result"] for probe in chosen_before]
-            roster = blocks[0].get("transactions")
-            selected["stateRoot"] = blocks[0]["stateRoot"]
-            selected["transactions"] = (roster if isinstance(roster, list) and all(map(hash32, roster))
-                                        and len(set(roster)) == len(roster) and roster == blocks[1].get("transactions")
-                                        else None)
         if selected and selected["problem"]:
             # The driver stopped at a block whose hash matched and whose state roots differed:
             # grade the replies it decided from, never a later query of the same block.
@@ -590,7 +726,7 @@ def round_with_receipt(tool, params, directory, evidence=None):
             proof = "BLOCKED"
         receipt = {"started_at": started, "finished_at": time.time(), "pin": selected,
                    "invalid_checked_at": invalid_checked_at, "before": chosen_before,
-                   "after": chosen_after, "proof": proof}
+                   "full_blocks": full_blocks, "after": chosen_after, "proof": proof}
         with (directory / f"{params.round}.canonical.json").open("x") as output:
             json.dump(receipt, output, indent=2)
             output.write("\n")
@@ -682,7 +818,7 @@ def finished_round(out, round_name):
         return None
 
 
-def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False):
+def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False, deadline=None):
     receipt = out / f"{round_name}.jsonl"
     timestamp = out / f"{round_name}.started"
     if receipt.exists() or timestamp.exists():
@@ -698,6 +834,8 @@ def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False):
             raise ValueError("round 2 needs the recorded start time of round 1")
         earliest = float(began.read_text()) + ROUND_SPACING_SECONDS
         while wait_for_spacing and started < earliest:
+            if deadline is not None and earliest - started >= seconds_left(deadline):
+                raise DeadlineExpired
             time.sleep(earliest - started)
             started = time.time()
         if started < earliest:
@@ -705,19 +843,28 @@ def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False):
     timestamp.write_text(f"{started:.3f}\n")
     # The pinned driver's command_compare allows one replay after a reorg.
     for attempt in (1, 2):
+        if deadline is not None:
+            seconds_left(deadline)
         name = f"{round_name}-attempt-{attempt}"
-        params = argparse.Namespace(
-            reference=driver.REFERENCE, round=name, senders=10, recipients=10, contracts=5, transactions=5
-        )
+        params = argparse.Namespace(reference=driver.REFERENCE, round=name, **ROUND_SAMPLES)
         def live_evidence(when):
+            timeout = driver.DIAL_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, seconds_left(deadline))
             return rpc_evidence(driver.LITEPULSE, out / f"{name}.c9-{when}.txt",
-                                driver.DIAL_TIMEOUT_SECONDS)
+                                timeout)
         try:
-            result, canonical, proof, c9 = round_with_receipt(driver, params, out, evidence or live_evidence)
+            result, canonical, proof, c9 = round_with_receipt(driver, params, out, evidence or live_evidence, deadline)
         except driver.NoReply as error:
             print(f"{round_name}: BLOCKED: {error}")
             return 2
         raw = out / f"{name}.jsonl"
+        recorded = json.loads((out / f"{name}.canonical.json").read_text())
+        problem = full_block_problem(recorded["full_blocks"], recorded["pin"], driver.LITEPULSE)
+        if (recorded["full_blocks"] or canonical and raw.is_file()) and problem:
+            verdict, reason = problem
+            print(f"C7 {verdict}: {reason}. See {name}.canonical.json")
+            return 1 if verdict == "FAIL" else 2
         if not raw.is_file():
             if proof == "FAIL":
                 print(f"{round_name} FAIL: same hash, different state roots; the replies are in {name}.canonical.json")
@@ -759,33 +906,75 @@ def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False):
     return code
 
 
+def qualify(args, deadline):
+    args.out.mkdir(parents=True, exist_ok=True)
+    ports = (args.port, args.engine_port, args.beacon_port)
+    if args.stack_snapshot:
+        identities = stack_evidence(ports, args.stack_snapshot, deadline)
+        print(f"loopback PASS: owned RPC and Engine PID {identities['rpc']}, Beacon REST PID {identities['lighthouse']}")
+        return 0
+    if args.restart_from:
+        previous = json.loads(args.before_restart.read_text())["identities"]
+        current = stack_evidence(ports, args.out / "restart-stack.json", deadline)
+        if not different_stack(previous, current):
+            print("C11 FAIL: the supervisor, RPC and Lighthouse must all have changed PID in the same generation")
+            return 1
+    with tempfile.TemporaryDirectory(prefix="litepulse-pr45-driver-") as export:
+        driver = load_driver(args.pr_checkout.resolve(), Path(export))
+        driver.LITEPULSE = f"http://127.0.0.1:{args.port}"
+        original_call = driver.call
+
+        def call(url, method, params, timeout=driver.RPC_TIMEOUT_SECONDS):
+            return original_call(url, method, params, timeout=min(timeout, seconds_left(deadline)))
+
+        driver.call = call
+        if args.restart_from:
+            def same_stack():
+                return stack_evidence(ports, args.out / "restart-stack-after.json", deadline) == current
+            return restart_balances(driver, args.restart_from, args.out / "restart.jsonl", same_stack)
+        return run_round(driver, args.round, args.out, wait_for_spacing=args.wait_for_spacing, deadline=deadline)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pr-checkout", type=Path, required=True)
+    parser.add_argument("--pr-checkout", type=Path)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--engine-port", type=int, default=ENGINE_PORT)
+    parser.add_argument("--beacon-port", type=int, default=BEACON_PORT)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--deadline", type=int, required=True, help="Unix seconds when qualification must stop")
+    parser.add_argument("--before-restart", type=Path, help="stack snapshot captured immediately before restart")
     parser.add_argument("--wait-for-spacing", action="store_true", help="wait until round 2 can begin")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--round", choices=("round-1", "round-2"))
     mode.add_argument("--restart-from", type=Path)
+    mode.add_argument("--stack-snapshot", type=Path)
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("the loopback port must be between 1 and 65535")
+    ports = {args.port, args.engine_port, args.beacon_port}
+    if len(ports) != 3 or not all(1 <= port <= 65535 for port in ports):
+        parser.error("the three listener ports must be distinct and between 1 and 65535")
     if args.wait_for_spacing and args.round != "round-2":
         parser.error("--wait-for-spacing requires --round round-2")
-    with tempfile.TemporaryDirectory(prefix="litepulse-pr45-driver-") as export:
-        try:
-            driver = load_driver(args.pr_checkout.resolve(), Path(export))
-        except (subprocess.CalledProcessError, ImportError) as error:
-            parser.error(f"the comparison driver needs PR #45's commit {PR_HEAD} in the checkout ({error})")
-        driver.LITEPULSE = f"http://127.0.0.1:{args.port}"
-        args.out.mkdir(parents=True, exist_ok=True)
-        if args.restart_from:
-            return restart_balances(driver, args.restart_from, args.out / "restart.jsonl")
-        try:
-            return run_round(driver, args.round, args.out, wait_for_spacing=args.wait_for_spacing)
-        except ValueError as error:
-            parser.error(str(error))
+    if (args.round or args.restart_from) and args.pr_checkout is None:
+        parser.error("reference grading requires --pr-checkout")
+    if bool(args.restart_from) != bool(args.before_restart):
+        parser.error("--restart-from and --before-restart are required together")
+    deadline = time.monotonic() + (args.deadline - time.time())
+    signal.signal(signal.SIGALRM, expire)
+    try:
+        # The per-call timeouts limit socket waits. The wall-clock timer also
+        # interrupts DNS, a trickling response, subprocesses and pinned pacing.
+        signal.setitimer(signal.ITIMER_REAL, seconds_left(deadline))
+        return qualify(args, deadline)
+    except (DeadlineExpired, subprocess.TimeoutExpired):
+        print("BLOCKED: qualification deadline reached")
+        return 2
+    except (subprocess.CalledProcessError, ImportError) as error:
+        parser.error(f"the comparison driver needs PR #45's commit {PR_HEAD} in the checkout ({error})")
+    except ValueError as error:
+        parser.error(str(error))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 if __name__ == "__main__":

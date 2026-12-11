@@ -1,7 +1,7 @@
 //! Filesystem and I/O operations used by the macOS service controller.
 
 use std::{
-    ffi::{CStr, OsStr},
+    ffi::{CStr, OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
@@ -25,6 +25,12 @@ const DIR: OFlags = OFlags::RDONLY
 const FILE: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
+pub(super) const PURGE_DIR: &str = ".purge";
+
+/// Darwin bsd/sys/syslimits.h caps argv plus environment at ARG_MAX (262144).
+pub(super) const DARWIN_ARG_MAX: usize = 262_144;
+/// Allow that much text twice per stream for a job report and its diagnostics.
+pub(super) const INSPECTION_BYTES: usize = 2 * DARWIN_ARG_MAX;
 
 /// The initial subprocess poll is one millisecond, the unit of the timer.
 /// Doubling it after idle polls bounds their count logarithmically.
@@ -134,6 +140,23 @@ pub(super) fn sync_file(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    prepare_atomic(path, contents)?.publish()
+}
+
+pub(super) struct AtomicWrite {
+    dir: File,
+    temporary: OsString,
+    name: OsString,
+}
+
+impl AtomicWrite {
+    pub(super) fn publish(self) -> io::Result<()> {
+        at::renameat(&self.dir, &self.temporary, &self.dir, &self.name)?;
+        self.dir.sync_all()
+    }
+}
+
+pub(super) fn prepare_atomic(path: &Path, contents: &[u8]) -> io::Result<AtomicWrite> {
     let (dir, name) = parent(path)?;
     let temporary = super::super::temporary(path)?;
     let temporary = temporary.file_name().unwrap();
@@ -146,8 +169,11 @@ pub(super) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     )?);
     file.write_all(contents)?;
     sync_file(&file)?;
-    at::renameat(&dir, temporary, &dir, name)?;
-    dir.sync_all()
+    Ok(AtomicWrite {
+        dir,
+        temporary: temporary.to_owned(),
+        name: name.to_owned(),
+    })
 }
 
 pub(super) fn publish(from: &Path, to: &Path) -> io::Result<()> {
@@ -198,20 +224,72 @@ fn dot(name: &CStr) -> bool {
     matches!(name.to_bytes(), b"." | b"..")
 }
 
-/// Compare root identity against its open parent before removal. Each descent
-/// opens an actual directory with NOFOLLOW and each unlink is relative to its
-/// open parent. Nested installations and filesystem mounts are refused.
-pub(super) fn remove_tree(path: &Path, dir: &File, preserve_marker: bool) -> io::Result<()> {
+pub(super) fn remove_tree(path: &Path, dir: &File) -> io::Result<()> {
     let (parent, name) = parent(path)?;
     let device = check_removal(&parent, name, dir)?;
-    visit_tree(dir, device, preserve_marker, TreeWalk::Validate)?;
-    visit_tree(dir, device, preserve_marker, TreeWalk::Remove)?;
-    // Leave the marker until all deletions are durable so a retry can prove ownership.
-    if preserve_marker {
-        dir.sync_all()?;
-        unlink(dir, OsStr::new(ROOT_MARKER))?;
-        dir.sync_all()?;
+    visit_tree(dir, device, false, TreeWalk::Validate)?;
+    visit_tree(dir, device, false, TreeWalk::Remove)?;
+    remove_empty_dir(path, dir)
+}
+
+/// Keep the locked root and marker in place while claiming the contents in a
+/// private directory. Retries can finish that directory after an interruption.
+/// Exclude concurrent external moves or restores of the root and its contents
+/// during purge. A path check and the subsequent unlink are separate syscalls.
+pub(super) fn purge_tree(path: &Path, dir: &File, uid: u32) -> io::Result<()> {
+    let (parent, name) = parent(path)?;
+    let device = check_removal(&parent, name, dir)?;
+    visit_tree(dir, device, true, TreeWalk::Validate)?;
+    let staged_path = path.join(PURGE_DIR);
+    let staged = ensure_directory(&staged_path, uid)?;
+    check_removal(dir, OsStr::new(PURGE_DIR), &staged)?;
+    if staged.metadata()?.mode() & 0o077 != 0 {
+        return Err(io::Error::other("The deletion directory must be private"));
     }
+    let marker = at::statat(dir, ROOT_MARKER, AtFlags::SYMLINK_NOFOLLOW)?;
+    let staging = at::fstat(&staged)?;
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let child = entry.file_name();
+        if dot(child) {
+            continue;
+        }
+        let info = at::statat(dir, child, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (info.st_dev, info.st_ino) == (marker.st_dev, marker.st_ino)
+            || (info.st_dev, info.st_ino) == (staging.st_dev, staging.st_ino)
+        {
+            continue;
+        }
+        match at::statat(&staged, child, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => (),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "An entry exists in both the root and the deletion directory",
+                ));
+            }
+        }
+        check_removal(&parent, name, dir)?;
+        check_removal(dir, OsStr::new(PURGE_DIR), &staged)?;
+        at::renameat(dir, child, &staged, child)?;
+    }
+    staged.sync_all()?;
+    dir.sync_all()?;
+    remove_tree(&staged_path, &staged)?;
+    // Keep the marker through the last durable deletion for an interrupted retry.
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        if !dot(entry.file_name()) {
+            let info = at::statat(dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)?;
+            if (info.st_dev, info.st_ino) != (marker.st_dev, marker.st_ino) {
+                return Err(io::Error::other(
+                    "A directory entry was left during purge; retry",
+                ));
+            }
+        }
+    }
+    unlink(dir, OsStr::new(ROOT_MARKER))?;
+    dir.sync_all()?;
     remove_empty_dir(path, dir)
 }
 
@@ -236,10 +314,37 @@ fn check_removal(parent: &File, name: &OsStr, dir: &File) -> io::Result<at::Dev>
     Ok(root.st_dev)
 }
 
-/// Lighthouse's purge runs after this check, with both service children stopped.
-pub(super) fn check_recheckpoint(path: &Path, uid: u32) -> io::Result<()> {
-    let dir =
-        directory(path, uid)?.ok_or_else(|| io::Error::other("missing Beacon data directory"))?;
+/// Use the verified root's device for every component, including the store.
+pub(super) fn store_directory(root: &Path, store: &Path, uid: u32) -> io::Result<Option<File>> {
+    let mut dir =
+        directory(root, uid)?.ok_or_else(|| io::Error::other("Missing LitePulse root"))?;
+    let device = at::fstat(&dir)?.st_dev;
+    for component in store
+        .strip_prefix(root)
+        .map_err(io::Error::other)?
+        .components()
+    {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("Invalid Beacon store path"));
+        };
+        dir = match at::openat(&dir, name, DIR, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let info = dir.metadata()?;
+        if !owned(&info, uid) || at::fstat(&dir)?.st_dev != device {
+            return Err(io::Error::other(
+                "The Beacon store path crosses a mount or an unowned directory",
+            ));
+        }
+    }
+    Ok(Some(dir))
+}
+
+pub(super) fn check_recheckpoint(root: &Path, store: &Path, uid: u32) -> io::Result<()> {
+    let dir = store_directory(root, store, uid)?
+        .ok_or_else(|| io::Error::other("Missing Beacon store"))?;
     visit_tree(&dir, at::fstat(&dir)?.st_dev, false, TreeWalk::Recheckpoint)
 }
 
@@ -292,6 +397,10 @@ fn visit_tree(
                 }
                 visit_tree(&child, device, false, action)?;
                 if action == TreeWalk::Remove {
+                    let named = at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino) {
+                        return Err(io::Error::other("directory moved during removal"));
+                    }
                     at::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
                 }
             }
@@ -313,28 +422,43 @@ fn visit_tree(
 /// Collects both pipes without blocking on a descendant that inherited them.
 /// The deadline is checked before reads, waits, and returning an exit status.
 pub(super) fn output_until(command: &mut Command, deadline: Instant) -> io::Result<Output> {
+    capture(command, deadline, INSPECTION_BYTES, true)
+}
+
+pub(super) fn capture(
+    command: &mut Command,
+    deadline: Instant,
+    max_bytes: usize,
+    stdout: bool,
+) -> io::Result<Output> {
     remaining(deadline)?;
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()?;
     let result: io::Result<Output> = (|| {
-        let mut out = child.stdout.take().unwrap();
+        let mut out = child.stdout.take();
         let mut err = child.stderr.take().unwrap();
-        at::fcntl_setfl(&out, at::fcntl_getfl(&out)? | OFlags::NONBLOCK)?;
+        if let Some(out) = &out {
+            at::fcntl_setfl(out, at::fcntl_getfl(out)? | OFlags::NONBLOCK)?;
+        }
         at::fcntl_setfl(&err, at::fcntl_getfl(&err)? | OFlags::NONBLOCK)?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let mut drained = (false, false);
+        let mut drained = (out.is_none(), false);
         let mut pause = FIRST_POLL;
         loop {
             remaining(deadline)?;
             if !drained.0 {
-                drained.0 = drain(&mut out, &mut stdout, deadline)?;
+                drained.0 = drain(out.as_mut().unwrap(), &mut stdout, deadline, max_bytes)?;
             }
             if !drained.1 {
-                drained.1 = drain(&mut err, &mut stderr, deadline)?;
+                drained.1 = drain(&mut err, &mut stderr, deadline, max_bytes)?;
             }
             if let (true, true, Some(status)) = (drained.0, drained.1, child.try_wait()?) {
                 remaining(deadline)?;
@@ -360,13 +484,23 @@ pub(super) fn output_until(command: &mut Command, deadline: Instant) -> io::Resu
     result.map_err(|error| io::Error::new(error.kind(), format!("{command:?}: {error}")))
 }
 
-fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, deadline: Instant) -> io::Result<bool> {
+fn drain(
+    pipe: &mut impl Read,
+    output: &mut Vec<u8>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<bool> {
     let mut buffer = [0; SERVICE_IO_BUFFER];
     loop {
         remaining(deadline)?;
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(true),
-            Ok(n) => output.extend_from_slice(&buffer[..n]),
+            Ok(n) if n <= max_bytes - output.len() => output.extend_from_slice(&buffer[..n]),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "subprocess output exceeded {max_bytes} bytes on one stream"
+                )));
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
             Err(error) => return Err(error),

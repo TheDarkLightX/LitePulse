@@ -1,90 +1,134 @@
 zal 2;
-# Generations are identified by role. 0 means absent, 1 the last verified
-# generation, and 2 the candidate. Roles change at commit. Obsolete files
-# share one bit because none can be selected. Child counts distinguish no
-# child, Beacon alone, and the pair under the one supervisor.
-# Prior job is absent, published, or loaded (0, 1, 2).
-# "serving" represents both owned listeners and an application response
-# observed before the deadline. "owned" represents verified root/job identity.
+# Runner 0 is absent, 1 verified, 2 candidate. Children 0..3 represent
+# neither, RPC only, Beacon only, or both. Value 4 adds an acknowledgment
+# bound to that pair. Child loss erases it even when the other child survives.
+# A verified record names retained files. Switching and pending have a
+# complete candidate. On commit the candidate becomes the verified role.
+# The store classes are usable, over budget, armed before spawn, uncertain
+# after interruption, and reopened from checkpoint awaiting a usable sample.
+# "observed" is the evidence for the event: availability for a start,
+# owned serving listeners for acknowledge/commit, same-device ownership for
+# destructive operations, or a usable under-budget database for reopen.
 finite state machine macos_service;
-states stable, staging, activating, interrupted, recovering, purging;
-events install, advance, crash, launch, leave, probe, prune, purge;
-context serving, owned;
+states stable, staging, switching, pending, withdrawing, claimed;
+events login, logout, install, stage, stop, record, select, publish, launch, start_rpc, start_beacon, lose_rpc, lose_beacon, leave, crash, acknowledge, commit, rollback, prune, grow, arm, cancel, recheckpoint, reopen, withdraw, claim, delete;
+context observed;
 var verified in 0..=1 initially 0;
-var verified_file in 0..=1 initially 0;
-var candidate_file in 0..=1 initially 0;
-var link in 0..=2 initially 0;
-var supervisor in 0..=2 initially 0;
-var children in 0..=2 initially 0;
+var candidate_entry in 0..=1 initially 0;
 var plist in 0..=1 initially 0;
-var proven in 0..=1 initially 0;
-var previous_job in 0..=2 initially 0;
+var gui in 0..=1 initially 0;
+var lease in 0..=1 initially 0;
+var runner in 0..=2 initially 0;
+var children in 0..=4 initially 0;
+var store in 0..=4 initially 0;
 initial stable;
 step atomic; frame control_and_variables;
 default reject not_enabled unchanged;
 
-rule prepare_unpublished: stable + install [plist == 0 & supervisor == 0] -> accept staging, previous_job = 0, candidate_file = 0;
-rule prepare_stopped: stable + install [plist == 1 & supervisor == 0] -> accept staging, previous_job = 1, candidate_file = 0;
-rule prepare_loaded: stable + install [supervisor == 1] -> accept staging, previous_job = 2, candidate_file = 0;
-rule complete_generation: staging + advance [candidate_file == 0] -> accept staging, candidate_file = 1;
-rule record_activation: staging + advance [candidate_file == 1] -> accept activating, proven = 0;
-rule staging_crash: staging + crash [true] -> accept stable, previous_job = 0;
-rule activation_crash: activating + crash [true] -> accept interrupted;
-rule recovery_crash: recovering + crash [true] -> accept interrupted;
+rule begin: stable + install [gui == 1 & observed & store != 2] -> accept staging, lease = 1;
+rule finish_stage: staging + stage [observed] -> accept switching;
+rule stop_old_job: switching + stop [runner != 0] -> accept switching, runner = 0, children = 0;
+rule record_pending: switching + record [runner == 0] -> accept pending;
+rule select_candidate: pending + select [lease == 1 & candidate_entry == 0] -> accept pending, candidate_entry = 1;
+rule publish_first: pending + publish [lease == 1 & candidate_entry == 1 & plist == 0 & observed] -> accept pending, plist = 1;
+rule crash_in_staging: staging + crash [true] -> accept stable, lease = 0;
+rule crash_before_pending: switching + crash [true] -> accept stable, lease = 0;
+rule lose_installer: pending + crash [lease == 1] -> accept pending, lease = 0;
+rule restore_loaded_job: pending + rollback [lease == 0 & runner == 0 & verified == 1 & gui == 1 & observed] -> accept stable, candidate_entry = 0, runner = 1;
+rule restore_login_entry: pending + rollback [lease == 0 & runner == 0 & verified == 1 & !(gui == 1 & observed)] -> accept stable, candidate_entry = 0;
+rule discard_first_trial: pending + rollback [lease == 0 & runner == 0 & verified == 0] -> accept stable, plist = 0, candidate_entry = 0;
+rule prune_unselected: stable + prune [observed] -> accept stable;
 
-# Each advance represents a durable effect. An installer can stop after any of
-# them. Launch may represent a login or bootstrap.
-rule withdraw_for_switch: activating + advance [link != 2 & plist == 1] -> accept activating, plist = 0;
-rule select_candidate: activating + advance [link != 2 & plist == 0 & supervisor == 0 & candidate_file == 1] -> accept activating, link = 2;
-rule publish_candidate: activating + advance [link == 2 & plist == 0 & candidate_file == 1] -> accept activating, plist = 1;
-rule promote_candidate: activating + advance [link == 2 & plist == 1 & proven == 1 & supervisor == 2] -> accept stable, verified = 1, verified_file = 1, candidate_file = verified_file, link = 1, supervisor = 1, previous_job = 0, proven = 0;
-rule promote_after_exit: activating + advance [link == 2 & plist == 1 & proven == 1 & supervisor == 0] -> accept stable, verified = 1, verified_file = 1, candidate_file = verified_file, link = 1, previous_job = 0, proven = 0;
-rule accept_proof: activating + probe [serving & supervisor == 2 & children == 2] -> accept activating, proven = 1;
+rule launch_candidate: pending + launch [gui == 1 & plist == 1 & candidate_entry == 1 & lease == 1 & runner == 0 & observed] -> accept pending, runner = 2;
+rule launch_fallback: pending + launch [gui == 1 & plist == 1 & verified == 1 & lease == 0 & runner == 0 & observed] -> accept pending, runner = 1;
+rule pair_acknowledges: pending + acknowledge [lease == 1 & runner == 2 & children == 3 & observed] -> accept pending, children = 4;
+rule commit_live_pair: pending + commit [lease == 1 & runner == 2 & children == 4 & observed] -> accept stable, verified = 1, candidate_entry = 0, runner = 1, children = 3, lease = 0;
+rule launch_stable: stable + launch [gui == 1 & plist == 1 & verified == 1 & runner == 0 & observed] -> accept stable, runner = 1;
+rule login_stable: stable + login [gui == 0] -> accept stable, gui = 1;
+rule logout_stable: stable + logout [gui == 1 & store != 2] -> accept stable, gui = 0, runner = 0, children = 0;
+rule leave_stable: stable + leave [runner != 0 & store != 2] -> accept stable, runner = 0, children = 0;
+rule leave_armed: stable + leave [runner != 0 & store == 2] -> accept stable, runner = 0, children = 0, store = 3;
+rule logout_armed: stable + logout [gui == 1 & store == 2] -> accept stable, gui = 0, runner = 0, children = 0, store = 3;
+rule rpc_stable: stable + start_rpc [runner == 1 & (children == 0 | children == 2) & observed & store != 2] -> accept stable, children += 1;
+rule beacon_stable: stable + start_beacon [runner == 1 & (children == 0 | children == 1) & observed & store != 2] -> accept stable, children += 2;
+rule rpc_leaves_stable: stable + lose_rpc [children == 1 | children == 3] -> accept stable, children -= 1;
+rule beacon_leaves_stable: stable + lose_beacon [children == 2 | children == 3] -> accept stable, children -= 2;
+rule grow_stable: stable + grow [children >= 2 & store == 0] -> accept stable, store = 1;
+rule launch_staging: staging + launch [gui == 1 & plist == 1 & verified == 1 & runner == 0 & observed] -> accept staging, runner = 1;
+rule login_staging: staging + login [gui == 0] -> accept staging, gui = 1;
+rule logout_staging: staging + logout [gui == 1] -> accept staging, gui = 0, runner = 0, children = 0;
+rule leave_staging: staging + leave [runner != 0] -> accept staging, runner = 0, children = 0;
+rule rpc_staging: staging + start_rpc [runner == 1 & (children == 0 | children == 2) & observed] -> accept staging, children += 1;
+rule beacon_staging: staging + start_beacon [runner == 1 & (children == 0 | children == 1) & observed] -> accept staging, children += 2;
+rule rpc_leaves_staging: staging + lose_rpc [children == 1 | children == 3] -> accept staging, children -= 1;
+rule beacon_leaves_staging: staging + lose_beacon [children == 2 | children == 3] -> accept staging, children -= 2;
+rule grow_staging: staging + grow [children >= 2 & store == 0] -> accept staging, store = 1;
+rule launch_switching: switching + launch [gui == 1 & plist == 1 & verified == 1 & runner == 0 & observed] -> accept switching, runner = 1;
+rule login_switching: switching + login [gui == 0] -> accept switching, gui = 1;
+rule logout_switching: switching + logout [gui == 1] -> accept switching, gui = 0, runner = 0, children = 0;
+rule leave_switching: switching + leave [runner != 0] -> accept switching, runner = 0, children = 0;
+rule rpc_switching: switching + start_rpc [runner == 1 & (children == 0 | children == 2) & observed] -> accept switching, children += 1;
+rule beacon_switching: switching + start_beacon [runner == 1 & (children == 0 | children == 1) & observed] -> accept switching, children += 2;
+rule rpc_leaves_switching: switching + lose_rpc [children == 1 | children == 3] -> accept switching, children -= 1;
+rule beacon_leaves_switching: switching + lose_beacon [children == 2 | children == 3] -> accept switching, children -= 2;
+rule grow_switching: switching + grow [children >= 2 & store == 0] -> accept switching, store = 1;
+rule login_pending: pending + login [gui == 0] -> accept pending, gui = 1;
+rule logout_pending: pending + logout [gui == 1] -> accept pending, gui = 0, runner = 0, children = 0;
+rule leave_pending: pending + leave [runner != 0] -> accept pending, runner = 0, children = 0;
+rule rpc_pending: pending + start_rpc [(runner == 1 | (runner == 2 & lease == 1)) & (children == 0 | children == 2) & observed] -> accept pending, children += 1;
+rule beacon_pending: pending + start_beacon [(runner == 1 | (runner == 2 & lease == 1)) & (children == 0 | children == 1) & observed] -> accept pending, children += 2;
+rule rpc_leaves_pending: pending + lose_rpc [children == 1 | children == 3] -> accept pending, children -= 1;
+rule beacon_leaves_pending: pending + lose_beacon [children == 2 | children == 3] -> accept pending, children -= 2;
+rule grow_pending: pending + grow [children >= 2 & store == 0] -> accept pending, store = 1;
+rule login_withdrawing: withdrawing + login [gui == 0] -> accept withdrawing, gui = 1;
+rule logout_withdrawing: withdrawing + logout [gui == 1] -> accept withdrawing, gui = 0, runner = 0, children = 0;
+rule leave_withdrawing: withdrawing + leave [runner != 0] -> accept withdrawing, runner = 0, children = 0;
+rule rpc_leaves_withdrawing: withdrawing + lose_rpc [children == 1 | children == 3] -> accept withdrawing, children -= 1;
+rule beacon_leaves_withdrawing: withdrawing + lose_beacon [children == 2 | children == 3] -> accept withdrawing, children -= 2;
+rule login_claimed: claimed + login [gui == 0] -> accept claimed, gui = 1;
+rule logout_claimed: claimed + logout [gui == 1] -> accept claimed, gui = 0, runner = 0, children = 0;
 
-rule launch_verified: stable + launch [plist == 1 & link == 1 & supervisor == 0] -> accept stable, supervisor = 1, children = 1;
-rule launch_staged_previous: staging + launch [plist == 1 & link == 1 & supervisor == 0] -> accept staging, supervisor = 1, children = 1;
-rule launch_switch_previous: activating + launch [plist == 1 & link == 1 & supervisor == 0] -> accept activating, supervisor = 1, children = 1;
-rule launch_candidate: activating + launch [plist == 1 & link == 2 & supervisor == 0] -> accept activating, supervisor = 2, children = 1;
-rule launch_crash_previous: interrupted + launch [plist == 1 & link == 1 & supervisor == 0] -> accept interrupted, supervisor = 1, children = 1;
-rule launch_restored: recovering + launch [plist == 1 & link == 1 & supervisor == 0] -> accept recovering, supervisor = 1, children = 1;
-rule stable_rpc: stable + launch [children == 1 & supervisor == 1] -> accept stable, children = 2;
-rule staging_rpc: staging + launch [children == 1 & supervisor == 1] -> accept staging, children = 2;
-rule activation_rpc: activating + launch [children == 1 & supervisor != 0] -> accept activating, children = 2;
-rule recovered_rpc: recovering + launch [children == 1 & supervisor == 1] -> accept recovering, children = 2;
-rule interrupted_rpc: interrupted + launch [children == 1 & supervisor == 1] -> accept interrupted, children = 2;
+rule proven_rpc_leaves: pending + lose_rpc [children == 4] -> accept pending, children = 2;
+rule proven_beacon_leaves: pending + lose_beacon [children == 4] -> accept pending, children = 1;
+rule withdrawn_proven_rpc_leaves: withdrawing + lose_rpc [children == 4] -> accept withdrawing, children = 2;
+rule withdrawn_proven_beacon_leaves: withdrawing + lose_beacon [children == 4] -> accept withdrawing, children = 1;
+rule prepare_rebuild: stable + arm [runner == 1 & children == 0 & store == 1 & observed] -> accept stable, store = 2;
+rule cancel_before_spawn: stable + cancel [store == 2] -> accept stable, store = 1;
+rule delete_to_checkpoint: stable + recheckpoint [runner == 1 & children == 0 & store == 2 & observed] -> accept stable, store = 4;
+rule open_after_uncertain: stable + reopen [(store == 3 | store == 4) & children >= 2 & observed] -> accept stable, store = 0;
+rule withdraw_stable: stable + withdraw [observed & store != 2] -> accept withdrawing, plist = 0;
+rule withdraw_abandoned: pending + withdraw [lease == 0 & observed] -> accept withdrawing, plist = 0;
+rule claim_deletion: withdrawing + claim [runner == 0 & observed] -> accept claimed;
+rule delete_claimed: claimed + delete [observed] -> accept stable, verified = 0, candidate_entry = 0, store = 0;
 
-rule stable_exit: stable + leave [true] -> accept stable, supervisor = 0, children = 0;
-rule staging_exit: staging + leave [true] -> accept staging, supervisor = 0, children = 0;
-rule activating_exit: activating + leave [true] -> accept activating, supervisor = 0, children = 0;
-rule interrupted_exit: interrupted + leave [true] -> accept interrupted, supervisor = 0, children = 0;
-rule recovering_exit: recovering + leave [true] -> accept recovering, supervisor = 0, children = 0;
-rule purging_exit: purging + leave [true] -> accept purging, supervisor = 0, children = 0;
+invariant verified_stays_eligible: (verified == 1 & !(state == withdrawing) & !(state == claimed)) => plist == 1;
+invariant published_has_entry: plist == 1 => (verified == 1 | candidate_entry == 1);
+invariant current_trial_is_complete: candidate_entry == 1 => (state == pending | state == withdrawing | state == claimed);
+invariant children_share_a_parent: children > 0 => runner != 0;
+invariant verified_runner_has_files: runner == 1 => verified == 1;
+invariant candidate_has_files: runner == 2 => (state == pending | state == withdrawing);
+invariant lease_matches_installer: ((state == staging | state == switching) => lease == 1) & (lease == 1 => (state == staging | state == switching | state == pending));
+invariant acknowledgment_has_pair: children == 4 => runner == 2;
+invariant installed_job_has_session: runner != 0 => (gui == 1 & (plist == 1 | state == withdrawing));
+invariant claim_excludes_job: (state == withdrawing | state == claimed) => (plist == 0 & lease == 0 & (state == claimed => runner == 0));
+invariant rebuild_arm_needs_supervisor: store == 2 => (state == stable & runner == 1 & children == 0);
 
-rule withdraw_for_recovery: interrupted + advance [true] -> accept recovering, proven = 0, plist = 0;
-rule restore_current: recovering + advance [plist == 0 & supervisor == 0 & link != verified] -> accept recovering, link = verified;
-rule restore_login: recovering + advance [plist == 0 & supervisor == 0 & link == verified & previous_job > 0 & verified == 1] -> accept recovering, plist = 1;
-rule finish_unpublished: recovering + advance [previous_job == 0 & link == verified & plist == 0 & supervisor == 0] -> accept stable, previous_job = 0;
-rule finish_published: recovering + advance [previous_job > 0 & link == verified & plist == 1 & supervisor != 2] -> accept stable, previous_job = 0;
-rule prune_unreferenced: stable + prune [true] -> accept stable, candidate_file = 0;
-rule purge_stable: stable + purge [owned] -> accept purging, plist = 0;
-rule purge_interrupted: interrupted + purge [owned] -> accept purging, proven = 0, plist = 0;
-rule retry_purge: purging + purge [owned] -> accept purging;
-rule delete_root: purging + advance [plist == 0 & supervisor == 0] -> accept stable, verified = 0, verified_file = 0, candidate_file = 0, link = 0, previous_job = 0, proven = 0;
+property commit_needs_live_proven_pair: always((event == commit & accepted) => (lease == 1 & runner == 2 & children == 4 & observed));
+property loss_invalidates_proof: always((accepted & (event == lose_beacon | event == lose_rpc | event == leave | event == logout)) => children' != 4);
+property generation_stays_fixed: always((runner != 0 & runner' != 0 & !(event == commit & accepted)) => runner' == runner);
+property candidate_requires_lease: always((event == launch & accepted & runner' == 2) => (lease == 1 & state == pending));
+property eligible_login_selects_verified: always((event == launch & observed & gui == 1 & plist == 1 & runner == 0 & lease == 0 & verified == 1) => (accepted & runner' == 1));
+property trial_preserves_store: always((state == pending) => (store' == store | (accepted & event == grow)));
+property rebuild_needs_verified_store: always((event == recheckpoint & accepted) => (verified == 1 & state == stable & lease == 0 & observed & children == 0 & store == 2));
+property usable_reopen_releases_attempt: always((store >= 2 & store' < 2) => (accepted & (event == delete | event == cancel | (event == reopen & observed & children >= 2))));
+property delete_needs_withdrawn_claim: always((event == delete & accepted) => (observed & state == claimed & plist == 0 & runner == 0));
+property unowned_withdrawal_is_refused: always((event == withdraw & !observed) => !accepted);
+property pruning_keeps_verified: always((event == prune & accepted) => (state == stable & observed & verified' == verified));
+property loaded_rollback_can_start: always((event == rollback & accepted & verified == 1 & gui == 1 & observed) => (candidate_entry' == 0 & plist' == 1 & runner' == 1));
 
-invariant verified_retained: verified == 1 => verified_file == 1;
-invariant selection_is_complete: (link == 1 => verified_file == 1) & (link == 2 => candidate_file == 1);
-invariant live_generation_retained: (supervisor == 1 => verified_file == 1) & (supervisor == 2 => candidate_file == 1);
-invariant children_need_supervisor: (children == 0 => supervisor == 0) & (children != 0 => supervisor != 0);
-invariant stable_selects_verified: (state == stable | state == staging) => link == verified;
-invariant pending_is_complete: (state == activating | state == interrupted | state == recovering) => candidate_file == 1;
-invariant stable_has_no_candidate_job: (state == stable | state == staging) => supervisor != 2;
-invariant published_plist_needs_link: plist == 1 => link != 0;
-
-property promotion_requires_proof: always((state == activating & state' == stable) => (proven == 1 & link == 2));
-property invalid_probe_cannot_prove: always((event == probe & !serving) => proven' == proven);
-property lost_lease_blocks_launch: always((event == launch & accepted & supervisor' == 2) => state == activating);
-property same_generation_until_exit: always((supervisor != 0 & supervisor' != 0 & !(state == activating & state' == stable)) => supervisor' == supervisor);
-property prune_requires_stable_state: always((event == prune & accepted) => (state == stable & verified_file' == verified_file));
-property rollback_restores_selection: always((state == recovering & state' == stable) => (link' == verified & (previous_job == 0 => plist' == 0) & (previous_job > 0 => plist' == 1)));
-property deletion_requires_withdrawal: always((state == purging & state' == stable) => (plist == 0 & supervisor == 0));
-property unowned_purge_is_refused: always((event == purge & !owned) => !accepted);
+# Launchd and each available child get a turn after an eligible login. Logout,
+# another process failure, or a controller operation supersedes that attempt.
+fairness launch_available_job: infinitely often (!(state == pending) | lease != 0 | gui == 0 | plist == 0 | runner != 0 | (event == launch & observed));
+fairness start_available_rpc: infinitely often (!(state == pending) | runner != 1 | children == 1 | children >= 3 | (event == start_rpc & observed));
+fairness start_available_beacon: infinitely often (!(state == pending) | runner != 1 | children >= 2 | (event == start_beacon & observed));
+property eligible_login_recovers_pair: always((state == pending & lease == 0 & event == login & accepted & plist == 1 & verified == 1) => eventually((runner == 1 & children == 3) | !(state == pending) | (accepted & (event == logout | event == leave | event == lose_beacon | event == lose_rpc))));

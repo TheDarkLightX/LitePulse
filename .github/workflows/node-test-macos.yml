@@ -46,6 +46,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/node-test-results
       JOB_MINUTES: ${{ matrix.job_minutes }}
       SERVICE_LABEL: io.github.thedarklightx.litepulse
+      DEADLINE_RUNNER: bench/macos_deadline.py
     steps:
       - name: Set the deadline for every wait
         # Round up the 394 s launchd unload window in service/launchd.rs to whole minutes.
@@ -71,59 +72,67 @@ jobs:
             echo "launchd domain: gui/$(id -u) $(launchctl print "gui/$(id -u)" > /dev/null 2>&1 && echo present || echo missing)"
           } | tee "$RESULTS/summary.txt"
       - name: Preflight, can this machine reach PulseChain peers
-        run: python3 bench/node_test.py preflight | tee -a "$RESULTS/summary.txt"
+        run: python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" python3 bench/node_test.py preflight | tee -a "$RESULTS/summary.txt"
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" rustup toolchain install
       - name: Build both programs natively
         run: |
           start=$(date +%s)
-          sh deploy/macos/build.sh "$BUILD" > "$RESULTS/build.txt" 2>&1 \
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" sh deploy/macos/build.sh "$BUILD" > "$RESULTS/build.txt" 2>&1 \
             || { echo "build: FAIL exit $?" | tee -a "$RESULTS/summary.txt"; tail -n 40 "$RESULTS/build.txt"; exit 1; }
           echo "build: PASS in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
           cp "$BUILD/payload/build-info.txt" "$BUILD/payload.sha256" "$RESULTS/"
       - name: C1 install the LaunchAgent and wait for a verified read
         run: |
-          "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay --dry-run \
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" "$LP" service install \
+            --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay --dry-run \
             > "$RESULTS/install-preview.txt" 2>&1
           start=$(date +%s)
           wait=$((CHECK_DEADLINE - start))
           [ "$wait" -gt 0 ]
-          "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay \
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" "$LP" service install \
+            --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay \
             --wait "$wait" > "$RESULTS/install.txt" 2>&1 \
             || { echo "C1: FAIL install exit $?" | tee -a "$RESULTS/summary.txt"; exit 1; }
+          mode=$(stat -f '%Lp' "$HOME/Library/Application Support/LitePulse/data/jwt.hex")
+          echo "jwt mode: $mode" | tee -a "$RESULTS/summary.txt"
+          test "$mode" = 600
+          python3 -I -S -B bench/macos_reference.py --port 8545 --deadline "$CHECK_DEADLINE" \
+            --out "$RESULTS" --stack-snapshot "$RESULTS/install-stack.json" | tee -a "$RESULTS/summary.txt"
           echo "C1: PASS installed and verified a balance read in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
-          echo "jwt mode: $(stat -f '%Lp' "$HOME/Library/Application Support/LitePulse/data/jwt.hex" 2>/dev/null || echo unknown)" \
-            | tee -a "$RESULTS/summary.txt"
-          lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR == 1 || /litepulse|lighthous/ { print $1, $9 }' > "$RESULTS/listeners.txt"
-          if awk 'NR > 1 && $2 !~ /^(127\.0\.0\.1|\[::1\]):/ && $2 ~ /:(8545|8551|5052)$/' "$RESULTS/listeners.txt" | grep -q .; then
-            echo "loopback: FAIL an RPC port listens beyond loopback" | tee -a "$RESULTS/summary.txt"; exit 1
-          fi
-          echo "loopback: PASS RPC, Engine and Beacon REST listen on loopback only" | tee -a "$RESULTS/summary.txt"
       - name: C2 ready
-        run: python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
+        run: |
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" \
+            | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
       - name: C10 dashboard, status and metrics
-        run: python3 bench/node_test.py surface | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
+        run: |
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" python3 bench/node_test.py surface \
+            | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
       - name: C3 to C9 grade the reference comparison, round 1
         run: |
           python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
-            --out "$RESULTS" --round round-1 | tee -a "$RESULTS/summary.txt"
+            --out "$RESULTS" --deadline "$CHECK_DEADLINE" --round round-1 | tee -a "$RESULTS/summary.txt"
       - name: Memory after round 1
         run: |
           echo "rss after round 1: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
       - name: C3 to C9 grade the reference comparison, round 2
         run: |
           python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
-            --out "$RESULTS" --round round-2 --wait-for-spacing | tee -a "$RESULTS/summary.txt"
+            --out "$RESULTS" --deadline "$CHECK_DEADLINE" --round round-2 --wait-for-spacing | tee -a "$RESULTS/summary.txt"
       - name: C11 restart the stack, then ready again
         run: |
           start=$(date +%s)
-          "$LP" service restart > "$RESULTS/restart.txt" 2>&1
-          python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
+          python3 -I -S -B bench/macos_reference.py --port 8545 --deadline "$CHECK_DEADLINE" \
+            --out "$RESULTS" --stack-snapshot "$RESULTS/before-restart.json" | tee -a "$RESULTS/summary.txt"
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" "$LP" service restart > "$RESULTS/restart.txt" 2>&1
+          python3 -B "$DEADLINE_RUNNER" "$CHECK_DEADLINE" python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" \
+            | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
           echo "C11 restart to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
       - name: C11 recheck three balances against the reference after restart
         run: |
           python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
-            --out "$RESULTS" --restart-from "$RESULTS/round-2.jsonl" | tee -a "$RESULTS/summary.txt"
+            --out "$RESULTS" --deadline "$CHECK_DEADLINE" --restart-from "$RESULTS/round-2.jsonl" \
+            --before-restart "$RESULTS/before-restart.json" | tee -a "$RESULTS/summary.txt"
       - name: Memory after restart
         run: |
           echo "rss after restart: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"

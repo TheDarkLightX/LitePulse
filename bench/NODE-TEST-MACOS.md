@@ -23,6 +23,7 @@ wallet-send opt-in separately with loopback-only fixtures.
 ~~~sh
 umask 077
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/litepulse-mac-evidence.XXXXXX")
+: "${CHECK_DEADLINE:?set to Unix seconds when qualification must stop for cleanup}"
 unset LITEPULSE_MACOS_HOME LITEPULSE_MACOS_INSTANCE
 touch "$OUT/outside-install"
 PORT=28545
@@ -44,7 +45,21 @@ STATE="$HOME/Library/Application Support/LitePulse"
   /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
   spctl --status
 } > "$OUT/host.txt" 2>&1
+before_cleanup() {
+  python3 -B bench/macos_deadline.py "$CHECK_DEADLINE" "$@"
+}
+grade() {
+  python3 -I -S -B bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" \
+    --port "$PORT" --engine-port "$ENGINE" --beacon-port "$BEACON" \
+    --out "$OUT" --deadline "$CHECK_DEADLINE" "$@"
+}
 ~~~
+
+Choose `CHECK_DEADLINE` from the host's available time so the purge can start
+before the session expires. GitHub CI reserves seven minutes by rounding up
+the 394-second launchd unload allowance. The cutoff applies to reference calls,
+round spacing, reorg retries and client commands. Run cleanup after any failure
+or an expired cutoff.
 
 Check the checkpoint and reference against their own HTTPS URLs. Save HTTP status and body. Check
 TCP to at least the three bootstrap peers listed in PR #45 before starting live service. Record each
@@ -97,13 +112,14 @@ sh deploy/install-macos.sh "$DMG" "$LITEPULSE_TEAM_ID" --no-transaction-relay --
   --listen "127.0.0.1:$PORT" --engine-port "$ENGINE" --beacon-port "$BEACON" --p2p-port "$P2P" \
   > "$OUT/install-preview.txt" 2>&1
 date +%s > "$OUT/install-started"
-/usr/bin/time -p sh deploy/install-macos.sh "$DMG" "$LITEPULSE_TEAM_ID" --no-transaction-relay \
+before_cleanup /usr/bin/time -p sh deploy/install-macos.sh "$DMG" "$LITEPULSE_TEAM_ID" --no-transaction-relay \
   --listen "127.0.0.1:$PORT" --engine-port "$ENGINE" --beacon-port "$BEACON" --p2p-port "$P2P" \
   > "$OUT/install.txt" 2>&1
 lp="$STATE/bin/litepulse"
-"$lp" service status > "$OUT/first-verified-balance.txt" 2>&1
+before_cleanup "$lp" service status > "$OUT/first-verified-balance.txt" 2>&1
 stat -f '%Lp' "$STATE/data/jwt.hex" > "$OUT/jwt-mode.txt"
-lsof -nP -iTCP -sTCP:LISTEN > "$OUT/listeners.txt"
+test "$(cat "$OUT/jwt-mode.txt")" = 600
+grade --stack-snapshot "$OUT/install-stack.json"
 ~~~
 
 Keep the command exit codes alongside the output. In the listener snapshot, confirm that the three
@@ -128,8 +144,9 @@ search includes Transfer logs, and its fee-history rule arbitrates reward-only d
 go-ethereum’s percentile calculation. Retain those notes alongside the raw replies.
 
 The grader loads the comparison driver in an isolated interpreter from the pinned
-commit's verified export. C7 uses the selection replies' hash, height, state root
-and transaction roster to check the returned block and transaction identities.
+commit's verified export. C7 records the full-block reply that selects the
+fixtures and checks its hash, height, state root and ordered transaction roster
+against the selection replies. Each sampled transaction needs both lookups.
 Around C9 it records the actual socket listener's PID, executable, live argument
 vector and supervisor. Both snapshots must identify the same process at the
 compared address with `--no-transaction-relay`.
@@ -142,14 +159,13 @@ trap records the subshell's status in `$OUT/rounds.exit` and returns it.
 (
   set -eu
   trap 'rc=$?; trap - 0; printf "%s\n" "$rc" > "$OUT/rounds.exit" || { [ "$rc" -ne 0 ] || rc=1; }; exit "$rc"' 0
-  grade() {
-    python3 -I -S -B bench/macos_reference.py --pr-checkout "$PR_CHECKOUT" --port "$PORT" --out "$OUT" "$@"
-  }
   grade --round round-1 > "$OUT/round-1.log" 2>&1 || exit
   grade --round round-2 --wait-for-spacing > "$OUT/round-2.log" 2>&1 || exit
-  "$lp" service restart > "$OUT/restart.txt" 2>&1 || exit
-  "$lp" service status --wait 4500 >> "$OUT/restart.txt" 2>&1 || exit
-  grade --restart-from "$OUT/round-2.jsonl" > "$OUT/restart-balances.log" 2>&1 || exit
+  grade --stack-snapshot "$OUT/before-restart.json" || exit
+  before_cleanup "$lp" service restart > "$OUT/restart.txt" 2>&1 || exit
+  before_cleanup "$lp" service status --wait >> "$OUT/restart.txt" 2>&1 || exit
+  grade --restart-from "$OUT/round-2.jsonl" --before-restart "$OUT/before-restart.json" \
+    > "$OUT/restart-balances.log" 2>&1 || exit
 )
 ~~~
 
@@ -160,15 +176,21 @@ Check the dashboard title, `ready: true`, and text metrics. Exercise the remaini
    and after. Check that each install answers `/ready` and that the saved network,
    ports, relay setting and JWT survive. Record only a same/different verdict for
    the JWT.
-2. Stop the LaunchAgent and verify that the job and both listeners are gone.
+2. Interrupt a repeat install after `state.json` records a pending generation
+   and before promotion. Capture the plist and both generations. Log out and in
+   without using a service command. Confirm that the serving processes come from
+   the verified generation and that the trial left the shared Beacon store intact.
+   In a separate repeat, use a trial budget below the warm store's logical size
+   and confirm that the failed trial leaves the previous job and its store usable.
+3. Stop the LaunchAgent and verify that the job and all three listeners are gone.
    Start it and wait for recovery. Exercise prolonged Beacon unavailability
    with the loopback fixtures. Save the readiness blocker and an unavailable
    result for a verified latest-state read after the freshness window expires.
-3. Capture the RPC listener PID with `lsof` and confirm its executable and
+4. Capture the RPC listener PID with `lsof` and confirm its executable and
    parent supervisor belong to this account's install. Send SIGKILL to that RPC
    PID only. Save launchd and listener evidence before and after the stack
    restarts and check that it recovers readiness.
-4. Save the service logs and installed paths. Run `service uninstall` and
+5. Save the service logs and installed paths. Run `service uninstall` and
    verify that the job, plist and executables are gone and the data remain.
    Run `service uninstall --purge` using the original build executable or a
    verified mounted image. Confirm the fixed root and plist are gone and
@@ -176,17 +198,17 @@ Check the dashboard title, `ready: true`, and text metrics. Exercise the remaini
 
 | Check | Evidence for PASS |
 |---|---|
-| C1 install | One plist previews. Signed image verifies and the LaunchAgent proves serving. The install reports a verified balance. |
+| C1 install | One plist previews. The LaunchAgent proves serving and the install reports a verified balance. JWT mode is 0600 and the three expected listeners are owned by the serving processes. Record signed image verification when using a signed package. |
 | C2 readiness | HTTP 200, in time, with a current local checkpoint and serving peers. |
 | C3 chain | Chain ID `0x171` and network version `369` match the reference in both rounds. |
 | C4 balances and nonces | Successful matching results at the shared canonical hash in both rounds. |
 | C5 code and storage | Successful matching contract code and slots 0, 1 and 2 in both rounds. |
 | C6 ERC-20 calls | Matching successful totalSupply and balanceOf at one contract in each round. |
-| C7 blocks, receipts and logs | Matching selected block hash, height and state root, and matching results bound to each C7 request. A key the reference returns that LitePulse omits is a FAIL, except Erigon's `totalDifficulty`. A block without transactions is BLOCKED. Retained raw replies. |
+| C7 blocks, receipts and logs | The recorded full-block result matches the selected hash, height, state root and ordered roster. Both lookups match for every sampled transaction. Retain all raw replies. A key the reference returns that LitePulse omits is a FAIL, except Erigon's `totalDifficulty`. A block without transactions is BLOCKED. |
 | C8 fees | Matching fee history in both rounds, with any reward-only difference checked by the pinned PR's go-ethereum rule. |
 | C9 invalid transaction | Local call with `0x00` returns error -32000 `unsupported transaction type 0x0`, and the same listener's live arguments before and after include `--no-transaction-relay`. |
 | C10 surface | Dashboard, status JSON with readiness true, and text metrics. |
-| C11 restart | The stack restarts and recovers readiness, and three previous sample addresses match at a fresh shared canonical hash. |
+| C11 restart | Owned listeners return, the supervisor and both serving processes have changed PID, and three previous sample addresses match at a fresh shared canonical hash. |
 
 Report PASS, FAIL or BLOCKED for every row, with file names, round counts, elapsed times and the
 reason for each block. Record signed installation, launchd cleanup, offline behavior, crash recovery,
@@ -195,9 +217,9 @@ non-loopback reachability and the native Apple Silicon build as additional rows.
 ## Deterministic lifecycle regression
 
 The [finite lifecycle specification](macos_lifecycle_model.zal) describes the
-commit record, current generation, single supervisor and retryable withdrawal.
-Run the workspace tests for filesystem ownership, the activation lease, listener
-response checks, and rotation of a linked log.
+commit record, installer lease, login, independent child lifetimes, store
+maintenance and the deletion claim. Run the workspace tests for filesystem
+ownership, startup proof, interrupted purge and bounded log output.
 
 On the disposable Mac, save the first Lighthouse command line, supervisor and
 child PIDs, and the device and inode of the warmed Beacon store before and after

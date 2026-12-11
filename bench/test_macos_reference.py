@@ -34,7 +34,8 @@ TRANSACTION = {"hash": TX, "blockHash": HASH, "blockNumber": "0x10", "transactio
 RECEIPT = {"transactionHash": TX, "blockHash": HASH, "blockNumber": "0x10", "transactionIndex": "0x0",
            "status": "0x1", "logs": [{"address": "0x01", "logIndex": "0x0", "blockHash": HASH,
                                       "blockNumber": "0x10", "transactionHash": TX, "transactionIndex": "0x0"}]}
-PIN = {key: BLOCK[key] for key in ("hash", "number", "stateRoot", "transactions")}
+PIN = {key: BLOCK[key] for key in ("hash", "number", "stateRoot", "transactions")} | {"sampled": [TX]}
+FULL = dict(BLOCK, transactions=[TRANSACTION | {"from": "0x" + "11" * 20}])
 C7_REPLIES = {
     "eth_getBlockByNumber": (["0x10", False], BLOCK),
     "eth_getBlockByHash": ([HASH, False], BLOCK),
@@ -121,6 +122,28 @@ class GradeTest(unittest.TestCase):
         rows[0]["verdict"] = "different"
         self.assertEqual(grades(rows)["C7"], "FAIL")
 
+    def test_c7_requires_both_lookups_for_each_expected_transaction(self):
+        rows = c7_rows(grader.C7_METHODS)
+        second = "0x" + "21" * 32
+        # All transaction lookup method names are present, but only for TX.
+        self.assertFalse(grader.complete_transaction_samples(rows, [TX, second]))
+        for method in ("eth_getTransactionByHash", "eth_getTransactionReceipt"):
+            rows.append(dict(c7_rows([method])[0], params=[second]))
+        self.assertTrue(grader.complete_transaction_samples(rows, [TX, second]))
+
+    def test_full_block_planning_reply_checks_root_and_ordered_roster(self):
+        def issue(value):
+            return grader.full_block_problem([{"url": node_test.LITEPULSE, "params": [HASH, True],
+                                               "reply": result(value)}], PIN, node_test.LITEPULSE)
+
+        self.assertIsNone(issue(FULL))
+        different = "0x" + "10" * 32
+        for block in (dict(FULL, hash=different), dict(FULL, number="0x11"),
+                      dict(FULL, stateRoot=different), dict(FULL, transactions=[]),
+                      dict(FULL, transactions=[dict(FULL["transactions"][0], hash=different)])):
+            self.assertEqual(issue(block)[0], "FAIL")
+
+
     def test_c7_rejects_both_nodes_agreeing_on_the_wrong_selection_or_transaction(self):
         for method, params, value in (
             ("eth_getBlockByNumber", ["0x11", False], dict(BLOCK, number="0x11")),
@@ -198,6 +221,16 @@ class LaunchdEvidenceTest(unittest.TestCase):
         self.assertIsNone(grader.listener_pid("p81\np82\n"))
         self.assertIsNone(grader.listener_pid("p81\npbad\n"))
 
+    def test_stack_needs_positive_listeners_and_changed_identities(self):
+        self.assertEqual(grader.exact_listener("p8\nn127.0.0.1:8551\n", 8551), 8)
+        self.assertIsNone(grader.exact_listener("p8\nn127.0.0.1:8551\np9\nn*:8551\n", 8551))
+        self.assertIsNone(grader.exact_listener("p8\n", 8551))
+        before = {"generation": "1-2", "supervisor": 7, "rpc": 8, "lighthouse": 9}
+        after = {"generation": "1-2", "supervisor": 11, "rpc": 12, "lighthouse": 13}
+        self.assertTrue(grader.different_stack(before, after))
+        self.assertFalse(grader.different_stack(before, dict(after, lighthouse=9)))
+        self.assertFalse(grader.different_stack(before, before))
+
 
 GOOD_ROOT = BLOCK["stateRoot"]
 BAD_ROOT = "0x" + "01" * 32
@@ -211,6 +244,8 @@ def fake_driver(roots_by_query):
     queries = []
 
     def call(url, method, params, *args, **kwargs):
+        if method == "eth_getBlockByHash" and params == [HASH, True]:
+            return result(FULL)
         index = len(queries) // 2
         queries.append(url)
         root = roots_by_query[min(index, len(roots_by_query) - 1)] if url == driver.LITEPULSE else GOOD_ROOT
@@ -232,6 +267,27 @@ def fake_driver(roots_by_query):
 
 
 class OriginalRepliesTest(unittest.TestCase):
+    def test_full_block_failure_is_saved_before_the_driver_can_plan(self):
+        driver = fake_driver([GOOD_ROOT])
+        call = driver.call
+        bad = result(dict(FULL, stateRoot=BAD_ROOT, transactions=[]))
+
+        def call_bad(url, method, params, *args, **kwargs):
+            return bad if method == "eth_getBlockByHash" else call(url, method, params, *args, **kwargs)
+
+        def one_round(params, directory):
+            driver.shared_block(params.reference)
+            self.assertIsNone(driver.call(driver.LITEPULSE, "eth_getBlockByHash", [HASH, True])["result"])
+            return 1, True
+
+        driver.call, driver.one_round = call_bad, one_round
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch("builtins.print"):
+                self.assertEqual(grader.run_round(driver, "round-1", out), 1)
+            saved = json.loads((out / "round-1-attempt-1.canonical.json").read_text())
+            self.assertEqual(saved["full_blocks"][0]["reply"], bad)
+
     def test_a_state_root_failure_stays_a_failure_when_a_later_query_agrees(self):
         driver = fake_driver([BAD_ROOT, GOOD_ROOT])
         with tempfile.TemporaryDirectory() as directory:
@@ -304,6 +360,7 @@ class OriginalRepliesTest(unittest.TestCase):
 
                 def one_round(params, directory):
                     driver.shared_block(params.reference)
+                    driver.call(driver.LITEPULSE, "eth_getBlockByHash", [HASH, True])
                     (directory / f"{params.round}.jsonl").write_text("")
                     driver.call(driver.LITEPULSE, "eth_sendRawTransaction", ["0x00"])
                     driver.call(driver.LITEPULSE, "eth_getBlockByNumber", ["0x10", False])
@@ -314,6 +371,36 @@ class OriginalRepliesTest(unittest.TestCase):
                 with patch("builtins.print") as printed:
                     self.assertEqual(grader.run_round(driver, "round-2", out, evidence=lambda when: None), 2)
                 self.assertIn("round 1's", " ".join(str(call) for call in printed.call_args_list))
+
+    def test_spacing_refuses_a_wait_that_would_spend_the_cleanup_reserve(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "round-1.started").write_text("1000.000\n")
+            (out / "round-1.jsonl").touch()
+            (out / "round-1.grades.json").write_text(json.dumps({"code": 0, "height": "0x10"}))
+            with patch.object(grader.time, "time", return_value=1000), patch.object(grader.time, "sleep") as sleep:
+                deadline = grader.time.monotonic() + grader.ROUND_SPACING_SECONDS / 2
+                with self.assertRaises(grader.DeadlineExpired):
+                    grader.run_round(fake_driver([GOOD_ROOT]), "round-2", out, wait_for_spacing=True, deadline=deadline)
+                sleep.assert_not_called()
+
+    def test_expired_cli_still_runs_the_caller_cleanup_trap(self):
+        executable = Path(grader.__file__).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            command = ["/bin/sh", "-c", '''set -e
+out=$1
+trap 'touch "$out/cleanup-ran"' 0
+shift
+exec_status=0
+"$@" || exec_status=$?
+exit "$exec_status"
+''', "sh", str(out), sys.executable, "-I", "-S", "-B", str(executable), "--deadline", "0",
+                       "--port", "8545", "--out", str(out), "--pr-checkout", str(out), "--round", "round-1"]
+            run = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertTrue((out / "cleanup-ran").is_file(), run.stderr)
+            self.assertFalse((out / "round-1.started").exists())
 
 
 class ExportTest(unittest.TestCase):

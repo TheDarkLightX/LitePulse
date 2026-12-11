@@ -1,19 +1,19 @@
-//! The LaunchAgent's single supervisor. Both children use the generation
-//! selected by the launcher, even if the current link later changes.
+//! Selects the generation and supervises its RPC child and Beacon launcher.
 
 use std::{
-    collections::BTreeMap,
-    os::unix::fs::FileExt,
+    io::{PipeWriter, pipe},
+    os::unix::process::CommandExt,
     process::{Child, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
 };
 
 use litepulse::disk::{DiskGuard, DiskLimits, DiskUsage, POLL_INTERVAL};
 use rustix::{
-    fs::fstatvfs,
+    fs::{fcntl_getfl, fcntl_setfl, fstatvfs},
     process::{Pid, Signal, kill_process},
 };
 use signal_hook::{
@@ -23,19 +23,24 @@ use signal_hook::{
 
 use super::*;
 
-/// The stock launcher saves its newest 64 outbound peers every 10 seconds,
-/// and gives cached peers 120 seconds to connect before checking once a minute.
-/// Retain that policy and file format for the pinned discv5 panic workaround.
-const PEER_SAVE: Duration = Duration::from_secs(10);
-const PEER_GRACE: Duration = Duration::from_secs(120);
-const PEER_RECHECK: Duration = Duration::from_secs(60);
-const PEER_CACHE_SIZE: usize = 64;
-/// The stock launcher resumes discovery below three connected peers.
-const MIN_PEERS: u64 = 3;
+const PEER_FILE: &str = "beacon-peers.txt";
 
-pub(super) fn main(root: &Path, name: &str) -> ServiceResult<i32> {
+pub(super) fn beacon_launcher() -> ServiceResult<String> {
+    const ASSIGNMENT: &str = "\nPEERS=$DATADIR/known-peers.txt\n";
+    // Reuse all of the stock policy, including its pacing and one-shot FRESH
+    // flag. On macOS the cache lives outside the shared Beacon store.
+    let (before, after) = LAUNCHER
+        .split_once(ASSIGNMENT)
+        .ok_or("The Beacon launcher changed its peer cache assignment")?;
+    if after.contains(ASSIGNMENT) {
+        return Err("The Beacon launcher assigns the peer cache more than once".into());
+    }
+    Ok(format!("{before}\nPEERS=${{LH_PEERS_FILE:?}}\n{after}"))
+}
+
+pub(super) fn main(root: &Path, seed: &str) -> ServiceResult<i32> {
     let instance = Instance::current(Instant::now() + BEACON_DEADLINE)?;
-    if instance.root != root || !valid_generation(name) {
+    if instance.root != root || !valid_generation(seed) {
         return Err("The LaunchAgent must run a generation of the fixed account root".into());
     }
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -43,64 +48,133 @@ pub(super) fn main(root: &Path, name: &str) -> ServiceResult<i32> {
     flag::register(SIGINT, Arc::clone(&cancelled))?;
     let lease = regular(&root.join(RUN_LEASE), instance.uid, OFlags::RDWR)?
         .ok_or("The supervisor lease is missing")?;
-    // A second invocation must not wait through a withdrawal or deletion.
+    // Do not wait behind a controller withdrawing or deleting this job.
     lease.try_lock()?;
     let named = regular(&root.join(RUN_LEASE), instance.uid, OFlags::RDWR)?
         .ok_or("The supervisor lease was removed")?;
     same_inode(&lease, &named)?;
-    if instance.root_kind()? != RootKind::Current || !instance.owned_plist(LABEL)? {
+    if instance.root_kind()? != RootKind::Current
+        || !instance.owned_plist(LABEL)?
+        || instance
+            .root
+            .join(platform::PURGE_DIR)
+            .symlink_metadata()
+            .is_ok()
+    {
         return Err("The LitePulse LaunchAgent was withdrawn".into());
     }
-    let generation = instance.generation(name)?;
-    let gate = directory(&generation, instance.uid)?.ok_or("The generation was removed")?;
+    if env::current_exe()? != instance.layout(&instance.generation(seed)?).executable {
+        return Err("The supervisor did not enter through an installed generation".into());
+    }
+    let Some(name) = selected_generation(&instance)? else {
+        // Only an interrupted first install can have no verified fallback.
+        return Ok(0);
+    };
+    let generation = instance.generation(&name)?;
     let layout = instance.layout(&generation);
-    if env::current_exe()? != layout.executable {
-        return Err("The supervisor is not running the selected generation".into());
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
+    if name != seed {
+        regular(&layout.executable, instance.uid, OFlags::RDONLY)?
+            .ok_or("The selected supervisor executable is missing")?;
+        // A login can enter through the still-linked trial after an installer
+        // crash. Select from the record again in the verified executable.
+        // The lease is CLOEXEC. Its successor must acquire it before admission.
+        return Err(Command::new(&layout.executable)
+            .args(["service", "--supervise"])
+            .arg(root)
+            .arg(name)
+            .exec()
+            .into());
     }
     let mut admission = Admission {
         instance: &instance,
-        name,
-        gate,
+        name: &name,
+        gate: directory(&generation, instance.uid)?.ok_or("The generation was removed")?,
         committed: false,
     };
-    if !admission.allowed()? {
-        // The installer disappeared before committing. A service command will
-        // restore the last verified generation. Leave this job idle until then.
-        return Ok(0);
+    for path in [layout.lighthouse(), layout.launcher()] {
+        regular(&path, instance.uid, OFlags::RDONLY)?
+            .ok_or("The Beacon program or launcher is missing")?;
     }
-    regular(&layout.lighthouse(), instance.uid, OFlags::RDONLY)?
-        .ok_or("The installed Lighthouse executable is missing")?;
     regular(&layout.secret(), instance.uid, OFlags::RDONLY)?
-        .filter(|secret| secret.metadata().is_ok_and(|info| info.mode() & 0o077 == 0))
-        .ok_or("The Engine JWT file is missing or its permissions are unsafe")?;
-    let saved = instance.generation_record(name)?;
+        .filter(|secret| {
+            secret
+                .metadata()
+                .is_ok_and(|info| info.mode() & 0o777 == 0o600)
+        })
+        .ok_or("The Engine JWT file is missing or its mode is not 0600")?;
+    platform::store_directory(root, &instance.store(), instance.uid)?
+        .ok_or("The Beacon store is missing")?;
+    let saved = instance.generation_record(&name)?;
+    let peers = prepare_peer_cache(&instance)?;
     let [rpc_log, beacon_log, supervisor_log] = instance
         .log_paths()
-        .map(|path| Log::open(path, instance.uid));
+        .map(|path| Log::start(path, instance.uid));
     let disk = DiskGuard::new(
         instance.data().join("litepulse"),
-        vec![instance.data().join("lighthouse")],
+        vec![instance.store()],
         DiskLimits::default(),
     )?;
     let mut stack = Stack {
         instance: &instance,
+        lease: &lease,
         layout,
         saved,
+        peers,
         cancelled,
-        disk,
-        logs: [rpc_log?, beacon_log?, supervisor_log?],
+        disk: Arc::new(disk),
+        rpc_log: rpc_log?,
+        beacon_log: beacon_log?,
+        supervisor_log: supervisor_log?,
         rpc: None,
-        beacon: None,
+        launcher: None,
     };
-    let result = stack.run(&mut admission);
+    fcntl_setfl(
+        &stack.supervisor_log,
+        fcntl_getfl(&stack.supervisor_log)? | OFlags::NONBLOCK,
+    )?;
+    let result = stack.run(&mut admission, &generation.join(SERVING));
     let stopped = stack.stop_pair();
     if let Err(error) = &result {
         stack.note(&error.to_string());
     }
-    // If the children could not be reaped, launchd tears down the job's
-    // process group. Keep that failure distinct from a deliberate idle exit.
+    // launchd tears down the job's process group if a child cannot be reaped.
     stopped?;
     result
+}
+
+fn lease_held(gate: &File) -> io::Result<bool> {
+    match gate.try_lock() {
+        Ok(()) => {
+            gate.unlock()?;
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn selected_generation(instance: &Instance) -> ServiceResult<Option<String>> {
+    let state = instance.state()?;
+    if let Some(pending) = state.pending {
+        if let Some(gate) = directory(&instance.generation(&pending.generation)?, instance.uid)?
+            && lease_held(&gate)?
+        {
+            return Ok(Some(pending.generation));
+        }
+        // The installer publishes the commit record before releasing its lease.
+        return Ok(instance.state()?.verified);
+    }
+    Ok(state.verified)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionMode {
+    Verified,
+    Fallback,
+    Trial,
 }
 
 struct Admission<'a> {
@@ -111,124 +185,247 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn allowed(&mut self) -> ServiceResult<bool> {
+    fn mode(&mut self) -> ServiceResult<AdmissionMode> {
         if self.committed {
-            return Ok(true);
+            return Ok(AdmissionMode::Verified);
         }
-        let installer_alive = match self.gate.try_lock() {
-            Ok(()) => {
-                self.gate.unlock()?;
-                false
-            }
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        };
-        // Read after trying the lease: its release after commit cannot make a
-        // supervisor reject a generation it sees in verified.
+        // Read after sampling the lease, so release after commit cannot hide
+        // the new verified record. A running verified supervisor holds the
+        // runtime lease and the next installer must acquire it to set pending.
+        let installer_alive = lease_held(&self.gate)?;
         let state = self.instance.state()?;
-        self.committed = state.verified.as_deref() == Some(self.name);
-        Ok(self.committed
-            || (installer_alive
-                && state
-                    .pending
-                    .is_some_and(|pending| pending.generation == self.name)))
+        if state.verified.as_deref() == Some(self.name) {
+            self.committed = state.pending.is_none() && !installer_alive;
+            return Ok(if self.committed {
+                AdmissionMode::Verified
+            } else {
+                AdmissionMode::Fallback
+            });
+        }
+        if installer_alive
+            && state
+                .pending
+                .is_some_and(|pending| pending.generation == self.name)
+        {
+            return Ok(AdmissionMode::Trial);
+        }
+        Err("Activation lease ended before commit; restarting from the verified generation".into())
     }
+}
+
+fn saved_peers(file: File) -> io::Result<Option<Vec<u8>>> {
+    // The launcher passes the cached addresses as command arguments. A cache
+    // that exhausts Darwin's argument space cannot have come from a usable run.
+    let mut bytes = Vec::new();
+    file.take(platform::DARWIN_ARG_MAX as u64)
+        .read_to_end(&mut bytes)?;
+    let valid = bytes.len() < platform::DARWIN_ARG_MAX
+        && std::str::from_utf8(&bytes).is_ok_and(|text| {
+            text.lines().all(|line| {
+                line.split_once(' ').is_some_and(|(peer, address)| {
+                    !peer.is_empty()
+                        && peer.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        && address.starts_with('/')
+                        && address
+                            .bytes()
+                            .all(|byte| byte.is_ascii_graphic() && !b",*?[".contains(&byte))
+                })
+            })
+        });
+    Ok(valid.then_some(bytes))
+}
+
+fn prepare_peer_cache(instance: &Instance) -> ServiceResult<PathBuf> {
+    let path = instance.data().join(PEER_FILE);
+    // Stock save_peers writes this staging name before replacing the cache.
+    regular(
+        &path.with_file_name(format!("{PEER_FILE}.tmp")),
+        instance.uid,
+        OFlags::RDONLY,
+    )?;
+    if let Some(cache) = regular(&path, instance.uid, OFlags::RDONLY)? {
+        if saved_peers(cache)?.is_none() {
+            write_atomic(&path, b"")?;
+        }
+    } else if let Some(old) = regular(
+        &instance.store().join("known-peers.txt"),
+        instance.uid,
+        OFlags::RDONLY,
+    )? && let Some(bytes) = saved_peers(old)?
+    {
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(path)
 }
 
 struct Stack<'a> {
     instance: &'a Instance,
+    lease: &'a File,
     layout: Layout,
     saved: SavedRecord,
+    peers: PathBuf,
     cancelled: Arc<AtomicBool>,
-    disk: DiskGuard,
-    logs: [Log; LOG_NAMES.len()],
+    disk: Arc<DiskGuard>,
+    rpc_log: PipeWriter,
+    beacon_log: PipeWriter,
+    supervisor_log: PipeWriter,
     rpc: Option<Child>,
-    beacon: Option<Child>,
+    launcher: Option<Child>,
+}
+
+struct Sample {
+    task: JoinHandle<Result<DiskUsage, String>>,
+    reopened: Option<u32>,
 }
 
 impl Stack<'_> {
-    fn run(&mut self, admission: &mut Admission<'_>) -> ServiceResult<i32> {
-        let mut discovery = true;
-        let mut next_check = Instant::now();
-        let mut save_at = Instant::now();
-        let mut find_at = Instant::now();
-        let mut known = self.read_peers().unwrap_or_default();
-        loop {
-            if self.cancelled.load(Ordering::Relaxed) || !admission.allowed()? {
-                return Ok(0);
-            }
-            if let Some(exit) = exited(&mut self.rpc)? {
+    fn run(&mut self, admission: &mut Admission<'_>, acknowledgment: &Path) -> ServiceResult<i32> {
+        let marker = self.instance.data().join(BEACON_RECHECKPOINT);
+        while !self.cancelled.load(Ordering::Relaxed) {
+            let mode = admission.mode()?;
+            let usage = self.disk.measure()?;
+            self.check_execution(usage)?;
+            let over = usage.watched > self.budget();
+            let prior_attempt = regular(&marker, self.instance.uid, OFlags::RDONLY)?.is_some();
+            if over && mode == AdmissionMode::Trial {
                 return Err(
-                    format!("LitePulse exited ({exit}); launchd will restart the stack").into(),
+                    "The Beacon store exceeds the trial budget. The verified store was kept".into(),
                 );
             }
-            if let Some(exit) = exited(&mut self.beacon)? {
-                self.note(&format!(
-                    "Lighthouse exited ({exit}); restarting on the existing database"
-                ));
-                discovery = known.is_empty();
+            let recheckpoint = over && mode == AdmissionMode::Verified;
+            if recheckpoint && prior_attempt {
+                self.budget_blocked();
+                return Ok(0);
             }
-            let now = Instant::now();
-            if self.beacon.is_none() || now >= next_check {
-                let usage = self.measure()?;
-                if usage.watched > self.budget() && (self.beacon.is_some() || self.rpc.is_some()) {
-                    self.note(&format!(
-                        "Beacon use is {} bytes, above its {} byte budget; re-checkpointing",
-                        usage.watched,
-                        self.budget()
-                    ));
-                    self.stop_pair()?;
-                }
-                for log in &self.logs {
-                    if let Err(error) = log.rotate(self.instance.uid) {
-                        self.note(&format!(
-                            "Log rotation for {} skipped: {error}",
-                            log.path.display()
-                        ));
-                    }
-                }
-                next_check = Instant::now() + POLL_INTERVAL;
+            if !self.start_pair(admission, recheckpoint, &marker)? {
+                return Ok(0);
+            }
+            if !self.monitor(
+                admission,
+                acknowledgment,
+                &marker,
+                recheckpoint || prior_attempt,
+            )? {
+                return Ok(0);
+            }
+            self.stop_pair()?;
+        }
+        Ok(0)
+    }
 
-                if self.beacon.is_none() {
-                    if !self.start_beacon(discovery, &known, admission)? {
-                        return Ok(0);
+    /// True requests maintenance after both children stop. Scans run off the
+    /// supervision loop so a slow volume cannot delay either child's TERM.
+    fn monitor(
+        &mut self,
+        admission: &mut Admission<'_>,
+        acknowledgment: &Path,
+        marker: &Path,
+        mut attempted: bool,
+    ) -> ServiceResult<bool> {
+        let mut next_sample = Instant::now() + POLL_INTERVAL;
+        let mut sample: Option<Sample> = None;
+        let mut acknowledged = None;
+        let mut rebuilding: Option<Instant> = None;
+        let mut clear_attempt: Option<JoinHandle<io::Result<()>>> = None;
+        while !self.cancelled.load(Ordering::Relaxed) {
+            let mode = admission.mode()?;
+            for (program, child) in [
+                ("LitePulse", &mut self.rpc),
+                ("Lighthouse launcher", &mut self.launcher),
+            ] {
+                if let Some(exit) = exited(child)? {
+                    return Err(format!(
+                        "{program} exited ({exit}); launchd will restart the stack"
+                    )
+                    .into());
+                }
+            }
+            if mode == AdmissionMode::Trial {
+                self.acknowledge(admission, acknowledgment, &mut acknowledged)?;
+            }
+            if attempted && mode == AdmissionMode::Verified && rebuilding.is_none() {
+                rebuilding = Some(
+                    Instant::now()
+                        .checked_add(self.saved.startup_wait)
+                        .ok_or("Invalid saved startup wait")?,
+                );
+            }
+            if rebuilding.is_some_and(|deadline| remaining(deadline).is_err()) {
+                self.budget_blocked();
+                return Ok(false);
+            }
+            if sample
+                .as_ref()
+                .is_some_and(|sample| sample.task.is_finished())
+            {
+                let Sample { task, reopened } = sample.take().unwrap();
+                let usage = task
+                    .join()
+                    .map_err(|_| "Beacon store accounting stopped")??;
+                self.check_execution(usage)?;
+                let over = usage.watched > self.budget();
+                if let Some(deadline) = rebuilding {
+                    if reopened.is_some()
+                        && tolerate_timeout(
+                            self.beacon_pid(deadline.min(Instant::now() + BEACON_DEADLINE)),
+                        )? == reopened
+                    {
+                        if remaining(deadline).is_err() || over {
+                            self.budget_blocked();
+                            return Ok(false);
+                        }
+                        let marker = marker.to_path_buf();
+                        clear_attempt =
+                            Some(thread::Builder::new().spawn(move || remove_file(&marker))?);
+                        attempted = false;
+                        rebuilding = None;
                     }
-                    let now = Instant::now();
-                    save_at = now + PEER_SAVE;
-                    find_at = now + PEER_GRACE;
-                }
-                if self.rpc.is_none()
-                    && !self.cancelled.load(Ordering::Relaxed)
-                    && admission.allowed()?
-                {
-                    self.rpc = Some(self.start_rpc()?);
-                }
-            }
-            let now = Instant::now();
-            let peer_deadline = now + BEACON_DEADLINE;
-            if now >= save_at {
-                save_at = now + PEER_SAVE;
-                if let Err(error) = self.save_peers(&mut known, peer_deadline) {
-                    self.note(&format!("Beacon peer cache was not updated: {error}"));
+                } else if over {
+                    match mode {
+                        AdmissionMode::Trial => {
+                            return Err("The Beacon store grew above the trial budget".into());
+                        }
+                        AdmissionMode::Verified => return Ok(true),
+                        AdmissionMode::Fallback => (),
+                    }
                 }
             }
-            if !discovery && now >= find_at && !self.cancelled.load(Ordering::Relaxed) {
-                find_at = now + PEER_RECHECK;
-                let beacon = Beacon::new(&self.saved.record.beacon_url(), BEACON_BYTES)?;
-                if beacon.peer_count(peer_deadline).unwrap_or_default() < MIN_PEERS {
-                    self.note(
-                        "Too few cached peers are connected; restarting Lighthouse with discovery",
-                    );
-                    stop_beacon(&mut self.beacon)?;
-                    discovery = true;
+            if clear_attempt
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+            {
+                clear_attempt
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| "Beacon attempt record cleanup stopped")??;
+            }
+            if sample.is_none() && clear_attempt.is_none() {
+                if let Some(deadline) = rebuilding {
+                    // Measure after the same Lighthouse process has reopened
+                    // the store and serves a non-optimistic, synced head.
+                    let until = deadline.min(Instant::now() + BEACON_DEADLINE);
+                    if let Some(pid) = self.usable_beacon(until)? {
+                        sample = Some(self.sample(Some(pid))?);
+                    }
+                } else if Instant::now() >= next_sample {
+                    sample = Some(self.sample(None)?);
+                    next_sample = Instant::now() + POLL_INTERVAL;
                 }
             }
             thread::sleep(UNLOAD_POLL);
         }
+        Ok(false)
     }
 
-    fn measure(&self) -> ServiceResult<DiskUsage> {
-        let usage = self.disk.measure()?;
+    fn sample(&self, reopened: Option<u32>) -> io::Result<Sample> {
+        let disk = Arc::clone(&self.disk);
+        let task = thread::Builder::new()
+            .spawn(move || disk.measure().map_err(|error| error.to_string()))?;
+        Ok(Sample { task, reopened })
+    }
+
+    fn check_execution(&self, usage: DiskUsage) -> ServiceResult<()> {
         if usage.execution > DEFAULT_EXECUTION_LIMIT {
             return Err(format!(
                 "Execution data uses {} bytes and exceeds its {} byte limit",
@@ -236,7 +433,7 @@ impl Stack<'_> {
             )
             .into());
         }
-        Ok(usage)
+        Ok(())
     }
 
     fn budget(&self) -> u64 {
@@ -244,180 +441,174 @@ impl Stack<'_> {
     }
 
     fn note(&self, text: &str) {
-        let mut log = &self.logs[2].file;
-        if writeln!(log, "litepulse supervisor: {text}").is_err() {
-            eprintln!("litepulse supervisor: {text}");
-        }
+        let _ =
+            (&self.supervisor_log).write_all(format!("litepulse supervisor: {text}\n").as_bytes());
     }
 
-    fn start_rpc(&self) -> ServiceResult<Child> {
-        self.logs[0].spawn(rpc_command(&self.layout, &self.saved), self.instance.uid)
+    fn budget_blocked(&self) {
+        self.note(&format!("Beacon re-checkpoint did not produce a usable store within {} bytes and {} seconds. Move retained files out of {} and run service start.", self.budget(), self.saved.startup_wait.as_secs(), self.instance.store().display()));
     }
 
-    fn start_beacon(
+    fn start_pair(
         &mut self,
-        discovery: bool,
-        known: &BTreeMap<String, String>,
         admission: &mut Admission<'_>,
+        recheckpoint: bool,
+        marker: &Path,
     ) -> ServiceResult<bool> {
-        // Re-check even for a warm restart, before spawning either child on
-        // a new supervisor run. The execution guard uses this same accounting.
-        let usage = self.measure()?;
-        let marker = self.instance.data().join(BEACON_RECHECKPOINT);
-        let over_budget = usage.watched > self.budget();
-        if over_budget {
-            if regular(&marker, self.instance.uid, OFlags::RDONLY)?.is_some() {
-                self.budget_blocked(usage.watched);
-                return Ok(false);
+        if recheckpoint {
+            let named = regular(
+                &self.instance.root.join(RUN_LEASE),
+                self.instance.uid,
+                OFlags::RDONLY,
+            )?
+            .ok_or("The supervisor lease was removed before re-checkpointing")?;
+            same_inode(self.lease, &named)?;
+            if self.instance.root_kind()? != RootKind::Current {
+                return Err("The LitePulse root changed before re-checkpointing".into());
             }
+            // Flush the visible verified record's directory before touching the
+            // store, including if the installer exited during its final sync.
+            platform::open_dir(&self.instance.root)?.sync_all()?;
             platform::check_recheckpoint(
-                &self.instance.data().join("lighthouse"),
+                &self.instance.root,
+                &self.instance.store(),
                 self.instance.uid,
             )?;
-            // Durable before --purge-db. A crash or unsuccessful purge cannot
-            // trigger another destructive retry while the overage persists.
-            write_atomic(&marker, b"Beacon re-checkpoint started\n")?;
-            self.note(&format!(
-                "Beacon use is {} bytes; starting once with --purge-db",
-                usage.watched
-            ));
-        } else {
-            remove_file(&marker)?;
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            // This record must be durable before Lighthouse can purge. An
+            // unclean exit at this boundary leaves an uncertain attempt.
+            write_atomic(marker, b"Beacon re-checkpoint admitted\n")?;
         }
-        if self.cancelled.load(Ordering::Relaxed) || !admission.allowed()? {
+        let launcher = self.beacon_command(recheckpoint);
+        admission.mode()?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            if recheckpoint {
+                remove_file(marker)?;
+            }
             return Ok(false);
         }
+        match spawn(launcher, &self.beacon_log) {
+            Ok(child) => self.launcher = Some(child),
+            Err(error) => {
+                if recheckpoint {
+                    remove_file(marker)?;
+                }
+                return Err(error.into());
+            }
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        admission.mode()?;
+        self.rpc = Some(spawn(
+            rpc_command(&self.layout, &self.saved),
+            &self.rpc_log,
+        )?);
+        Ok(true)
+    }
+
+    fn beacon_command(&self, recheckpoint: bool) -> Command {
         let record = &self.saved.record;
         let (network, checkpoint) = record.consensus();
-        let mut command = Command::new(self.layout.lighthouse());
+        let mut command = Command::new("/bin/sh");
         command
-            .args(["bn", &format!("--network={network}")])
-            .arg(option_path(
-                "--datadir=",
-                &self.instance.data().join("lighthouse"),
-            ))
-            .arg(format!(
-                "--execution-endpoint=http://127.0.0.1:{}",
-                record.engine_port
-            ))
-            .arg(option_path("--execution-jwt=", &self.instance.secret()))
-            .args([
-                &format!("--checkpoint-sync-url={checkpoint}"),
-                "--http",
-                "--http-address=127.0.0.1",
-                &format!("--http-port={}", record.beacon_port),
-                &format!("--port={}", record.p2p_port),
-                &format!("--target-peers={}", LIGHTHOUSE_TARGET_PEERS),
-                "--prune-payloads=true",
-                "--logfile-max-number=0",
-                &format!("--suggested-fee-recipient={PROBE_ADDRESS}"),
-                LIGHTHOUSE_NO_DEPOSITS,
-                "--disable-upnp",
-                "--disable-enr-auto-update",
-            ]);
-        if !known.is_empty() {
-            let addresses = known
-                .values()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(",");
-            command.arg(format!("--libp2p-addresses={addresses}"));
-            if !discovery {
-                command.arg("--disable-discovery");
-            }
-        }
-        if over_budget {
-            command.arg("--purge-db");
-        }
-        self.beacon = Some(self.logs[1].spawn(command, self.instance.uid)?);
-        if !over_budget {
-            return Ok(true);
-        }
-        let deadline = Instant::now() + STARTUP_WAIT;
-        loop {
-            if self.cancelled.load(Ordering::Relaxed) || !admission.allowed()? {
-                return Ok(false);
-            }
-            let bytes = self.measure()?.watched;
-            if bytes <= self.budget() {
-                remove_file(&marker)?;
-                return Ok(true);
-            }
-            if Instant::now() >= deadline || exited(&mut self.beacon)?.is_some() {
-                self.budget_blocked(bytes);
-                return Ok(false);
-            }
-            thread::sleep(UNLOAD_POLL.min(remaining(deadline).unwrap_or_default()));
-        }
+            .arg(self.layout.launcher())
+            .env_clear()
+            .env("PATH", SYSTEM_PATH)
+            .env("LH_BINARY", self.layout.lighthouse())
+            .env("LH_DATADIR", self.instance.store())
+            .env("LH_PEERS_FILE", &self.peers)
+            .env("LH_NETWORK", network)
+            .env("LH_CHECKPOINT_URL", checkpoint)
+            .env(
+                "LH_EXECUTION_ENDPOINT",
+                format!("http://127.0.0.1:{}", record.engine_port),
+            )
+            .env("LH_JWT", self.instance.secret())
+            .env("LH_HTTP_ADDRESS", "127.0.0.1")
+            .env("LH_HTTP_PORT", record.beacon_port.to_string())
+            .env("LH_P2P_PORT", record.p2p_port.to_string())
+            .env("LH_DB_BUDGET_MB", "0")
+            .env("CL_TARGET_PEERS", LIGHTHOUSE_TARGET_PEERS)
+            .env("FEE_RECIPIENT", PROBE_ADDRESS)
+            .env(
+                "LIGHTHOUSE_EXTRA_FLAGS",
+                format!("{LIGHTHOUSE_NO_DEPOSITS} --disable-upnp --disable-enr-auto-update"),
+            )
+            .env(
+                "LH_FRESH_START",
+                if recheckpoint { "true" } else { "false" },
+            );
+        command
     }
 
-    fn budget_blocked(&self, bytes: u64) {
-        self.note(&format!(
-            "Beacon re-checkpoint did not bring {} under budget ({bytes} > {} bytes).             Move retained files out of the Beacon data directory, then run service start.",
-            self.instance.data().join("lighthouse").display(), self.budget(),
-        ));
-    }
-
-    fn read_peers(&self) -> ServiceResult<BTreeMap<String, String>> {
-        let path = self.instance.data().join("lighthouse/known-peers.txt");
-        let peers = read_text(&path, self.instance.uid)?.unwrap_or_default();
-        Ok(peers
-            .lines()
-            .filter_map(|line| {
-                let (id, address) = line.split_once(' ')?;
-                peer_entry(id, address)
-            })
-            .take(PEER_CACHE_SIZE)
-            .collect())
-    }
-
-    fn save_peers(
-        &self,
-        known: &mut BTreeMap<String, String>,
-        deadline: Instant,
-    ) -> ServiceResult<()> {
-        let address = (Ipv4Addr::LOCALHOST, self.saved.record.beacon_port).into();
-        let answer = match exchange_until(
-            address,
-            "GET /eth/v1/node/peers?state=connected&direction=outbound HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    fn beacon_pid(&self, deadline: Instant) -> ServiceResult<Option<u32>> {
+        listener(
+            (Ipv4Addr::LOCALHOST, self.saved.record.beacon_port).into(),
+            self.launcher.as_ref().unwrap().id(),
+            &self.layout.lighthouse(),
             deadline,
-        ) {
-            Ok(answer) if answer.code == 200 => answer,
-            _ => return Ok(()),
+        )
+    }
+
+    fn usable_beacon(&self, deadline: Instant) -> ServiceResult<Option<u32>> {
+        let observation = (|| {
+            let Some(pid) = self.beacon_pid(deadline)? else {
+                return Ok(None);
+            };
+            let beacon = Beacon::new(&self.saved.record.beacon_url(), BEACON_BYTES)?;
+            let usable = beacon
+                .syncing(deadline)
+                .is_ok_and(|sync| !sync.is_syncing && !sync.is_optimistic);
+            Ok((usable && self.beacon_pid(deadline)? == Some(pid)).then_some(pid))
+        })();
+        tolerate_timeout(observation)
+    }
+
+    fn acknowledge(
+        &mut self,
+        admission: &mut Admission<'_>,
+        path: &Path,
+        acknowledged: &mut Option<ServingPair>,
+    ) -> ServiceResult<()> {
+        let deadline = Instant::now() + BEACON_DEADLINE;
+        let rpc = self.rpc.as_ref().unwrap().id();
+        let launcher = self.launcher.as_ref().unwrap().id();
+        let observe = || {
+            ServingPair::observe(
+                &self.saved.record,
+                &self.layout,
+                std::process::id(),
+                launcher,
+                deadline,
+            )
         };
-        let value: Value = serde_json::from_slice(&answer.body)?;
-        let Some(peers) = value["data"].as_array() else {
-            return Ok(());
-        };
-        let mut newest = peers
-            .iter()
-            .filter_map(|peer| {
-                peer_entry(
-                    peer["peer_id"].as_str()?,
-                    peer["last_seen_p2p_address"].as_str()?,
-                )
-            })
-            .take(PEER_CACHE_SIZE)
-            .collect::<BTreeMap<_, _>>();
-        if newest.is_empty() {
-            return Ok(());
-        }
-        for (id, address) in known.iter() {
-            if newest.len() == PEER_CACHE_SIZE {
-                break;
+        let observation = (|| {
+            let Some(pair) = observe()? else {
+                return Ok(None);
+            };
+            if pair.rpc != rpc
+                || Some(pair) == *acknowledged
+                || readiness_until(self.saved.record.listen, deadline).is_err()
+                || Beacon::new(&self.saved.record.beacon_url(), BEACON_BYTES)?
+                    .syncing(deadline)
+                    .is_err()
+            {
+                return Ok(None);
             }
-            newest.entry(id.clone()).or_insert_with(|| address.clone());
-        }
-        if *known != newest {
-            let text: String = newest
-                .iter()
-                .map(|(id, address)| format!("{id} {address}\n"))
-                .collect();
-            write_atomic(
-                &self.instance.data().join("lighthouse/known-peers.txt"),
-                text.as_bytes(),
-            )?;
-            *known = newest;
+            Ok((observe()? == Some(pair)).then_some(pair))
+        })();
+        if let Some(pair) = tolerate_timeout(observation)?
+            && !self.cancelled.load(Ordering::Relaxed)
+            && admission.mode()? == AdmissionMode::Trial
+            && self.rpc.as_mut().unwrap().try_wait()?.is_none()
+            && self.launcher.as_mut().unwrap().try_wait()?.is_none()
+            && remaining(deadline).is_ok()
+        {
+            write_atomic(path, &serde_json::to_vec(&pair)?)?;
+            *acknowledged = Some(pair);
         }
         Ok(())
     }
@@ -426,13 +617,33 @@ impl Stack<'_> {
         let now = Instant::now();
         // Both receive TERM before waiting for either, with parallel grace periods.
         let rpc = terminate(&mut self.rpc);
-        let beacon = terminate(&mut self.beacon);
+        let beacon = terminate(&mut self.launcher);
         let rpc_wait = reap(&mut self.rpc, now + RPC_GRACE);
-        let beacon_wait = reap(&mut self.beacon, now + BEACON_GRACE);
-        // Reap LitePulse at its own deadline even if Lighthouse needs its full window.
+        let beacon_wait = reap(&mut self.launcher, now + BEACON_GRACE);
         rpc.and(beacon).and(rpc_wait).and(beacon_wait)?;
         Ok(())
     }
+}
+
+fn tolerate_timeout<T>(result: ServiceResult<Option<T>>) -> ServiceResult<Option<T>> {
+    match result {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+fn spawn(mut command: Command, log: &PipeWriter) -> io::Result<Child> {
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .spawn()
 }
 
 pub(super) fn rpc_command(layout: &Layout, saved: &SavedRecord) -> Command {
@@ -463,29 +674,6 @@ pub(super) fn rpc_command(layout: &Layout, saved: &SavedRecord) -> Command {
     command
 }
 
-fn option_path(prefix: &str, path: &Path) -> OsString {
-    let mut option = OsString::from(prefix);
-    option.push(path);
-    option
-}
-
-fn peer_entry(id: &str, address: &str) -> Option<(String, String)> {
-    if id.is_empty()
-        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        || !address.starts_with('/')
-        || address.contains(',')
-        || address.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    let address = if address.contains("/p2p/") {
-        address.to_owned()
-    } else {
-        format!("{address}/p2p/{id}")
-    };
-    Some((id.to_owned(), address))
-}
-
 fn exited(process: &mut Option<Child>) -> io::Result<Option<std::process::ExitStatus>> {
     let status = match process {
         Some(child) => child.try_wait()?,
@@ -498,7 +686,11 @@ fn exited(process: &mut Option<Child>) -> io::Result<Option<std::process::ExitSt
 }
 
 fn terminate(process: &mut Option<Child>) -> io::Result<()> {
-    exited(process)?;
+    if exited(process)?.is_some() {
+        return Err(io::Error::other(
+            "A child already exited; launchd must reap the job's descendants",
+        ));
+    }
     if let Some(child) = process {
         let pid = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?)
             .ok_or_else(|| io::Error::other("invalid child PID"))?;
@@ -511,125 +703,120 @@ fn terminate(process: &mut Option<Child>) -> io::Result<()> {
 }
 
 fn reap(process: &mut Option<Child>, deadline: Instant) -> io::Result<()> {
-    while process.is_some() {
-        exited(process)?;
-        if process.is_none() {
-            break;
+    while let Some(child) = process.as_mut() {
+        if let Some(status) = child.try_wait()? {
+            *process = None;
+            if !status.success() && status.code().is_none() {
+                return Err(io::Error::other(
+                    "A child died by signal; launchd must reap the job's descendants",
+                ));
+            }
+            return Ok(());
         }
         if let Ok(left) = remaining(deadline) {
             thread::sleep(UNLOAD_POLL.min(left));
         } else {
-            let child = process.as_mut().unwrap();
             child.kill()?;
             thread::sleep(UNLOAD_POLL);
             exited(process)?;
-            if process.is_some() {
-                return Err(io::Error::other("A child did not exit after SIGKILL"));
-            }
+            return Err(io::Error::other(
+                "A child needed SIGKILL; launchd must reap the job's descendants",
+            ));
         }
     }
     Ok(())
 }
 
-fn stop_beacon(process: &mut Option<Child>) -> io::Result<()> {
-    let deadline = Instant::now() + BEACON_GRACE;
-    let term = terminate(process);
-    term.and(reap(process, deadline))
-}
+const LOG_PAUSED: &[u8] = b"\nlitepulse: log output paused because free space is low\n";
 
 struct Log {
     path: PathBuf,
     file: File,
+    uid: u32,
+    paused: bool,
 }
 
 impl Log {
-    fn open(path: PathBuf, uid: u32) -> ServiceResult<Self> {
-        let file = regular(&path, uid, OFlags::RDWR | OFlags::APPEND)?
-            .ok_or_else(|| format!("Missing log: {}", path.display()))?;
-        Ok(Self { path, file })
-    }
-
-    fn check_inode(&self, uid: u32) -> ServiceResult<()> {
-        let named = regular(&self.path, uid, OFlags::RDONLY)?.ok_or("log file was moved")?;
-        same_inode(&self.file, &named)?;
-        if self.file.metadata()?.nlink() != 1 {
-            return Err("the open log file has another link".into());
-        }
-        Ok(())
-    }
-
-    fn spawn(&self, mut command: Command, uid: u32) -> ServiceResult<Child> {
-        self.check_inode(uid)?;
-        Ok(command
-            .stdin(Stdio::null())
-            .stdout(self.file.try_clone()?)
-            .stderr(self.file.try_clone()?)
-            .spawn()?)
-    }
-
-    fn rotate(&self, uid: u32) -> ServiceResult<()> {
-        let length = self.file.metadata()?.len();
-        if length <= LOG_LIMIT {
-            return Ok(());
-        }
-        self.check_inode(uid)?;
-        let space = fstatvfs(&self.file)?;
-        // Leave room for one new log segment after the temporary copy.
-        if space
-            .f_bavail
-            .saturating_mul(space.f_frsize)
-            .saturating_sub(length)
-            < LOG_LIMIT
-        {
-            return Err("low free space for the rotation copy".into());
-        }
-        let name = self.path.file_name().unwrap().to_string_lossy();
-        let rotated = self.path.with_file_name(format!("{name}.1"));
-        let temporary = temporary(&rotated)?;
-        remove_file(&temporary)?;
-        let result = (|| {
-            let mut output = OpenOptions::new()
-                .write(true)
+    fn open(path: PathBuf, uid: u32) -> io::Result<Self> {
+        let file = match regular(&path, uid, OFlags::WRONLY | OFlags::APPEND)? {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .append(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&temporary)?;
-            // The appending children share the file description. Positional
-            // reads leave its offset alone and stop at the sampled length.
-            let mut source = PositionalReader {
-                file: &self.file,
-                offset: 0,
-            }
-            .take(length);
-            let copied = io::copy(&mut source, &mut output)?;
-            if copied != length {
-                return Err("the log was truncated during the copy".into());
-            }
-            sync_file(&output)?;
-            self.check_inode(uid)?;
-            fs::rename(&temporary, &rotated)?;
-            platform::open_dir(self.path.parent().unwrap())?.sync_all()?;
-            // The exact source descriptor is checked again before truncation.
-            self.check_inode(uid)?;
-            self.file.set_len(0)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = remove_file(&temporary);
-        }
-        result
+                .open(&path)?,
+        };
+        Ok(Self {
+            path,
+            file,
+            uid,
+            paused: false,
+        })
     }
-}
 
-struct PositionalReader<'a> {
-    file: &'a File,
-    offset: u64,
-}
+    fn start(path: PathBuf, uid: u32) -> io::Result<PipeWriter> {
+        let mut log = Self::open(path, uid)?;
+        let (mut reader, writer) = pipe()?;
+        thread::Builder::new().spawn(move || {
+            let mut buffer = [0; SERVICE_IO_BUFFER];
+            let mut failed = false;
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) if !failed => {
+                        if let Err(error) = log.append(&buffer[..n]) {
+                            eprintln!("litepulse: stopped writing {}: {error}", log.path.display());
+                            failed = true;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(_) => break,
+                }
+            }
+        })?;
+        Ok(writer)
+    }
 
-impl Read for PositionalReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.file.read_at(buffer, self.offset)?;
-        self.offset += read as u64;
-        Ok(read)
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let space = fstatvfs(&self.file)?;
+        self.append_at_space(bytes, space.f_bavail.saturating_mul(space.f_frsize))
+    }
+
+    fn append_at_space(&mut self, bytes: &[u8], free: u64) -> io::Result<()> {
+        let info = self.file.metadata()?;
+        if info.nlink() != 1 {
+            return Err(io::Error::other("The log has another link"));
+        }
+        let length = info.len();
+        // Stop growth while the volume has less than one segment free. The
+        // segment always reserves the bytes needed for its pause diagnostic.
+        if free < LOG_LIMIT {
+            if !self.paused {
+                self.paused = true;
+                eprintln!("litepulse: log output paused for {}", self.path.display());
+                if length <= LOG_LIMIT - LOG_PAUSED.len() as u64 {
+                    self.file.write_all(LOG_PAUSED)?;
+                }
+            }
+            return Ok(());
+        }
+        self.paused = false;
+        if length.saturating_add((bytes.len() + LOG_PAUSED.len()) as u64) > LOG_LIMIT {
+            self.rotate()?;
+        }
+        self.file.write_all(bytes)
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        let named = regular(&self.path, self.uid, OFlags::RDONLY)?
+            .ok_or_else(|| io::Error::other("Log file was moved"))?;
+        same_inode(&self.file, &named)?;
+        let name = self.path.file_name().unwrap().to_string_lossy();
+        let archive = self.path.with_file_name(format!("{name}.1"));
+        fs::rename(&self.path, archive)?;
+        *self = Self::open(self.path.clone(), self.uid)?;
+        Ok(())
     }
 }
 
@@ -639,55 +826,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_candidate_needs_the_installer_lease_until_it_is_verified() {
+    fn login_selects_a_trial_only_with_its_lease() {
         let test = Sandbox::new("admission");
         let service = &test.service;
-        let name = "1-2";
+        let (verified, trial) = ("1-1", "2-2");
         ensure_directory(&service.generations(), service.uid).unwrap();
-        let dir = service.generation(name).unwrap();
+        let prior = ensure_directory(&service.generation(verified).unwrap(), service.uid).unwrap();
+        let dir = service.generation(trial).unwrap();
         let controller = ensure_directory(&dir, service.uid).unwrap();
-        controller.try_lock().unwrap();
-        let state = State {
-            verified: None,
-            pending: Some(Pending {
-                generation: name.into(),
-                previous_job: PreviousJob::Absent,
-            }),
-        };
-        service.save_state(&state).unwrap();
-        let mut admission = Admission {
-            instance: service,
-            name,
-            gate: directory(&dir, service.uid).unwrap().unwrap(),
-            committed: false,
-        };
-        assert!(admission.allowed().unwrap());
-        controller.unlock().unwrap();
-        assert!(!admission.allowed().unwrap());
         controller.try_lock().unwrap();
         service
             .save_state(&State {
-                verified: Some(name.into()),
+                verified: Some(verified.into()),
+                pending: Some(Pending {
+                    generation: trial.into(),
+                    previous_job: PreviousJob::Loaded,
+                }),
+            })
+            .unwrap();
+        let mut prior = Admission {
+            instance: service,
+            name: verified,
+            gate: prior,
+            committed: false,
+        };
+        let mut candidate = Admission {
+            instance: service,
+            name: trial,
+            gate: directory(&dir, service.uid).unwrap().unwrap(),
+            committed: false,
+        };
+        assert_eq!(
+            selected_generation(service).unwrap().as_deref(),
+            Some(trial)
+        );
+        assert_eq!(candidate.mode().unwrap(), AdmissionMode::Trial);
+        assert_eq!(prior.mode().unwrap(), AdmissionMode::Fallback);
+        controller.unlock().unwrap();
+        assert_eq!(
+            selected_generation(service).unwrap().as_deref(),
+            Some(verified)
+        );
+        assert!(candidate.mode().is_err());
+        controller.try_lock().unwrap();
+        service
+            .save_state(&State {
+                verified: Some(trial.into()),
                 pending: None,
             })
             .unwrap();
+        assert_eq!(candidate.mode().unwrap(), AdmissionMode::Fallback);
         controller.unlock().unwrap();
-        assert!(admission.allowed().unwrap());
+        assert_eq!(candidate.mode().unwrap(), AdmissionMode::Verified);
     }
 
     #[test]
-    fn a_second_link_added_after_open_prevents_truncation() {
+    fn low_space_records_one_pause_and_preserves_the_segment_budget() {
+        let test = Sandbox::new("log-space");
+        let path = test.service.root.join("source.log");
+        let mut log = Log::open(path.clone(), test.service.uid).unwrap();
+        log.append_at_space(b"before", LOG_LIMIT).unwrap();
+        log.append_at_space(b"dropped", LOG_LIMIT - 1).unwrap();
+        log.append_at_space(b"also dropped", LOG_LIMIT - 1).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [b"before".as_slice(), LOG_PAUSED].concat()
+        );
+        log.file
+            .set_len(LOG_LIMIT - LOG_PAUSED.len() as u64)
+            .unwrap();
+        log.append_at_space(b"new segment", LOG_LIMIT).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new segment");
+        assert!(
+            fs::metadata(path.with_file_name("source.log.1"))
+                .unwrap()
+                .len()
+                <= LOG_LIMIT
+        );
+    }
+
+    #[test]
+    fn a_second_link_prevents_writes_and_rotation() {
         let test = Sandbox::new("rotation");
         let path = test.service.root.join("source.log");
         fs::write(&path, b"preserve").unwrap();
-        let log = Log::open(path.clone(), test.service.uid).unwrap();
-        log.file.set_len(LOG_LIMIT + 1).unwrap();
+        let mut log = Log::open(path.clone(), test.service.uid).unwrap();
         let other = test.home.join("other.log");
         fs::hard_link(path, &other).unwrap();
-        assert!(log.rotate(test.service.uid).is_err());
-        assert_eq!(fs::metadata(&other).unwrap().len(), LOG_LIMIT + 1);
-        let mut prefix = [0; 8];
-        File::open(other).unwrap().read_exact(&mut prefix).unwrap();
-        assert_eq!(&prefix, b"preserve");
+        assert!(log.append_at_space(b"touch", LOG_LIMIT).is_err());
+        assert!(log.rotate().is_err());
+        assert_eq!(fs::read(other).unwrap(), b"preserve");
     }
 }

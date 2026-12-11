@@ -41,6 +41,22 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
+  macos-cross-check:
+    name: Apple Silicon (cross-check and lint)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain and Apple Silicon target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
+      - name: Check the lockfile pin used by the native build
+        run: awk -F= '$1 == "litepulse_lock" {print $2 "  Cargo.lock"}' deploy/macos/build.sh | sha256sum -c -
+      - name: Check
+        run: cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+
   macos:
     name: Native Apple Silicon (offline tests and LaunchAgent preview)
     runs-on: macos-26
@@ -60,14 +76,33 @@ jobs:
           cargo build --locked -p litepulse --bin litepulse
           /bin/sh -n deploy/install-macos.sh
           /bin/sh deploy/install-macos.sh --help
-          export LITEPULSE_MACOS_INSTANCE=ci
-          LITEPULSE_MACOS_HOME="$(mktemp -d "$RUNNER_TEMP/litepulse-home.XXXXXX")"
-          export LITEPULSE_MACOS_HOME
+          account_home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory)
+          account_home=${account_home#NFSHomeDirectory: }
+          root="$account_home/Library/Application Support/LitePulse"
+          label=io.github.thedarklightx.litepulse
+          plist="$account_home/Library/LaunchAgents/$label.plist"
+          test ! -e "$root"
+          test ! -L "$root"
+          test ! -e "$plist"
+          test ! -L "$plist"
           target/debug/litepulse service install --lighthouse /missing --dry-run > "$RUNNER_TEMP/preview.txt"
-          test "$(grep -c '^<?xml ' "$RUNNER_TEMP/preview.txt")" -eq 2
-          grep -q 'io.github.thedarklightx.litepulse-ci.rpc' "$RUNNER_TEMP/preview.txt"
-          test ! -e "$LITEPULSE_MACOS_HOME/Library"
-          rmdir "$LITEPULSE_MACOS_HOME"
+          test "$(grep -c '^<?xml ' "$RUNNER_TEMP/preview.txt")" -eq 1
+          grep -Fx "# $plist" "$RUNNER_TEMP/preview.txt"
+          grep -F "<key>Label</key><string>$label</string>" "$RUNNER_TEMP/preview.txt"
+          test ! -e "$root"
+          test ! -L "$root"
+          test ! -e "$plist"
+          test ! -L "$plist"
+      - name: Refuse removed root and instance selectors
+        run: |
+          for selector in LITEPULSE_MACOS_HOME LITEPULSE_MACOS_INSTANCE; do
+            if env "$selector=ci" target/debug/litepulse service install --lighthouse /missing --dry-run \
+                > "$RUNNER_TEMP/refusal.txt" 2>&1; then
+              echo "Accepted removed selector $selector" >&2
+              exit 1
+            fi
+            grep -F 'Unset LITEPULSE_MACOS_HOME and LITEPULSE_MACOS_INSTANCE' "$RUNNER_TEMP/refusal.txt"
+          done
 
   verus:
     name: Verus decision cores

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Resolve the generation once, then use its absolute executable. The native
-# supervisor checks the commit record and holds the runtime lease for both children.
+# Enter through a complete generation's absolute executable. The supervisor
+# selects from the commit record and holds the runtime lease for both programs.
 set -eu
 ROOT=${0%/*}
 fail() { printf 'LitePulse LaunchAgent: %s\n' "$*" >&2; exit 1; }

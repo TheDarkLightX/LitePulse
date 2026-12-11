@@ -5,10 +5,12 @@
 ### Added
 
 - Run native LitePulse and Lighthouse-Pulse on Apple Silicon through one desktop
-  LaunchAgent. Install and upgrade verify the new listener before publishing the
-  generation as verified. Interrupted activation rolls back to the last verified
-  generation. Purge can remove an earlier or damaged installation at the fixed
-  account root. [macOS installation guide](deploy/macos/README.md).
+  LaunchAgent. Install and upgrade verify the serving pair before committing.
+  An interrupted upgrade can recover the verified generation at desktop login.
+  Trials preserve the shared Beacon store from re-checkpointing, and Lighthouse
+  starts from its cached peers when available. Service logs have bounded segments.
+  Purge can remove an earlier or damaged installation at the fixed account root.
+  [macOS installation guide](deploy/macos/README.md).
 
 ### Security
 

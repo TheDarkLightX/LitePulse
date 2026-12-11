@@ -9,13 +9,16 @@ Usage: sh deploy/install-macos.sh IMAGE.dmg TEAM_ID [--no-wait] [SERVICE OPTIONS
 Supply the .dmg, the adjacent .dmg.sha256 and the publisher's Developer ID
 Team ID from the authenticated release instructions. The installer verifies
 the checksum, signature and Gatekeeper assessment before running the package.
-Install as the logged-in user. The two LaunchAgents start at login.
+Install as the logged-in user. One LaunchAgent starts both programs at login.
 
---no-wait returns once the agents are loaded. Otherwise wait for a verified
-balance up to the --wait SECONDS given among the service options, or else up to
-4500 seconds. Service options include --dry-run, --network, --listen,
---engine-port, --beacon-port, --p2p-port, --enable-transaction-relay,
-and --no-transaction-relay. Relay defaults to disabled.
+Every install verifies the serving pair before committing. --startup-wait SECONDS
+sets that startup window. After commit, the default is to wait up to 4500 seconds
+for a verified balance. Use --wait SECONDS to choose a positive balance wait or
+--no-wait to omit the balance wait. --dry-run previews the plist and settings.
+
+Service options also include --network, --listen, --engine-port, --beacon-port,
+--p2p-port, --beacon-db-budget-mib and --enable-transaction-relay. Relay defaults
+to disabled. Use --no-transaction-relay to restore read-only RPC.
 HELP
 }
 
@@ -43,7 +46,7 @@ default_wait=4500
 if [ "${1:-}" = --no-wait ]; then
     shift
 else
-    # The service parser keeps the last --wait, so add the default only when none was given.
+    # Add the default only when the caller omitted --wait.
     waits=
     for argument in "$@"; do
         [ "$argument" != --wait ] || waits=yes

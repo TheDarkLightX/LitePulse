@@ -1297,7 +1297,6 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "k256",
- "libc",
  "litepulse-peers",
  "litepulse-proof-core",
  "litepulse-verify",

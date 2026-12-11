@@ -17,7 +17,6 @@ base64 = "=0.22.1"
 hex = "0.4"
 hmac = "=0.12.1"
 k256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
-libc = "0.2"
 litepulse-peers = { path = "../litepulse-peers" }
 litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }
