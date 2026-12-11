@@ -106,10 +106,16 @@ jobs:
           python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
       - name: C11 compare with the reference node after the restart, round 2
         run: python3 bench/node_test.py compare --round round-2 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
-      - name: Peak memory
+      - name: Footprint of the whole stack
+        # Both services, as a user runs them: systemd's own accounting of memory and CPU time
+        # (MemoryPeak and CPUUsageNSec since the units last started), and the disk the data uses.
         if: always()
         run: |
-          echo "memory: $(systemctl show -p MemoryPeak,NRestarts litepulse.service | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
+          for unit in litepulse.service litepulse-lighthouse.service; do
+            echo "footprint $unit: $(systemctl show -p MemoryPeak,MemoryCurrent,CPUUsageNSec,NRestarts "$unit" | tr '\n' ' ')"
+          done | tee -a "$RESULTS/summary.txt"
+          echo "footprint disk: $(sudo du -sk /var/lib/litepulse/litepulse /var/lib/litepulse/lighthouse /var/lib/litepulse 2>/dev/null | tr '\t\n' ' ') (KiB)" | tee -a "$RESULTS/summary.txt"
+          echo "footprint binaries: $(du -k /usr/local/bin/litepulse /usr/local/lib/litepulse/lighthouse 2>/dev/null | tr '\t\n' ' ') (KiB)" | tee -a "$RESULTS/summary.txt"
       - name: Uninstall with --purge
         if: always()
         run: |
