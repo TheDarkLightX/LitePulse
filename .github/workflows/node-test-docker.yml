@@ -1,0 +1,139 @@
+# The node test of bench/NODE-TEST-0.2.0.md for the Docker stack, on a fresh GitHub-hosted Ubuntu machine with
+# Docker Engine: start LitePulse and lighthouse-pulse with deploy/scripts/setup.sh as a user does, wait for
+# readiness, check the dashboard, compare answers with a reference node at a pinned block (bench/node_test.py),
+# restart the stack, compare again, record the containers' memory and the data volume's disk use, then remove
+# the stack and its volume.
+# Push a branch named node-test-docker/... to run it, or start it from the Actions tab once it is on main. A
+# push builds LitePulse from the pushed commit (setup --build); a run from the Actions tab can instead pull
+# the image deploy/docker-compose.yml pins, which exists once that release is published.
+# GitHub's hosted Windows and macOS runners cannot run Linux containers, so Docker Desktop on those systems
+# is not tested here; the setup scripts' PowerShell is only parsed (checks.yml).
+# It sends no transaction except one deliberately invalid one, which must be refused. The steps print no
+# service log or status body, so no peer address appears in the public log.
+name: Node test (Docker)
+
+on:
+  push:
+    branches: ["node-test-docker/**"]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "source: build LitePulse from this commit; published: pull the image docker-compose.yml pins"
+        type: choice
+        options: [source, published]
+        default: source
+      job_minutes:
+        description: Minutes the job may run (default GitHub's limit for one job)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-test-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  node:
+    name: Docker stack against a reference node
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # Written once so that timeout-minutes and the deadline below read the same value. The default is
+        # GitHub's limit for one job on a hosted runner. The time to the first verified read has no measured
+        # upper bound, so the waits use what the job has left.
+        job_minutes: ["${{ inputs.job_minutes || 360 }}"]
+    timeout-minutes: ${{ fromJSON(matrix.job_minutes) }}
+    defaults:
+      run:
+        # GitHub's bash runs with -eo pipefail, so a failing check piped into tee fails its step.
+        shell: bash
+    env:
+      IMAGE: ${{ inputs.image || 'source' }}
+      JOB_MINUTES: ${{ matrix.job_minutes }}
+      RESULTS: ${{ github.workspace }}/node-test-results
+    steps:
+      - name: Set the deadline for every wait
+        # The job limit, less the 200 s the stack may take to stop: stop_grace_period 3m for lighthouse and
+        # 20s for LitePulse in deploy/docker-compose.yml, the same windows as the native units.
+        run: echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record the machine
+        run: |
+          mkdir -p "$RESULTS"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "image: $IMAGE"
+            echo "runner: $ImageOS $ImageVersion, $(uname -srm)"
+            echo "docker: $(docker version --format '{{.Server.Version}}'), $(docker compose version)"
+            echo "CPUs: $(nproc), memory: $(awk '/^MemTotal/ { print $2, $3 }' /proc/meminfo)"
+          } | tee "$RESULTS/summary.txt"
+      - name: Preflight, can this machine reach PulseChain peers
+        run: python3 bench/node_test.py preflight | tee -a "$RESULTS/summary.txt"
+      - name: C1 start the stack with the setup script, until it reports ready
+        run: |
+          options=(--wait-minutes $(((CHECK_DEADLINE - $(date +%s)) / 60)))
+          if [ "$IMAGE" = source ]; then options+=(--build); fi
+          start=$(date +%s)
+          deploy/scripts/setup.sh "${options[@]}" > "$RESULTS/setup.txt" 2>&1 ||
+            { echo "C1: FAIL setup exit $? after $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"; exit 1; }
+          grep -q '^READY: ' "$RESULTS/setup.txt"
+          grep '^Wallet settings: ' "$RESULTS/setup.txt" | tee -a "$RESULTS/summary.txt"
+          echo "C1: PASS setup ($IMAGE image) until ready in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+      - name: C2 ready
+        run: python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
+      - name: C10 dashboard, status and metrics
+        run: python3 bench/node_test.py surface | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
+      - name: C3 to C9 compare with the reference node, round 1
+        run: python3 bench/node_test.py compare --round round-1 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: C11 restart the stack, then ready again
+        working-directory: deploy
+        run: |
+          start=$(date +%s)
+          docker compose restart > /dev/null 2>&1
+          python3 ../bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
+          echo "C11 restart to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+      - name: C11 compare with the reference node after the restart, round 2
+        run: python3 bench/node_test.py compare --round round-2 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: Footprint of the whole stack
+        # Docker's own accounting of each running container's memory now, the kernel's peak since the
+        # containers last started (cgroup v2 memory.peak, comparable with the native test's MemoryPeak), the
+        # disk the data volume uses and the images' sizes.
+        if: always()
+        working-directory: deploy
+        run: |
+          docker stats --no-stream --format 'footprint {{.Name}}: memory {{.MemUsage}}, CPU {{.CPUPerc}}' \
+            $(docker compose ps -q) | tee -a "$RESULTS/summary.txt"
+          for id in $(docker compose ps -q); do
+            peak=/sys/fs/cgroup/system.slice/docker-$id.scope/memory.peak
+            name=$(docker inspect --format '{{.Name}}' "$id")
+            echo "footprint ${name#/} memory.peak: $(cat "$peak" 2>/dev/null || echo 'not available') bytes"
+          done | tee -a "$RESULTS/summary.txt"
+          volume=$(docker volume inspect --format '{{.Mountpoint}}' litepulse_litepulse-data 2>/dev/null || true)
+          if [ -n "$volume" ]; then
+            echo "footprint disk: $(sudo du -sk "$volume/litepulse" "$volume/consensus/lighthouse" "$volume" | tr '\t\n' ' ') (KiB)" |
+              tee -a "$RESULTS/summary.txt"
+          fi
+          docker compose images --format json |
+            jq -r 'unique_by(.ID)[] | "footprint image \(.Repository):\(.Tag): \(.Size) bytes"' | tee -a "$RESULTS/summary.txt"
+      - name: Container states after a failure
+        # States only: the logs would list peer addresses.
+        if: failure()
+        working-directory: deploy
+        run: |
+          docker compose ps -a --format '{{.Service}}: {{.State}} ({{.Status}})'
+      - name: Remove the stack and its data volume
+        if: always()
+        working-directory: deploy
+        run: |
+          docker compose down -v > "$RESULTS/down.txt" 2>&1 || true
+          left=$(docker ps -aq --filter label=com.docker.compose.project=litepulse; docker volume ls -q --filter name=litepulse_litepulse-data)
+          if [ -z "$left" ]; then echo "down: PASS no container or volume left"; else echo "down: FAIL left $left"; fi |
+            tee -a "$RESULTS/summary.txt"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-test-docker-results-${{ github.run_id }}
+          path: node-test-results
+          if-no-files-found: error

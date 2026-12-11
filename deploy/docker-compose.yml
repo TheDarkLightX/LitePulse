@@ -1,34 +1,183 @@
-# PulseChain Lite RPC: an official, unmodified PulseChain consensus client
-# (lighthouse-pulse by default, prysm-pulse optional; both checkpoint-synced)
-# + the pulselite proof-based execution layer, which gets all state and
-# history from the PulseChain devp2p network. Start with:
-#   ./scripts/setup.sh  (or setup.ps1)
-# then open http://127.0.0.1:8545 in a browser for the status dashboard.
+# LitePulse with lighthouse-pulse, the PulseChain consensus client it trusts. Start with
+#   ./scripts/setup.sh   (Linux, macOS)   or   setup.cmd   (Windows)
+# or `docker compose up -d` in this folder, then open http://127.0.0.1:8545 for the dashboard. The same
+# address is the wallet RPC URL.
 #
-# The consensus client is selected with COMPOSE_PROFILES (set by the setup
-# scripts): "lighthouse" (default) or "prysm". Both answer as host
-# "consensus" on the compose network and store data in
-# ${DATA_DIR}/consensus/<client>.
+#   prepare     runs once per start, as root: creates the data folders and the Engine API's shared JWT
+#               secret (32 random bytes as hex, mode 0600, created only when missing), owned by x-owner.
+#   litepulse   JSON-RPC and dashboard on 127.0.0.1:8545. It serves the Engine API to lighthouse on the
+#               Compose network only (host name "execution", port 8551, with the JWT secret) and reads
+#               the head from lighthouse's Beacon REST API ("consensus", port 3500).
+#   lighthouse  lighthouse-pulse, checkpoint-synced, run by consensus/lighthouse-run.sh as on a native
+#               install. Its p2p port 13000 is published for peers; its Beacon API only on loopback.
 #
-# DATA_DIR is a host path (default ./data) or the named volume
-# "pulselite-data" (recommended on Docker Desktop for Windows/macOS, where
-# bind mounts are slow for databases).
-name: pulselite
+# Everything lives in one named volume, litepulse-data (DATA_DIR in .env), mounted at /blockchain:
+#   /blockchain/jwt.hex                 the shared JWT secret
+#   /blockchain/litepulse               LitePulse's node key and remembered peers
+#   /blockchain/consensus/lighthouse    lighthouse's database
+#
+# The image is the published one, pinned by version (LITEPULSE_VERSION). To build it from this checkout
+# instead, add docker-compose.source.yml (setup --build does).
+#
+# COMPOSE_PROFILES in .env selects the execution service: "litepulse" (the default) or "go", the Go
+# service LitePulse was forked from (DevJuyoung's PulseChain Lite RPC), kept as an explicit opt-in. Both
+# answer as "execution" on 8545; run one of them. Add "proxy" for one endpoint on :8080 and, with "go"
+# only, "validator" for the experimental validator client.
+#
+# lighthouse-pulse is the supported consensus client. prysm-pulse v2.3.0 is no longer included: it cannot
+# import new blocks from PulseChain peers (see README.md, "Consensus client choice").
+name: litepulse
+
+# The account LitePulse and lighthouse run as; a native install also runs both as one account.
+# deploy/litepulse.Dockerfile's USER names the same ID; check-litepulse-deploy.sh checks that they agree.
+x-owner: &owner "65532:65532"
 
 volumes:
-  pulselite-data:
+  litepulse-data:
 
 services:
+  prepare:
+    image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    volumes:
+      - ${DATA_DIR:-litepulse-data}:/blockchain
+    environment:
+      OWNER: *owner
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        data=/blockchain
+        mkdir -p "$$data/litepulse" "$$data/consensus/lighthouse"
+        # Both folders belong to the account the services run as. A folder that an earlier, root-run
+        # lighthouse filled is handed over once; a folder already owned is left as it is.
+        for dir in "$$data/litepulse" "$$data/consensus/lighthouse"; do
+          [ "$$(stat -c %u:%g "$$dir")" = "$$OWNER" ] || chown -R "$$OWNER" "$$dir"
+          chmod 700 "$$dir"
+        done
+        jwt=$$data/jwt.hex
+        if [ ! -s "$$jwt" ]; then
+          # 32 random bytes as 64 hex digits and a newline, the form `litepulse service install` writes
+          # (crates/litepulse/src/jwt.rs, SECRET_BYTES), created owner-only, then moved into place.
+          umask 077
+          od -An -v -N32 -tx1 /dev/urandom | tr -d ' \n' > "$$jwt.new"
+          echo >> "$$jwt.new"
+          [ "$$(wc -c < "$$jwt.new")" -eq 65 ] || { echo "prepare: could not read 32 random bytes" >&2; exit 1; }
+          chown "$$OWNER" "$$jwt.new"
+          mv "$$jwt.new" "$$jwt"
+          echo "prepare: created the shared JWT secret"
+        fi
+        chown "$$OWNER" "$$jwt"
+        chmod 600 "$$jwt"
+
+  litepulse:
+    image: ghcr.io/thedarklightx/litepulse:${LITEPULSE_VERSION:-0.2.1}
+    profiles: ["litepulse"]
+    user: *owner
+    # Compose has no restart delay setting (Docker's own backoff starts at 100 ms); the native unit waits
+    # 35 s. LitePulse keeps its node key and remembered peers across a restart either way.
+    restart: unless-stopped
+    # Two application shutdown windows, one to drain and one to reap: TimeoutStopSec=20s in the native unit.
+    stop_grace_period: 20s
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    networks:
+      default:
+        aliases: [execution]
+    volumes:
+      - ${DATA_DIR:-litepulse-data}:/blockchain
+    entrypoint: ["/usr/local/bin/litepulse"]
+    # Both listeners are on all of the container's interfaces so that the Compose network reaches them.
+    # 8545 is published on RPC_BIND (loopback unless setup --lan); 8551 is not published at all.
+    command:
+      - --listen
+      - 0.0.0.0:8545
+      - --http.unauthenticated
+      - --beacon
+      - http://consensus:3500
+      - --datadir
+      - /blockchain/litepulse
+      - --disk.watch
+      - /blockchain/consensus/lighthouse
+      - --authrpc.listen
+      - 0.0.0.0:8551
+      - --authrpc.allow-nonloopback
+      - --authrpc.jwtsecret
+      - /blockchain/jwt.hex
+    ports:
+      # RPC and dashboard. RPC_BIND=0.0.0.0 makes it reachable from your LAN, without a token.
+      - "${RPC_BIND:-127.0.0.1}:${RPC_PORT:-8545}:8545"
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  lighthouse:
+    image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
+    user: *owner
+    restart: unless-stopped
+    stop_grace_period: 3m
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    networks:
+      default:
+        aliases: [consensus]
+    volumes:
+      - ${DATA_DIR:-litepulse-data}:/blockchain
+      - ./consensus/lighthouse-run.sh:/opt/pulselite/lighthouse-run.sh:ro
+    ports:
+      - "13000:13000"
+      - "13000:13000/udp"
+      - "127.0.0.1:${BEACON_API_PORT:-3500}:3500"
+    # lighthouse-run.sh starts "lighthouse bn" with its stock settings, which are this stack's layout:
+    # data in /blockchain/consensus/lighthouse, the Engine API at http://execution:8551 with
+    # /blockchain/jwt.hex, Beacon REST on port 3500. In rpc mode it keeps the database bounded (a fresh
+    # checkpoint sync on start, and again whenever the database outgrows the budget).
+    entrypoint: ["/bin/sh", "/opt/pulselite/lighthouse-run.sh"]
+    environment:
+      LH_FRESH_START: ${LH_FRESH_START:-true}
+      LH_DB_BUDGET_MB: ${LH_DB_BUDGET_MB:-2000}
+      LH_CHECK_SECONDS: ${LH_CHECK_SECONDS:-300}
+      CL_TARGET_PEERS: ${CL_TARGET_PEERS:-50}
+      FEE_RECIPIENT: ${FEE_RECIPIENT:-0x0000000000000000000000000000000000000000}
+      # rpc mode: no validators, so no deposit-contract history is needed.
+      LIGHTHOUSE_EXTRA_FLAGS: ${LIGHTHOUSE_EXTRA_FLAGS---disable-deposit-contract-sync}
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # Optional single endpoint: JSON-RPC at /, Beacon API at /eth/v1|v2/...
+  # Enable by adding "proxy" to COMPOSE_PROFILES (setup -Proxy / --proxy).
+  proxy:
+    image: nginx:1.27-alpine
+    profiles: ["proxy"]
+    restart: unless-stopped
+    volumes:
+      - ./proxy/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${PROXY_PORT:-8080}:8080"
+
+  # OPT-IN: the Go service (pulselite/, DevJuyoung's PulseChain Lite RPC), built from this checkout.
+  # COMPOSE_PROFILES=go (setup --go / -Go) runs it in LitePulse's place.
   execution:
     build:
       # Repository root, for version.json (see /.dockerignore).
       context: ..
       dockerfile: pulselite/Dockerfile
     image: pulselite:local
+    profiles: ["go"]
     restart: unless-stopped
     stop_grace_period: 1m
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
     volumes:
-      - ${DATA_DIR:-./data}:/blockchain
+      - ${DATA_DIR:-litepulse-data}:/blockchain
     environment:
       PULSELITE_MODE: ${PULSELITE_MODE:-rpc}
       PULSELITE_EXPERIMENTAL_VALIDATOR: ${PULSELITE_EXPERIMENTAL_VALIDATOR:-false}
@@ -57,119 +206,20 @@ services:
         max-size: 10m
         max-file: "3"
 
-  # Default consensus client: lighthouse-pulse.
-  lighthouse:
-    image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
-    profiles: ["lighthouse"]
-    restart: unless-stopped
-    stop_grace_period: 3m
-    depends_on:
-      execution:
-        condition: service_healthy # it creates the shared JWT secret
-    networks:
-      default:
-        aliases: [consensus]
-    volumes:
-      - ${DATA_DIR:-./data}:/blockchain
-      - ./consensus/lighthouse-run.sh:/opt/pulselite/lighthouse-run.sh:ro
-    ports:
-      - "13000:13000"
-      - "13000:13000/udp"
-      - "127.0.0.1:${BEACON_API_PORT:-3500}:3500"
-    # lighthouse-run.sh starts "lighthouse bn" and keeps its database bounded
-    # in rpc mode (fresh checkpoint sync on start / when over budget).
-    entrypoint: ["/bin/sh", "/opt/pulselite/lighthouse-run.sh"]
-    environment:
-      LH_FRESH_START: ${LH_FRESH_START:-true}
-      LH_DB_BUDGET_MB: ${LH_DB_BUDGET_MB:-2000}
-      LH_CHECK_SECONDS: ${LH_CHECK_SECONDS:-300}
-      CL_TARGET_PEERS: ${CL_TARGET_PEERS:-50}
-      FEE_RECIPIENT: ${FEE_RECIPIENT:-0x0000000000000000000000000000000000000000}
-      # rpc mode: no validators, so no deposit-contract history is needed.
-      LIGHTHOUSE_EXTRA_FLAGS: ${LIGHTHOUSE_EXTRA_FLAGS---disable-deposit-contract-sync}
-    logging:
-      options:
-        max-size: 10m
-        max-file: "3"
-
-  # Alternative consensus client: prysm-pulse (COMPOSE_PROFILES=prysm).
-  prysm:
-    image: registry.gitlab.com/pulsechaincom/prysm-pulse/beacon-chain:${PRYSM_PULSE_VERSION:-v2.3.0}
-    profiles: ["prysm"]
-    restart: unless-stopped
-    stop_grace_period: 3m
-    depends_on:
-      execution:
-        condition: service_healthy # it creates the shared JWT secret
-    networks:
-      default:
-        aliases: [consensus]
-    volumes:
-      - ${DATA_DIR:-./data}:/blockchain
-    ports:
-      - "13000:13000"
-      - "12000:12000/udp"
-      - "127.0.0.1:${BEACON_API_PORT:-3500}:3500"
-    command:
-      - --pulsechain
-      - --datadir=/blockchain/consensus/prysm
-      - --jwt-secret=/blockchain/jwt.hex
-      - --execution-endpoint=http://execution:8551
-      - --checkpoint-sync-url=https://checkpoint.pulsechain.com
-      - --genesis-beacon-api-url=https://checkpoint.pulsechain.com
-      - --grpc-gateway-host=0.0.0.0
-      - --grpc-gateway-port=3500
-      - --rpc-host=0.0.0.0
-      - --slots-per-archive-point=${SLOTS_PER_ARCHIVE_POINT:-8192}
-      - --engine-endpoint-timeout-seconds=${ENGINE_TIMEOUT_SECONDS:-12}
-      - --verbosity=${PRYSM_VERBOSITY:-info}
-    logging:
-      options:
-        max-size: 50m
-        max-file: "3"
-
-  # Optional single endpoint: JSON-RPC at /, Beacon API at /eth/v1|v2/...
-  # Enable by adding "proxy" to COMPOSE_PROFILES (setup -Proxy / --proxy).
-  proxy:
-    image: nginx:1.27-alpine
-    profiles: ["proxy"]
-    restart: unless-stopped
-    depends_on:
-      - execution
-    volumes:
-      - ./proxy/nginx.conf:/etc/nginx/nginx.conf:ro
-    ports:
-      - "127.0.0.1:${PROXY_PORT:-8080}:8080"
-
-  # EXPERIMENTAL validator clients (keys imported into ${DATA_DIR}/validator).
-  # Need PULSELITE_MODE=validator|full with PULSELITE_EXPERIMENTAL_VALIDATOR=true
-  # and LIGHTHOUSE_EXTRA_FLAGS= (empty); blocks are not yet validated within
-  # the slot over p2p, so expect missed attestations.
-  # Add "validator" (lighthouse) or "validator-prysm" to COMPOSE_PROFILES.
+  # EXPERIMENTAL, Go service only: the lighthouse validator client (keys imported into
+  # ${DATA_DIR}/validator/lighthouse). Needs COMPOSE_PROFILES=go,validator, PULSELITE_MODE=validator|full
+  # with PULSELITE_EXPERIMENTAL_VALIDATOR=true and LIGHTHOUSE_EXTRA_FLAGS= (empty); blocks are not yet
+  # validated within the slot over p2p, so expect missed attestations.
   validator:
     image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
     profiles: ["validator"]
     restart: unless-stopped
     volumes:
-      - ${DATA_DIR:-./data}:/blockchain
+      - ${DATA_DIR:-litepulse-data}:/blockchain
     command:
       - lighthouse
       - vc
       - --network=pulsechain
       - --datadir=/blockchain/validator/lighthouse
       - --beacon-nodes=http://consensus:3500
-      - --suggested-fee-recipient=${FEE_RECIPIENT:-0x0000000000000000000000000000000000000000}
-
-  validator-prysm:
-    image: registry.gitlab.com/pulsechaincom/prysm-pulse/validator:${PRYSM_PULSE_VERSION:-v2.3.0}
-    profiles: ["validator-prysm"]
-    restart: unless-stopped
-    volumes:
-      - ${DATA_DIR:-./data}:/blockchain
-    command:
-      - --pulsechain
-      - --datadir=/blockchain/validator/prysm
-      - --wallet-dir=/blockchain/validator/prysm/wallet
-      - --wallet-password-file=/blockchain/validator/password.txt
-      - --beacon-rpc-provider=consensus:4000
       - --suggested-fee-recipient=${FEE_RECIPIENT:-0x0000000000000000000000000000000000000000}

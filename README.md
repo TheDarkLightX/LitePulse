@@ -12,6 +12,32 @@ Apache-2.0.
 
 Website: [thedarklightx.github.io/LitePulse](https://thedarklightx.github.io/LitePulse/).
 
+## Run LitePulse
+
+LitePulse runs beside lighthouse-pulse, the PulseChain consensus client it trusts. Both of these ways set up the
+pair and wait until LitePulse answers with verified state. A first start can take minutes or longer while
+LitePulse finds peers that serve state. Then point your wallet at `http://127.0.0.1:8545`, chain ID 369.
+
+**Docker (Windows, macOS and Linux).** Start Docker Desktop, or Docker Engine with Compose v2 on Linux. Then, in a
+copy of this repository:
+
+- **Windows:** double-click `deploy\setup.cmd`.
+- **Linux and macOS:** `cd deploy && ./scripts/setup.sh`
+
+The script checks Docker, pulls the published image `ghcr.io/thedarklightx/litepulse` (for `linux/amd64` and
+`linux/arm64`), starts both containers with the RPC port on loopback only, and prints the wallet settings.
+`--build` (`-Build`) builds the image from your copy instead. Docker Desktop runs the containers in a virtual
+machine that needs memory of its own. See [Run with Docker](crates/litepulse/QUICKSTART.md#run-with-docker).
+
+**Linux, natively (the most efficient way).** One command installs both as background services, with no virtual
+machine and no container runtime:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
+```
+
+See [Install as a background service](crates/litepulse/QUICKSTART.md#install-as-a-background-service-linux).
+
 ## Credit
 
 LitePulse started as a fork of [PulseChain Lite RPC](https://gitlab.com/DevJuyoung/pulsechain-lite-rpc) by
@@ -110,8 +136,9 @@ section gives the pinned Verus command separately.
 crates/                 the Rust crates listed above
 bench/                  workload sampling and freezing, analysis of benchmark rows
 pulselite/              the Go service (from upstream); every Go dependency is vendored in vendor/
-deploy/                 Compose files, scripts and proxy for the Go service (from upstream), and LitePulse's
-                        installer, systemd unit, Dockerfile, Compose overlay and their check scripts
+deploy/                 the Docker stack (LitePulse and lighthouse-pulse by default, the Go service as an
+                        opt-in), its setup scripts and proxy (from upstream), and LitePulse's installer,
+                        systemd unit, Dockerfile and their check scripts
 pulsechain-mainnet/     PulseChain mainnet node configuration and notes, as shipped upstream
 site/                   the project website, published to GitHub Pages by .github/workflows/pages.yml
 third_party/            patched copies of three Rust crates (see each PATCHED.md), used through
@@ -196,6 +223,10 @@ PulseChain peer network being available.
 
 ## Quick start
 
+> **Since LitePulse 0.2.1 the setup scripts start LitePulse by default** (see [Run LitePulse](#run-litepulse)).
+> The Go service is an explicit opt-in: add `--go` to `setup.sh`, or `-Go` to `setup.ps1` and `setup.cmd`, as
+> the commands below do. It then runs in LitePulse's place, with the same lighthouse-pulse.
+
 Requirements: Docker (Docker Desktop on Windows/macOS) with Compose v2,
 **~8 GB free disk** (see *Disk space*), 4 GB+ RAM, and the `pulselite/` and `deploy/` folders of
 this repository. The image builds from source, using only
@@ -211,29 +242,29 @@ Desktop ... and try again."
 
 **2. Run setup.**
 
-**Windows:** double-click `deploy\setup.cmd` (or run it from a command
-prompt). It starts `scripts\setup.ps1` without tripping PowerShell's
+**Windows:** run `setup.cmd -Go` from a command prompt in the `deploy`
+folder. It starts `scripts\setup.ps1` without tripping PowerShell's
 "running scripts is disabled" policy, and doesn't change any system setting.
-Running `.\scripts\setup.ps1` directly also works if your policy allows it,
-and so does `./scripts/setup.sh` in Git Bash.
+Running `.\scripts\setup.ps1 -Go` directly also works if your policy allows it,
+and so does `./scripts/setup.sh --go` in Git Bash.
 
 **Linux/macOS:**
 
 ```bash
 cd deploy
-./scripts/setup.sh
+./scripts/setup.sh --go
 ```
 
 If that doesn't work, try adding bash
 
 ```bash
 cd deploy
-bash scripts/setup.sh
+bash scripts/setup.sh --go
 ```
 
-The script writes the settings into `deploy/.env`, runs
+The script writes the settings into `deploy/.env` (`COMPOSE_PROFILES=go`), runs
 `docker compose up -d --build`, and **waits until the node reports ready**
-(at most 20 minutes):
+(`--wait-minutes N` / `-WaitMinutes N` bounds the wait):
 
 ```
 Dashboard + RPC: http://127.0.0.1:8545  (open it in a browser)
@@ -248,7 +279,7 @@ network), `-Proxy` / `--proxy` (single endpoint on :8080 that also exposes
 the Beacon API), `-NoWait` / `--no-wait`.
 
 For more peers, open/forward **TCP+UDP 30303** (execution p2p) and
-**TCP+UDP 13000** (consensus p2p; with prysm, TCP 13000 and UDP 12000) on
+**TCP+UDP 13000** (consensus p2p) on
 your router. It works without this, with fewer peers.
 
 ### Troubleshooting the first start
@@ -444,8 +475,8 @@ run, together with `PULSELITE_MODE`, `PULSELITE_EXPERIMENTAL_VALIDATOR`,
 `LH_FRESH_START`, `LIGHTHOUSE_EXTRA_FLAGS`, `COMPOSE_PROFILES` and `RPC_BIND`.
 Lighthouse's own debug log files are disabled (`--logfile-max-number=0`).
 Docker keeps at most 3 × 10 MB of console logs for the execution and
-lighthouse containers and 3 × 50 MB for prysm; the proxy and validator
-containers use Docker's own log settings.
+lighthouse containers; the proxy and validator containers use Docker's own
+log settings.
 
 ## Point your wallet or dapp at it
 
@@ -512,8 +543,9 @@ Run from `deploy/`:
 | Update after pulling new code | rerun the setup script (rebuilds the image) |
 | Erase all data | `docker compose down -v` |
 
-Data lives in the Docker named volume `pulselite-data` (`DATA_DIR` in
-`.env`), which Docker lists as `pulselite_pulselite-data`. On Linux you can
+Data lives in the Docker named volume `litepulse-data` (`DATA_DIR` in
+`.env`), which Docker lists as `litepulse_litepulse-data`; LitePulse and the Go
+service share it and its lighthouse-pulse database. On Linux you can
 use a host path such as `./data` instead; on Docker Desktop keep the named
 volume, because bind mounts are very slow for databases.
 
@@ -526,13 +558,13 @@ volume, because bind mounts are very slow for databases.
 
 ### Consensus client choice
 
-`COMPOSE_PROFILES` in `.env` selects `lighthouse` (default) or `prysm`.
-**prysm-pulse v2.3.0 (the latest release) currently cannot import new blocks
-from PulseChain peers**: it reads the 4-byte fork digest of p2p responses
+lighthouse-pulse is the supported consensus client, and since LitePulse 0.2.1
+the stack no longer includes prysm-pulse. **prysm-pulse v2.3.0 (the latest
+release) cannot import new blocks from PulseChain peers**: it reads the 4-byte fork digest of p2p responses
 with a single `stream.Read`, which can return only 3 bytes, and then rejects
 every response as `saw digest=0x845ee500` (the real Capella digest is
 `0x845ee52a`). It stays stuck at its last slot. lighthouse-pulse v2.5.1 is
-not affected, which is why it is the default.
+not affected.
 
 ## Modes (`PULSELITE_MODE`, `-Mode` / first script argument)
 
@@ -554,7 +586,7 @@ for reliable attestations, and over p2p it takes ~6–60 s (see
 *Limitations*). The code is kept for future work. To run it anyway:
 
 ```powershell
-.\scripts\setup.ps1 -Mode full -ExperimentalValidator [-Validator]
+.\scripts\setup.ps1 -Go -Mode full -ExperimentalValidator [-Validator]
 ```
 
 This sets `PULSELITE_EXPERIMENTAL_VALIDATOR=true` and an empty
@@ -565,10 +597,9 @@ The consensus client does everything consensus-related; pulselite only
 validates payloads and builds blocks.
 
 1. Run in `full` or `validator` mode with the experimental flag.
-2. Import keys with the lighthouse-pulse (or prysm-pulse) validator tooling
+2. Import keys with the lighthouse-pulse validator tooling
    into `<DATA_DIR>/validator/<client>`, set `FEE_RECIPIENT` in `.env`.
-3. Start with `-Validator` (adds the `validator` profile, or `validator-prysm`
-   with prysm).
+3. Start with `-Validator` (adds the `validator` profile).
 
 * **Attesting** needs a non-optimistic head, i.e. pulselite must answer
   `VALID` in time. Check `curl 127.0.0.1:3500/eth/v1/node/syncing`
@@ -692,7 +723,7 @@ wallet workload, and produces raw observations and a versioned results table.
 
 ## Verification scripts
 
-Run from `deploy/` while the stack is up (`.sh` and `.ps1` versions):
+Run from `deploy/` while the Go service's stack is up (`--go`; `.sh` and `.ps1` versions):
 
 | Script | What it checks |
 |---|---|

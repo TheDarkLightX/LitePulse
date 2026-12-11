@@ -1,0 +1,14 @@
+# Builds LitePulse from this checkout instead of pulling the published image. Add it after
+# docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.source.yml up -d --build
+# setup --build / -Build records both files in .env (COMPOSE_FILE), so later `docker compose` commands in
+# this folder keep using the local image. The image gets a local name, so it never stands in for the
+# published one.
+services:
+  litepulse:
+    image: litepulse:source
+    pull_policy: build
+    build:
+      # Repository root; deploy/litepulse.Dockerfile has its own ignore list.
+      context: ..
+      dockerfile: deploy/litepulse.Dockerfile

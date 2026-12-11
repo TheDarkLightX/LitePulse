@@ -243,10 +243,10 @@ settings manually.
 
 ### Other systems
 
-macOS (launchd) and Windows are not supported by the installer or by
-`litepulse service` yet: neither could be tested here. On those systems, run
-LitePulse from source or in Docker as described below, with your own
-lighthouse-pulse.
+On Windows and macOS, run LitePulse and lighthouse-pulse in Docker Desktop, as
+[Run with Docker](#run-with-docker) describes. The installer and
+`litepulse service` support Linux with systemd only: a native service for
+macOS (launchd) or Windows could not be tested here.
 
 ## Run from source
 
@@ -254,18 +254,13 @@ Install Rust with `rustup` and run the commands from the repository root. Cargo
 uses the version in [`rust-toolchain.toml`](../../rust-toolchain.toml).
 
 If you already run lighthouse-pulse with Beacon REST enabled, use that URL for
-`--beacon`. Otherwise, start the repository’s lighthouse-pulse stack with Docker
-Compose using the `deploy/.env` shipped in the repository. The Go service
-provides the authenticated Engine API and shared JWT secret required by
-Lighthouse. Lighthouse exposes Beacon REST on loopback.
-
-```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
-  --profile lighthouse up -d --build lighthouse
-```
+`--beacon`. Otherwise, start the repository’s Docker stack
+([Run with Docker](#run-with-docker)). Its LitePulse container serves the
+authenticated Engine API that lighthouse-pulse needs, and lighthouse-pulse
+exposes Beacon REST on loopback port 3500.
 
 Build and run LitePulse in a terminal. The example listens on port 8546 so the
-Go service can keep its port 8545. With port 8545 free, you can omit `--listen`.
+stack's LitePulse can keep port 8545. With port 8545 free, you can omit `--listen`.
 
 ```sh
 cargo build --locked --release -p litepulse
@@ -307,8 +302,9 @@ The source check repeats the build and query in a fresh snapshot of `HEAD` and
 reports snapshot, build, and launch-to-balance times. Set `WAIT_SECONDS` to the
 time you can give peer discovery and sync. The script uses a free loopback RPC
 port and a fresh data directory. With `--start-beacon` in place of `--beacon URL`,
-it provisions and removes its own Lighthouse Compose project. Use that option
-on a host with the Go and Lighthouse stack’s ports free. With `--worktree`, it
+it provisions and removes its own copy of the Docker stack, with LitePulse built
+from the snapshot as lighthouse-pulse's Engine API. Use that option on a host
+with the stack’s ports free (8545, 3500 and 13000). With `--worktree`, it
 checks the working files instead of the committed `HEAD`.
 
 ```sh
@@ -316,29 +312,103 @@ python3 -B deploy/scripts/check-litepulse.py source \
   --beacon http://127.0.0.1:3500 --wait "$WAIT_SECONDS"
 ```
 
-## Run with Docker Compose
+## Run with Docker
 
-The optional Compose file starts Rust alongside the Go service and Lighthouse.
-Rust gets Beacon REST on the Compose network and uses a separate named volume
-for its keys and remembered peers.
+Docker is the easy way to run LitePulse and lighthouse-pulse on Windows and
+macOS (Docker Desktop) and on Linux (Docker Engine with Compose v2). The stack
+pulls the published image `ghcr.io/thedarklightx/litepulse` at the release
+that `deploy/docker-compose.yml` pins; the image is built for `linux/amd64` and
+`linux/arm64` from the release's own static binaries. Start Docker first, then
+run the setup script:
+
+- **Windows:** double-click `deploy\setup.cmd`.
+- **Linux and macOS:** `cd deploy && ./scripts/setup.sh`
+
+The script checks that Docker is running (it starts Docker Desktop when it is
+installed but stopped) and that Compose v2 is present, writes its choices to
+`deploy/.env`, starts the stack, waits until `/ready` reports ready, and then
+prints the wallet settings. `docker compose up -d` in `deploy/` starts the same
+stack without the checks and the wait. A first start can take minutes or
+longer; see [How long it takes](#how-long-it-takes).
+
+| Container | What it does | Listens on |
+| --- | --- | --- |
+| `prepare` | Runs once per start, as root, then exits. Creates the data folders and the shared JWT secret. | nothing |
+| `litepulse` | LitePulse, as the non-root ID 65532. Reads the head from lighthouse-pulse's Beacon REST API and serves it the Engine API. | `127.0.0.1:8545` (RPC and dashboard); Engine API on port 8551 inside the Compose network only |
+| `lighthouse` | lighthouse-pulse, as the same ID, run by `deploy/consensus/lighthouse-run.sh` with the database and peer settings of a native install. | p2p on port 13000 (TCP and UDP); Beacon REST on `127.0.0.1:3500` |
+
+The wiring is the native install's. `prepare` writes the Engine API secret to
+`/blockchain/jwt.hex` only when the file is missing or empty: 32 random bytes
+as hex, created owner-only (mode 0600) and owned by the ID both services run
+as. LitePulse listens for the Engine API on the Compose network under the host
+name `execution`, and lighthouse-pulse reaches it with that secret; the port is
+not published. Everything is kept in one named volume, `litepulse-data`
+(Docker lists it as `litepulse_litepulse-data`): the secret, LitePulse's node
+key and remembered peers in `litepulse/`, and lighthouse-pulse's database in
+`consensus/lighthouse/`. Set `DATA_DIR` in `deploy/.env` to a host path to use
+a folder instead; on Docker Desktop keep the named volume, because folders
+shared from the host are slow for databases.
+
+| Setup option (`setup.sh` / `setup.ps1`, `setup.cmd`) | Effect |
+| --- | --- |
+| `--lan` / `-Lan` | Publishes the RPC port on every interface, so phones and other computers on your network can use it. It has no token: never forward the port to the internet. |
+| `--proxy` / `-Proxy` | Adds one endpoint on `127.0.0.1:8080`: JSON-RPC at `/`, Beacon REST at `/eth/...`. |
+| `--build` / `-Build` | Builds LitePulse from this checkout instead of pulling the image. |
+| `--no-wait` / `-NoWait` | Returns after starting. |
+| `--wait-minutes N` / `-WaitMinutes N` | Stops waiting for readiness after N minutes. By default the script waits until ready; Ctrl+C stops the wait and leaves the stack running. |
+| `--go` / `-Go` | Runs the Go service LitePulse was forked from in LitePulse's place (see the [Go service's quick start](../../README.md#quick-start)). |
+
+To build from source without the script, add the source file to the
+command. The image is named `litepulse:source`, so it never stands in for
+the published one:
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
-  -f deploy/docker-compose.litepulse.yml --profile lighthouse --profile litepulse \
-  up -d --build litepulse
+cd deploy
+docker compose -f docker-compose.yml -f docker-compose.source.yml up -d --build
 ```
 
+Run these from `deploy/`:
+
+| Task | Command |
+| --- | --- |
+| Containers and their state | `docker compose ps` |
+| Logs | `docker compose logs -f litepulse` or `docker compose logs -f lighthouse` |
+| Stop, keeping the data | `docker compose down` |
+| Start again | `docker compose up -d`, or rerun the setup script |
+| Erase the data | `docker compose down -v` |
+
+**Memory on Windows and macOS.** Docker Desktop runs the containers inside a
+Linux virtual machine. The machine needs memory of its own on top of the two
+services, and it may use up to the limit set in Docker Desktop's Resources
+settings (on Windows with WSL 2, in `.wslconfig`). Natively, on the GitHub
+machines in [How long it takes](#how-long-it-takes), LitePulse peaked at
+11.3 MB to 19.0 MB and lighthouse-pulse at 933.7 MB to 1,120.6 MB. The
+virtual machine's own use was not measured. A native install on Linux has
+no virtual machine and is the most efficient way to run LitePulse.
+
+**Upgrading from the stack before 0.2.1.** That stack ran the Go service as
+the Compose project `pulselite`. Stop it first with
+`docker compose -p pulselite down`; the setup scripts refuse to start while
+it runs. Its volume, `pulselite_pulselite-data`, is kept and no longer used:
+lighthouse-pulse starts from a fresh checkpoint sync, and LitePulse finds its
+peers again. Remove the old volume with
+`docker volume rm pulselite_pulselite-data` when you no longer need it.
+
+**Testing.** The Node test (Docker) workflow
+(`.github/workflows/node-test-docker.yml`) runs the setup script on a
+GitHub-hosted Ubuntu machine with Docker Engine and checks the answers against
+a reference node. GitHub's hosted Windows and macOS machines cannot run Linux
+containers, so Docker Desktop on those systems is not tested by the project.
+
 On a Linux Docker host with an existing Beacon endpoint at `127.0.0.1:3500`,
-you can run the Rust image by itself. Host networking lets the container reach
-Beacon REST on the host’s loopback address. The explicit `--listen` also keeps
-Rust RPC on loopback. The named volume retains its identity and remembered
-peers between runs.
+you can run the image by itself. Host networking lets the container reach
+Beacon REST on the host’s loopback address. The explicit `--listen` replaces
+the image's own `0.0.0.0:8545` and keeps RPC on loopback. The named volume
+keeps the node key and remembered peers between runs.
 
 ```sh
-docker build -f deploy/litepulse.Dockerfile -t litepulse:local .
 docker run --rm --network host --mount type=volume,source=litepulse-data,target=/var/lib/litepulse \
-  --entrypoint /usr/local/bin/litepulse litepulse:local \
-  --beacon http://127.0.0.1:3500 --listen 127.0.0.1:8546 --datadir /var/lib/litepulse
+  ghcr.io/thedarklightx/litepulse:0.2.1 --beacon http://127.0.0.1:3500 --listen 127.0.0.1:8546
 ```
 
 ## Run under systemd
@@ -368,13 +438,15 @@ an exit, including a configured disk limit violation.
 
 Run the same readiness and balance check against a running container or systemd
 unit. The script requires both `/ready` and a balance with a pinned block hash.
+The Docker stack listens on port 8545, the example systemd unit on 8546.
 
 ```sh
-python3 -B deploy/scripts/check-litepulse.py rpc http://127.0.0.1:8546 --wait "$WAIT_SECONDS"
+python3 -B deploy/scripts/check-litepulse.py rpc http://127.0.0.1:8545 --wait "$WAIT_SECONDS"
 ```
 
-The static deployment check validates the Compose merge, systemd unit and
-Dockerfile on hosts with the corresponding tools installed.
+The static deployment check validates the Compose models of the default and
+opt-in profiles, the systemd unit and both Dockerfile paths on hosts with the
+corresponding tools installed.
 
 ```sh
 bash deploy/scripts/check-litepulse-deploy.sh

@@ -133,14 +133,76 @@ jobs:
         run: docker build --file pulselite/Dockerfile --tag pulselite:check .
 
   rust-image:
-    name: Rust service container image
+    name: Rust service container image, built from source
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build deploy/litepulse.Dockerfile from the repository root
         run: docker build --file deploy/litepulse.Dockerfile --tag litepulse:check .
-      - name: The image's binary starts
-        run: docker run --rm --entrypoint /usr/local/bin/litepulse litepulse:check --help > /dev/null
+      - name: The image runs as a non-root account and its binary starts
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' litepulse:check)" = 65532:65532
+          docker run --rm litepulse:check --help > /dev/null
+          docker image inspect --format 'Image from source: {{.Size}} bytes' litepulse:check >> "$GITHUB_STEP_SUMMARY"
+
+  rust-image-release:
+    name: Rust service container image, from a static binary as release.yml builds it
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain pinned in rust-toolchain.toml and the static target
+        run: |
+          rustup toolchain install || rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build, strip and check the static binary, as release.yml does
+        run: |
+          cargo build --locked --release -p litepulse --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/release/litepulse
+          strip "$binary"
+          file "$binary" | grep -E -q 'statically linked|static-pie linked'
+          mkdir -p dist/linux-amd64
+          cp "$binary" dist/linux-amd64/litepulse
+      - name: Build the image with deploy/scripts/release-image.sh, as release.yml does
+        run: sh deploy/scripts/release-image.sh --version 0.0.0-check --load
+      - name: The image runs as a non-root account and its binary starts
+        run: |
+          image=ghcr.io/thedarklightx/litepulse:0.0.0-check
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
+          docker run --rm "$image" --help > /dev/null
+          docker image inspect --format 'Image from the static binary: {{.Size}} bytes' "$image" >> "$GITHUB_STEP_SUMMARY"
+
+  docker-stack:
+    name: Docker stack (Compose models, setup scripts parse)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compose models of the default and opt-in profiles, the systemd example and Dockerfile checks
+        run: bash deploy/scripts/check-litepulse-deploy.sh
+      - name: Shell scripts parse
+        run: |
+          for script in deploy/scripts/*.sh; do
+            case $(head -n 1 "$script") in
+              *bash*) bash -n "$script" ;;
+              *) dash -n "$script" ;;
+            esac
+          done
+          dash -n deploy/consensus/lighthouse-run.sh
+      - name: PowerShell scripts parse
+        # GitHub's Ubuntu image ships PowerShell; without it the step says so instead of passing silently.
+        run: |
+          if ! command -v pwsh > /dev/null; then
+            echo "pwsh is not on this runner: the PowerShell scripts were not parsed" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pwsh -NoProfile -Command '
+            $failed = $false
+            foreach ($file in Get-ChildItem deploy/scripts/*.ps1) {
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+              foreach ($e in $errors) { Write-Host "$($file.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $failed = $true }
+            }
+            if ($failed) { exit 1 }
+            Write-Host "PowerShell scripts parse"'
 
   installer:
     name: Installer script (POSIX sh, help without network)

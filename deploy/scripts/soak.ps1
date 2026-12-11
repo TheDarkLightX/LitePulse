@@ -11,7 +11,7 @@ param(
     [int]$IntervalMin = 10,
     [int]$CompareEvery = 3,
     [string]$Limit = "25GB",
-    [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "pulselite-data" }),
+    [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "litepulse-data" }),
     [switch]$Fresh
 )
 $Root = Split-Path -Parent $PSScriptRoot

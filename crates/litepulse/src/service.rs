@@ -1419,7 +1419,7 @@ mod tests {
         let lighthouse = compose.split("\n  lighthouse:\n").nth(1).unwrap();
         assert!(
             lighthouse
-                .split("\n  prysm:")
+                .split("\n  proxy:")
                 .next()
                 .unwrap()
                 .contains("stop_grace_period: 3m")

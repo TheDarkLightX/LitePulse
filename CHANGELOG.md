@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### Added
+
+- Publish a container image of LitePulse for `linux/amd64` and
+  `linux/arm64` with each release, as
+  `ghcr.io/thedarklightx/litepulse:<version>` (and `latest` for a release
+  that is not a prerelease). The image holds the release's own static
+  binary on an empty base and runs as a non-root account.
+  [Release workflow](https://github.com/TheDarkLightX/LitePulse/blob/main/.github/workflows/release.yml).
+- Run the node test against the Docker stack with the Node test (Docker)
+  workflow: the setup script on a GitHub-hosted Ubuntu machine, two rounds
+  of answers compared with a reference node around a restart, and the
+  containers' memory and the data volume's disk use. GitHub's hosted
+  Windows and macOS machines cannot run Linux containers, so Docker Desktop
+  is not tested there.
+  [Workflow](https://github.com/TheDarkLightX/LitePulse/blob/main/.github/workflows/node-test-docker.yml).
+
+### Changed
+
+- Make LitePulse the Docker stack's default. `docker compose up` in
+  `deploy/` and the setup scripts (`setup.cmd` on Windows, `setup.sh` on
+  Linux and macOS) start LitePulse on `127.0.0.1:8545` with lighthouse-pulse,
+  wired as a native install: LitePulse serves lighthouse-pulse's Engine API
+  on the Compose network only, with a JWT secret a one-off container
+  creates once (mode 0600), and both keep their data in the named volume
+  `litepulse-data`. The stack pulls the published image pinned by version;
+  `--build` builds it from the checkout instead. The setup scripts wait
+  until ready without a time limit unless given `--wait-minutes N`.
+  [Run with Docker](https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md#run-with-docker).
+- Keep the Go service as an explicit opt-in (`--go`, `-Go` or
+  `COMPOSE_PROFILES=go`). The Compose project is now `litepulse`: stop the
+  earlier `pulselite` project with `docker compose -p pulselite down` before
+  upgrading. The setup scripts refuse to start while it runs.
+- Build `deploy/litepulse.Dockerfile` as a static binary on an empty base
+  from source or from release binaries. The container listens on port 8545.
+
+### Removed
+
+- prysm-pulse from the Docker stack. Its latest release, v2.3.0, cannot
+  import new blocks from PulseChain peers; lighthouse-pulse is the supported
+  consensus client.
+- `deploy/docker-compose.litepulse.yml`, the overlay that ran LitePulse
+  beside the Go service. The default stack replaces it.
+
 ### Security
 
 - Update `ecdsa` to 0.17.1 and `serde` to 1.0.230. Their publishers

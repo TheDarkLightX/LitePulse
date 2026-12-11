@@ -5,7 +5,7 @@
 #   .\scripts\soak-autoresume.ps1 -Remove    # uninstall
 param(
     [switch]$Remove,
-    [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "pulselite-data" })
+    [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "litepulse-data" })
 )
 $name = "PulseLiteSoakResume"
 if ($Remove) {

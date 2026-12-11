@@ -139,14 +139,15 @@ def source_check(args):
         )
         print(f"Build seconds: {time.monotonic() - started:.3f}", flush=True)
 
+        # The Docker stack, with LitePulse built from the snapshot: lighthouse-pulse needs its Engine API.
         compose = [
-            "docker", "compose", "--project-name", source.name,
-            "--env-file", "deploy/.env", "-f", "deploy/docker-compose.yml", "--profile", "lighthouse",
+            "docker", "compose", "--project-name", source.name, "--env-file", "deploy/.env",
+            "-f", "deploy/docker-compose.yml", "-f", "deploy/docker-compose.source.yml",
         ]
         try:
             if args.start_beacon:
                 started = time.monotonic()
-                subprocess.run(compose + ["up", "-d", "--build", "lighthouse"], cwd=source, check=True)
+                subprocess.run(compose + ["up", "-d", "--build", "litepulse", "lighthouse"], cwd=source, check=True)
                 print(f"Beacon Compose start seconds: {time.monotonic() - started:.3f}", flush=True)
             log_path = source / "litepulse.log"
             command = [
@@ -189,7 +190,7 @@ def main():
     source = commands.add_parser("source", help="build and run LitePulse in a fresh folder")
     beacon = source.add_mutually_exclusive_group(required=True)
     beacon.add_argument("--beacon", metavar="URL", help="use an existing Beacon endpoint")
-    beacon.add_argument("--start-beacon", action="store_true", help="start a temporary Lighthouse Compose project")
+    beacon.add_argument("--start-beacon", action="store_true", help="start a temporary copy of the Docker stack")
     source.add_argument("--worktree", action="store_true", help="check working files instead of committed HEAD")
     rpc = commands.add_parser("rpc", help="check readiness and a balance on a running LitePulse")
     rpc.add_argument("url", metavar="URL")

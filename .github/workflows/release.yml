@@ -1,9 +1,10 @@
-# Builds static Linux binaries of the Rust service.
+# Builds static Linux binaries of the Rust service, and its container image from those binaries.
 # A pull request that changes this file, or a run a maintainer starts from the Actions tab,
 # builds and checks them without publishing anything.
 # A tag that starts with "v" also attaches them to a draft release, which a maintainer
-# reviews and publishes. The release notes are the tag's section of CHANGELOG.md, and every
-# run checks that the tag, the crate and the installer name the same version.
+# reviews and publishes, and publishes the image to ghcr.io/thedarklightx/litepulse. The release
+# notes are the tag's section of CHANGELOG.md, and every run checks that the tag, the crate, the
+# installer and (for a tag) the Compose file name the same version.
 name: Release
 
 on:
@@ -106,3 +107,61 @@ jobs:
           gh release create "$GITHUB_REF_NAME" artifacts/* \
             --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "LitePulse $GITHUB_REF_NAME" --notes-file notes/release-notes.md
+
+  image:
+    name: Container image from the static binaries
+    needs: [build, notes]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Publishing to GitHub's container registry. Only a tag run pushes.
+      packages: write
+    env:
+      PUSH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: litepulse-*
+          merge-multiple: true
+      - name: Check the archives against their checksums and lay out one binary per platform
+        run: |
+          cd artifacts
+          sha256sum -c ./*.tar.gz.sha256
+          cd ..
+          # Docker's platform names for the two targets the build job compiles.
+          for pair in x86_64:amd64 aarch64:arm64; do
+            archive=$(ls artifacts/litepulse-*-"${pair%%:*}"-unknown-linux-musl.tar.gz)
+            mkdir -p "dist/linux-${pair##*:}"
+            tar -xzf "$archive" -C "dist/linux-${pair##*:}" --strip-components=1 --wildcards '*/litepulse'
+          done
+          ls -l dist/linux-*/litepulse
+      - name: The amd64 image runs as a non-root account and its binary starts
+        # This runner is amd64; the arm64 binary was started on its own runner by the build job.
+        run: |
+          mv dist/linux-arm64 "$RUNNER_TEMP/linux-arm64"
+          sh deploy/scripts/release-image.sh --version 0.0.0-check --load
+          image=ghcr.io/thedarklightx/litepulse:0.0.0-check
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
+          docker run --rm "$image" --help > /dev/null
+          docker image inspect --format 'amd64 image: {{.Size}} bytes' "$image" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker image rm "$image"
+          mv "$RUNNER_TEMP/linux-arm64" dist/linux-arm64
+      - name: Set up a builder that can produce a multi-platform image
+        # The final stage only copies files, so no emulator is needed for arm64.
+        run: docker buildx create --use --name litepulse-release
+      - name: Log in to GitHub's container registry
+        if: env.PUSH == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build both platforms; a tag run publishes them
+        run: |
+          if [ "$PUSH" = true ]; then
+            sh deploy/scripts/release-image.sh --version "${GITHUB_REF_NAME#v}" --push
+            docker buildx imagetools inspect "ghcr.io/thedarklightx/litepulse:${GITHUB_REF_NAME#v}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            # Without a tag, check the version the crate names, and publish nothing.
+            sh deploy/scripts/release-image.sh --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/litepulse/Cargo.toml | head -n 1)"
+          fi

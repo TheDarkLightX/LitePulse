@@ -13,9 +13,11 @@ cargo build --locked --release -p litepulse
 On Linux with systemd, one command installs LitePulse and lighthouse-pulse as
 background services: see
 [Install as a background service](QUICKSTART.md#install-as-a-background-service-linux).
-See [Run LitePulse](QUICKSTART.md) also for a balance check, Docker Compose,
-a hand-made systemd unit, and troubleshooting. If the Go service occupies the
-wallet port, add `--listen 127.0.0.1:8546` to the Rust command.
+On Windows, macOS and Linux, Docker runs the same pair: see
+[Run with Docker](QUICKSTART.md#run-with-docker). See
+[Run LitePulse](QUICKSTART.md) also for a balance check, an example systemd
+unit, and troubleshooting. If another service occupies the wallet port, add
+`--listen 127.0.0.1:8546` to the command.
 
 ## Trust
 
@@ -126,8 +128,8 @@ service refuses to start with one unless `--http.jwtsecret` or
 `--http.unauthenticated` is set. The
 container image listens on all of its own interfaces and passes
 `--http.unauthenticated`; publish its port on loopback only, as
-[`docker-compose.litepulse.yml`](../../deploy/docker-compose.litepulse.yml)
-does. Wallets cannot send a token. To use a wallet on another machine, keep
+[`docker-compose.yml`](../../deploy/docker-compose.yml) does unless the
+operator opts in to their network with `RPC_BIND`. Wallets cannot send a token. To use a wallet on another machine, keep
 LitePulse on loopback and forward the port over SSH
 (`ssh -N -L 8545:127.0.0.1:8545 HOST`).
 

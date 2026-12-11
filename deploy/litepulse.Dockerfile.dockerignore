@@ -9,5 +9,6 @@
 !deploy/consensus/lighthouse-run.sh
 !pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
 !LICENSE.txt
+!dist/linux-*/litepulse
 **/target
 **/.git
