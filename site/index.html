@@ -184,8 +184,9 @@
         <article>
           <p class="k">Privacy</p>
           <h3>Private by default</h3>
-          <p>The RPC listens on loopback only. No third-party RPC sees your queries. Transactions you send are checked
-            against your verified account, then relayed to peers as a full node would.</p>
+          <p>The RPC listens on loopback only, and no RPC provider sees your queries. PulseChain peers do see which
+            accounts and contracts LitePulse reads, from your IP address. Transactions you send are checked against
+            your verified account, then relayed to peers as a full node would.</p>
         </article>
       </div>
     </div>
@@ -352,6 +353,9 @@
           from. LitePulse does not re-execute blocks.</li>
         <li><strong>It depends on peers.</strong> A cold read costs a network round trip, and LitePulse needs peers that
           serve state. Without them it refuses rather than guesses.</li>
+        <li><strong>Peers see what you read.</strong> Each read asks PulseChain peers for the accounts, storage and
+          code it needs, so those peers learn which ones you looked at and your IP address. A full node asks no one;
+          a provider RPC sees every query.</li>
         <li><strong>It is for one person.</strong> A private endpoint for your own wallet and scripts, not a public RPC
           for many users. Do not expose it to the internet.</li>
         <li><strong>It is new.</strong> Experimental, with no independent security audit. Provided as is, without
