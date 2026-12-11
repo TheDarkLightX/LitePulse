@@ -18,7 +18,9 @@ Rules for `compare`, as in bench/NODE-TEST-0.2.0.md:
 - same: equal replies. For objects, every key present in both replies has the same value; keys only
   one side returns (such as a field the reference's client version adds) are listed as shape notes.
 - different: a shared key, a list or a value differs. This is a failure.
-- unavailable: one side refused with -32000 or gave no reply, after one retry. Not a wrong answer.
+- unavailable: LitePulse gave one of its availability refusals (conformance.AVAILABILITY_REFUSALS), the
+  reference refused alone, or a side gave no reply, after one retry. Not a wrong answer.
+- Two errors are the same only with equal code, message and revert data.
 - eth_feeHistory rewards that differ are recomputed by go-ethereum's percentile rule (the Go
   service's) from the reference's block and receipts; LitePulse must match that rule. The reference
   (Erigon at the time of writing) can compute some percentiles differently.
@@ -38,7 +40,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from compare import PACE_MS, READY_POLL_SECONDS
-from conformance import AVAILABILITY_CODE
+from conformance import AVAILABILITY_CODE, AVAILABILITY_REFUSALS
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent
@@ -114,16 +116,29 @@ def classify(ours, theirs):
     """Returns (verdict, notes) for two JSON-RPC replies (dicts, or None for no reply)."""
     if ours is None or theirs is None:
         return "unavailable", ["no reply from " + ("LitePulse" if ours is None else "the reference")]
+    if "error" in ours and availability_refusal(ours["error"]):
+        return "unavailable", [f"LitePulse: {ours['error'].get('message', '')}"]
     if "error" in ours or "error" in theirs:
         if "error" in ours and "error" in theirs:
-            return "same", ["both refused"]
+            # Two errors agree only as the same execution failure: code, message and revert data.
+            fields = ("code", "message", "data")
+            mine, other = ({k: e["error"].get(k) for k in fields} for e in (ours, theirs))
+            if mine == other:
+                return "same", ["both refused"]
+            return "different", [f"LitePulse refused {json.dumps(mine)}; the reference {json.dumps(other)}"]
         refused = ours if "error" in ours else theirs
         who = "LitePulse" if refused is ours else "the reference"
-        if refused["error"].get("code") == AVAILABILITY_CODE or refused is theirs:
+        if refused is theirs:
             return "unavailable", [f"{who}: {refused['error'].get('message', '')}"]
         return "different", [f"only {who} refused: {refused['error']}"]
     notes = []
     return ("same" if agree(ours.get("result"), theirs.get("result"), "result", notes) else "different"), notes
+
+
+def availability_refusal(error):
+    """LitePulse could not answer now (a peer, head or history condition), so it executed nothing."""
+    message = error.get("message", "")
+    return error.get("code") == AVAILABILITY_CODE and any(message.startswith(m) for m in AVAILABILITY_REFUSALS)
 
 
 def agree(a, b, where, notes):

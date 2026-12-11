@@ -98,13 +98,15 @@ curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy
 sh "$OUT/install.sh" --dry-run > "$OUT/install-dry-run.txt" 2>&1
 rc=$?; printf 'installer_exit=%s\n' "$rc" >> "$OUT/install-dry-run.txt"
 cat "$OUT/install-dry-run.txt"; [ "$rc" -eq 0 ] || exit "$rc"
-sh "$OUT/install.sh" > "$OUT/install.txt" 2>&1
+LITEPULSE_WAIT=4500 sh "$OUT/install.sh" > "$OUT/install.txt" 2>&1   # 75 minutes: the step 2 bound
 rc=$?; printf 'installer_exit=%s\n' "$rc" >> "$OUT/install.txt"
 cat "$OUT/install.txt"; [ "$rc" -eq 0 ] || exit "$rc"
 ```
 
-The second command waits until LitePulse answers a balance read it has verified. Let it wait (see the time bound in
-step 2).
+The second command waits until LitePulse answers a balance read it has verified. `LITEPULSE_WAIT` bounds that
+wait by step 2's time bound, so an unattended run always goes on to save its status and clean up. If the install
+exits non-zero because the wait ran out while both services are still running, continue with step 2's timeout
+report, then step 6.
 
 **C1 install:** PASS if the dry run exits 0 and prints two unit files, and the install exits 0 after reporting a
 verified balance. Record the elapsed time from the install command to its exit. To follow progress without

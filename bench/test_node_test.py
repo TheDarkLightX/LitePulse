@@ -42,16 +42,30 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(classify(result(None), result({"hash": "0x1"}))[0], "different")
 
     def test_an_availability_refusal_is_unavailable(self):
-        self.assertEqual(classify(error(AVAILABILITY_CODE), result("0x1"))[0], "unavailable")
+        busy = error(AVAILABILITY_CODE, "no verified serving peers")
+        self.assertEqual(classify(busy, result("0x1"))[0], "unavailable")
+
+    def test_an_availability_refusal_against_a_revert_is_unavailable_not_the_same(self):
+        busy = error(AVAILABILITY_CODE, "every serving peer is answering another request")
+        self.assertEqual(classify(busy, error(3, "execution reverted"))[0], "unavailable")
 
     def test_another_refusal_from_litepulse_is_different(self):
         self.assertEqual(classify(error(-32602), result("0x1"))[0], "different")
+        self.assertEqual(classify(error(AVAILABILITY_CODE, "out of gas"), result("0x1"))[0], "different")
 
     def test_a_reference_refusal_is_unavailable(self):
         self.assertEqual(classify(result("0x1"), error(-32603))[0], "unavailable")
 
-    def test_both_refusing_is_the_same(self):
-        self.assertEqual(classify(error(-32000), error(3, "execution reverted"))[0], "same")
+    def test_the_same_execution_failure_is_the_same(self):
+        revert = {"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted", "data": "0xe1b8efe8"}}
+        self.assertEqual(classify(revert, revert)[0], "same")
+        self.assertEqual(classify(error(-32000, "execution reverted"), error(-32000, "execution reverted"))[0], "same")
+
+    def test_different_execution_failures_are_different(self):
+        ours = {"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted", "data": "0x01"}}
+        theirs = {"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted", "data": "0x02"}}
+        self.assertEqual(classify(ours, theirs)[0], "different")
+        self.assertEqual(classify(error(-32000, "out of gas"), error(3, "execution reverted"))[0], "different")
 
     def test_no_reply_is_unavailable(self):
         self.assertEqual(classify(None, result("0x1"))[0], "unavailable")
