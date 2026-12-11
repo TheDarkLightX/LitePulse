@@ -12,6 +12,13 @@ fail() { printf 'macOS build: %s\n' "$*" >&2; exit 1; }
 xcrun --find clang >/dev/null || fail "the active Xcode developer directory needs a usable clang"
 command -v rustup >/dev/null || fail "install rustup for the build account"
 command -v cmake >/dev/null || fail "put CMake on PATH for the Lighthouse-Pulse build"
+# CMake 4 refuses projects whose cmake_minimum_required is older than 3.5, which
+# includes LevelDB as vendored by leveldb-sys 2.0.9 in Lighthouse-Pulse. 3.5 is the
+# oldest policy version CMake 4 accepts; CMake 3 ignores this variable.
+cmake_major=$(cmake --version | sed -n '1s/^cmake version \([0-9]*\)\..*/\1/p')
+if [ "${cmake_major:-0}" -ge 4 ]; then
+    export CMAKE_POLICY_VERSION_MINIMUM=3.5
+fi
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 revision=$(git -C "$repo" rev-parse HEAD)
@@ -60,6 +67,7 @@ check_lock "$src/Cargo.lock" "$litepulse_lock"
     xcrun --sdk macosx --show-sdk-version
     xcrun clang --version
     cmake --version
+    printf 'CMAKE_POLICY_VERSION_MINIMUM=%s\n' "${CMAKE_POLICY_VERSION_MINIMUM:-unset}"
 } > "$out/payload/build-info.txt"
 
 build() {
