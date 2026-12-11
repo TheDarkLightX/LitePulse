@@ -65,12 +65,14 @@ const P2P_PORT: u16 = 9000;
 /// re-checkpointed when it outgrows 2,000 MB (checked every 300 seconds), it
 /// keeps 50 target peers, and it skips the deposit contract, which only
 /// validators need.
+const LIGHTHOUSE_TARGET_PEERS: &str = "50";
+const LIGHTHOUSE_NO_DEPOSITS: &str = "--disable-deposit-contract-sync";
 const COMPOSE_LIGHTHOUSE: [(&str, &str); 5] = [
     ("LH_FRESH_START", "true"),
     ("LH_DB_BUDGET_MB", "2000"),
     ("LH_CHECK_SECONDS", "300"),
-    ("CL_TARGET_PEERS", "50"),
-    ("LIGHTHOUSE_EXTRA_FLAGS", "--disable-deposit-contract-sync"),
+    ("CL_TARGET_PEERS", LIGHTHOUSE_TARGET_PEERS),
+    ("LIGHTHOUSE_EXTRA_FLAGS", LIGHTHOUSE_NO_DEPOSITS),
 ];
 /// The Compose stack's `stop_grace_period` for lighthouse.
 const LIGHTHOUSE_STOP: &str = "3min";
@@ -82,6 +84,8 @@ const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 const INVALID_RECORD: &str = "service.json is invalid. Restore a valid install record from backup.";
 const ENABLE_TRANSACTION_RELAY: &str = "--enable-transaction-relay";
 const DISABLE_TRANSACTION_RELAY: &str = "--no-transaction-relay";
+// Match the RPC HTTP reader's I/O chunk (serve.rs, HTTP_READ_BUFFER_BYTES).
+const SERVICE_IO_BUFFER: usize = 4096;
 
 const USAGE: &str = "\
 Usage: litepulse service COMMAND
@@ -1112,6 +1116,51 @@ fn exchange(address: SocketAddr, request: &str, deadline: Duration) -> io::Resul
     parse_answer(&bytes).ok_or_else(|| io::Error::other("malformed HTTP answer"))
 }
 
+/// An absolute deadline for launchd I/O. Instant is supplied separately so
+/// expiry checks can be tested without scheduler-dependent elapsed times.
+fn deadline_remaining(deadline: Instant, now: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "service deadline expired"))
+}
+
+fn exchange_until(address: SocketAddr, request: &str, deadline: Instant) -> io::Result<Answer> {
+    let left = || deadline_remaining(deadline, Instant::now());
+    let mut stream = TcpStream::connect_timeout(&address, left()?)?;
+    let mut request = request.as_bytes();
+    while !request.is_empty() {
+        stream.set_write_timeout(Some(left()?))?;
+        match stream.write(request) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => request = &request[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0; SERVICE_IO_BUFFER];
+    loop {
+        stream.set_read_timeout(Some(left()?))?;
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len() + n > BEACON_BYTES.get() {
+                    return Err(io::Error::other("answer too large"));
+                }
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    left()?;
+    if !bytes.starts_with(b"HTTP/1.1 ") && !bytes.starts_with(b"HTTP/1.0 ") {
+        return Err(io::Error::other("malformed HTTP status line"));
+    }
+    parse_answer(&bytes).ok_or_else(|| io::Error::other("malformed HTTP answer"))
+}
+
 fn parse_answer(bytes: &[u8]) -> Option<Answer> {
     let end = bytes.windows(4).position(|window| window == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&bytes[..end]).ok()?;
@@ -1128,18 +1177,45 @@ fn parse_answer(bytes: &[u8]) -> Option<Answer> {
     })
 }
 
+const READY_REQUEST: &str = "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+fn readiness_until(address: SocketAddr, deadline: Instant) -> Result<(bool, Vec<String>), String> {
+    let answer = exchange_until(address, READY_REQUEST, deadline).map_err(|err| err.to_string())?;
+    if !matches!(answer.code, 200 | 503)
+        || answer
+            .header("content-length")
+            .and_then(|len| len.parse().ok())
+            != Some(answer.body.len())
+        || answer
+            .header("content-type")
+            .and_then(|kind| kind.split(';').next())
+            != Some("application/json")
+    {
+        return Err(format!(
+            "unexpected HTTP {} response to /ready",
+            answer.code
+        ));
+    }
+    let value = serde_json::from_slice::<Value>(&answer.body).map_err(|err| err.to_string())?;
+    if !value["checks"].is_array() {
+        return Err("no readiness checks".into());
+    }
+    let result = readiness_checks(answer.code, &value)?;
+    deadline_remaining(deadline, Instant::now()).map_err(|err| err.to_string())?;
+    Ok(result)
+}
+
 /// LitePulse's readiness: whether it is ready, and the checks that are not.
 fn readiness(address: SocketAddr, deadline: Duration) -> Result<(bool, Vec<String>), String> {
-    let answer = exchange(
-        address,
-        "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        deadline,
-    )
-    .map_err(|error| error.to_string())?;
+    let answer = exchange(address, READY_REQUEST, deadline).map_err(|error| error.to_string())?;
     let value: Value = serde_json::from_slice(&answer.body).map_err(|error| error.to_string())?;
+    readiness_checks(answer.code, &value)
+}
+
+fn readiness_checks(code: u16, value: &Value) -> Result<(bool, Vec<String>), String> {
     let ready = value["ready"].as_bool().ok_or("no `ready` field")?;
-    if ready != (answer.code == 200) {
-        return Err(format!("HTTP {} disagrees with ready={ready}", answer.code));
+    if ready != (code == 200) {
+        return Err(format!("HTTP {code} disagrees with ready={ready}"));
     }
     let mut waiting: Vec<_> = value["checks"]
         .as_array()
@@ -1164,6 +1240,10 @@ fn readiness(address: SocketAddr, deadline: Duration) -> Result<(bool, Vec<Strin
 /// Reads the probe address's balance at `latest` and returns the balance with
 /// the block the service verified it against.
 fn balance(address: SocketAddr, deadline: Duration) -> Result<String, String> {
+    balance_with(|request| exchange(address, request, deadline))
+}
+
+fn balance_with(send: impl FnOnce(&str) -> io::Result<Answer>) -> Result<String, String> {
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [PROBE_ADDRESS, "latest"],
     })
@@ -1173,7 +1253,7 @@ fn balance(address: SocketAddr, deadline: Duration) -> Result<String, String> {
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let answer = exchange(address, &request, deadline).map_err(|error| error.to_string())?;
+    let answer = send(&request).map_err(|error| error.to_string())?;
     let value: Value = serde_json::from_slice(&answer.body).map_err(|error| error.to_string())?;
     let quantity = value["result"]
         .as_str()
@@ -1222,7 +1302,7 @@ fn poll_status(
     record: &Record,
     wait: Option<WaitLimit>,
 ) -> Result<i32, Box<dyn Error>> {
-    poll_status_with(record, wait, false, false, || {
+    poll_status_with(record, wait, false, None, || {
         Ok(UNITS
             .iter()
             .map(|&unit| {
@@ -1250,22 +1330,19 @@ struct ServiceState {
 /// stopped lighthouse child, so the macOS backend sets it; systemd's unit
 /// states keep the Linux condition as it was.
 ///
-/// `bounded` makes a `--wait SECONDS` limit bound the probes too: each
-/// probe's deadline is capped by the time left, and a success that arrives
-/// after the limit does not count. The macOS backend sets it; Linux keeps
-/// its timing as it was.
+/// The macOS backend passes an absolute wait limit shared with its job query.
+/// Linux uses its existing elapsed-time polling and socket timeouts.
 fn poll_status_with(
     record: &Record,
     wait: Option<WaitLimit>,
     require_beacon: bool,
-    bounded: bool,
+    limit: Option<Instant>,
     services: impl Fn() -> Result<Vec<ServiceState>, Box<dyn Error>>,
 ) -> Result<i32, Box<dyn Error>> {
     let started = Instant::now();
-    let limit = match wait {
-        // A limit past what the clock can represent is no limit.
-        Some(WaitLimit(Some(limit))) if bounded => started.checked_add(limit),
-        _ => None,
+    let deadline = |own| {
+        let deadline = Instant::now() + own;
+        limit.map_or(deadline, |limit| deadline.min(limit))
     };
     // The probe deadline: the probe's own, or less when the limit is nearer.
     // An expired limit leaves no time, which the probes report as an error.
@@ -1286,7 +1363,7 @@ fn poll_status_with(
         let beacon = Beacon::new(&record.beacon_url(), BEACON_BYTES)
             .map_err(|error| error.to_string())
             .and_then(|beacon| {
-                let until = Instant::now() + within(BEACON_DEADLINE)?;
+                let until = deadline(BEACON_DEADLINE);
                 let sync = beacon.syncing(until).map_err(|error| error.to_string())?;
                 let peers = beacon
                     .peer_count(until)
@@ -1303,19 +1380,30 @@ fn poll_status_with(
                     },
                 ))
             });
-        let ready = within(RPC_DEADLINE).and_then(|left| readiness(record.listen, left));
+        let ready = if require_beacon {
+            readiness_until(record.listen, deadline(RPC_DEADLINE))
+        } else {
+            readiness(record.listen, RPC_DEADLINE)
+        };
         let checked = match &ready {
-            Ok((true, _)) => {
-                Some(within(RPC_DEADLINE).and_then(|left| balance(record.listen, left)))
-            }
+            Ok((true, _)) if require_beacon => Some(balance_with(|request| {
+                exchange_until(record.listen, request, deadline(RPC_DEADLINE))
+            })),
+            Ok((true, _)) => Some(balance(record.listen, RPC_DEADLINE)),
             _ => None,
         };
         let good = running
             && matches!(checked, Some(Ok(_)))
             && (!require_beacon || beacon.is_ok())
-            && limit.is_none_or(|limit| Instant::now() <= limit);
-        let in_time = wait
-            .is_some_and(|WaitLimit(limit)| limit.is_none_or(|limit| started.elapsed() < limit));
+            && limit.is_none_or(|limit| Instant::now() < limit);
+        let in_time = limit.map_or_else(
+            || {
+                wait.is_some_and(|WaitLimit(limit)| {
+                    limit.is_none_or(|limit| started.elapsed() < limit)
+                })
+            },
+            |limit| Instant::now() < limit,
+        );
         if !good && !failed && in_time {
             let waiting = match &ready {
                 Ok((_, waiting)) if !waiting.is_empty() => waiting.join("; "),
@@ -1924,7 +2012,7 @@ mod tests {
                 let mut request = vec![0; 4096];
                 let read = stream.read(&mut request).unwrap();
                 let answer = if request[..read].starts_with(b"GET /ready") {
-                    http("200 OK", "", ready)
+                    http("200 OK", "Content-Type: application/json\r\n", ready)
                 } else {
                     http("200 OK", &pinned, result)
                 };
@@ -1946,45 +2034,43 @@ mod tests {
         };
         // systemd's condition is unchanged; launchd's adds the Beacon probe.
         assert_eq!(
-            poll_status_with(&record, None, false, false, running).unwrap(),
+            poll_status_with(&record, None, false, None, running).unwrap(),
             0
         );
         assert_eq!(
-            poll_status_with(&record, None, true, true, running).unwrap(),
+            poll_status_with(&record, None, true, None, running).unwrap(),
             1
         );
         server.join().unwrap();
     }
 
     #[test]
-    fn a_bounded_wait_bounds_its_probes() {
-        // The kernel completes connections to a listener that never accepts
-        // or answers, so each probe would wait its whole deadline.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let record = Record {
-            listen: listener.local_addr().unwrap(),
-            beacon_port: listener.local_addr().unwrap().port(),
-            ..Record::default()
-        };
-        let running = || {
-            Ok(vec![ServiceState {
-                name: "unit".to_owned(),
-                running: true,
-                failed: false,
-                description: "running".to_owned(),
-            }])
-        };
-        let started = Instant::now();
-        let wait = Some(WaitLimit(Some(Duration::from_secs(1))));
+    fn deadline_expiry_uses_the_same_instant_on_every_read() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(1);
+        let deadline = start + tick * 2;
+        assert_eq!(deadline_remaining(deadline, start).unwrap(), tick * 2);
+        assert_eq!(deadline_remaining(deadline, start + tick).unwrap(), tick);
         assert_eq!(
-            poll_status_with(&record, wait, true, true, running).unwrap(),
-            1
+            deadline_remaining(deadline, deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut,
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
+        let address = (Ipv4Addr::LOCALHOST, settings::LISTEN.port()).into();
+        assert!(readiness_until(address, start).is_err());
+    }
+
+    #[test]
+    fn serving_proof_accepts_syncing_and_refuses_unrelated_http_errors() {
+        let headers = "Content-Type: application/json\r\n";
+        let body = r#"{"ready":false,"checks":[]}"#;
+        let (address, request) = serve_once(http("503 Service Unavailable", headers, body));
+        assert_eq!(
+            readiness_until(address, Instant::now() + RPC_DEADLINE),
+            Ok((false, vec![]))
         );
-        drop(listener);
+        request.join().unwrap();
+        let (address, request) = serve_once(http("404 Not Found", headers, body));
+        assert!(readiness_until(address, Instant::now() + RPC_DEADLINE).is_err());
+        request.join().unwrap();
     }
 }

@@ -15,10 +15,7 @@ command -v cmake >/dev/null || fail "put CMake on PATH for the Lighthouse-Pulse 
 # CMake 4 refuses projects whose cmake_minimum_required is older than 3.5, which
 # includes LevelDB as vendored by leveldb-sys 2.0.9 in Lighthouse-Pulse. 3.5 is the
 # oldest policy version CMake 4 accepts; CMake 3 ignores this variable.
-cmake_major=$(cmake --version | sed -n '1s/^cmake version \([0-9]*\)\..*/\1/p')
-if [ "${cmake_major:-0}" -ge 4 ]; then
-    export CMAKE_POLICY_VERSION_MINIMUM=3.5
-fi
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 revision=$(git -C "$repo" rev-parse HEAD)
@@ -31,7 +28,7 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 # Rust 1.97.1 can misalign stripped proc-macros on macOS 27 (rust-lang/rust#157750).
 # Keep build-time libraries loadable with the pinned compiler.
 export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
-litepulse_lock=24b18e8f5de637a25099f4e3cd757a1b9fc0e77aced50649bf05f6ba3612e3a4
+litepulse_lock=6b77292cffcd5f0196e4678aa299d7eb5b33eb3c227857989ebaace16e60ccc2
 lighthouse_commit=e671e9dbf55f132e3189f618d2779a133f583086
 lighthouse_lock=c5d0c34b63df7378bdc7aefd9e064284faa603801ef181d64f1b5eaa35ca2ee1
 lighthouse_url=https://gitlab.com/pulsechaincom/lighthouse-pulse.git
@@ -54,7 +51,7 @@ mkdir "$out/payload" "$out/litepulse-src"
 # and unsets every attribute that changes an archive.
 export_git=$out/export.git
 git init -q --bare "$export_git"
-objects=$(CDPATH= cd -- "$(git -C "$repo" rev-parse --git-common-dir)/objects" && pwd -P)
+objects=$(git -C "$repo" rev-parse --path-format=absolute --git-path objects)
 printf '%s\n' "$objects" > "$export_git/objects/info/alternates"
 printf '* -text -eol -crlf -filter -ident -diff -working-tree-encoding -export-ignore -export-subst\n' \
     > "$export_git/info/attributes"
@@ -84,6 +81,20 @@ cut -d' ' -f1 "$out/tracked.txt" | cmp -s - "$out/exported-ids.txt" \
 rm "$out/tracked.txt" "$out/tracked-paths.txt" "$out/exported-paths.txt" "$out/exported-ids.txt"
 check_lock "$src/Cargo.lock" "$litepulse_lock"
 
+caller_cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# The clean exports supply any project configuration. Reject settings above
+# them and give both builds a new Cargo home so caller overrides cannot enter.
+dir=$out
+while :; do
+    for config in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+        [ ! -e "$config" ] && [ ! -L "$config" ] || fail "Cargo configuration above the build: $config"
+    done
+    [ "$dir" != / ] || break
+    dir=$(dirname -- "$dir")
+done
+export CARGO_HOME="$out/cargo-home"
+mkdir "$CARGO_HOME"
+
 {
     printf 'LitePulse commit %s (built from a clean export)\n' "$revision"
     printf 'LitePulse Cargo.lock SHA-256 %s\n' "$litepulse_lock"
@@ -97,17 +108,12 @@ check_lock "$src/Cargo.lock" "$litepulse_lock"
     xcrun clang --version
     cmake --version
     printf 'CMAKE_POLICY_VERSION_MINIMUM=%s\n' "${CMAKE_POLICY_VERSION_MINIMUM:-unset}"
-    # Record any Cargo configuration outside the export that the LitePulse build reads.
-    dir=$out
-    while :; do
-        for config in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
-            [ ! -e "$config" ] || printf 'Cargo configuration above the build: %s\n' "$config"
-        done
-        [ "$dir" != / ] || break
-        dir=$(dirname -- "$dir")
-    done
-    for config in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
-        [ ! -e "$config" ] || printf 'Cargo home configuration: %s\n' "$config"
+    printf 'Cargo home: clean build-local directory\n'
+    for config in "$caller_cargo_home/config.toml" "$caller_cargo_home/config"; do
+        if [ -f "$config" ]; then
+            digest=$(/usr/bin/shasum -a 256 < "$config")
+            printf 'Ignored caller Cargo configuration %s SHA-256 %s\n' "$config" "${digest%% *}"
+        fi
     done
 } > "$out/payload/build-info.txt"
 
@@ -120,13 +126,25 @@ build() {
     fi
 }
 
+build_cargo() {
+    logfile=$1
+    target_dir=$2
+    shift 2
+    # Cargo consumes CARGO_*, RUSTFLAGS and compiler wrappers from the caller
+    # even with an empty Cargo home. Pass the pinned build inputs explicitly.
+    build "$logfile" env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" \
+        RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$CARGO_HOME" \
+        CARGO_TARGET_DIR="$target_dir" MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+        CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP="$CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP" \
+        CMAKE_POLICY_VERSION_MINIMUM="$CMAKE_POLICY_VERSION_MINIMUM" \
+        rustup run "$toolchain" cargo build --locked --release --target "$target" "$@"
+}
+
 build rustup.log rustup toolchain install "$toolchain" --profile minimal --no-self-update
 rustup run "$toolchain" rustc -vV >> "$out/payload/build-info.txt"
 (
     cd "$src"
-    export CARGO_TARGET_DIR="$out/litepulse-target"
-    build litepulse-build.log rustup run "$toolchain" cargo build --locked --release \
-        --target "$target" -p litepulse --bin litepulse
+    build_cargo litepulse-build.log "$out/litepulse-target" -p litepulse --bin litepulse
 )
 build lighthouse-clone.log git clone --depth 1 --branch v2.5.1 --single-branch \
     "$lighthouse_url" "$out/lighthouse-src"
@@ -135,9 +153,7 @@ build lighthouse-clone.log git clone --depth 1 --branch v2.5.1 --single-branch \
 check_lock "$out/lighthouse-src/Cargo.lock" "$lighthouse_lock"
 (
     cd "$out/lighthouse-src"
-    export CARGO_TARGET_DIR="$out/lighthouse-target"
-    build lighthouse-build.log rustup run "$toolchain" cargo build --locked --release \
-        --target "$target" --bin lighthouse --features portable
+    build_cargo lighthouse-build.log "$out/lighthouse-target" --bin lighthouse --features portable
 )
 
 cp "$out/litepulse-target/$target/release/litepulse" "$out/payload/"

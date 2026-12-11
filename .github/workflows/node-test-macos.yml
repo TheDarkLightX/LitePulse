@@ -1,8 +1,8 @@
 # The node test of bench/NODE-TEST-0.2.0.md on a GitHub-hosted Apple Silicon Mac: build both
 # programs from this commit with deploy/macos/build.sh, install them as the logged-in runner
-# user's LaunchAgents with `litepulse service install`, wait for readiness, compare answers with a
-# reference node at a pinned block (bench/node_test.py), check the dashboard, restart, compare
-# again, uninstall with --purge. The build is unsigned: Developer ID signing and notarization need
+# user's LaunchAgent with `litepulse service install`, wait for readiness, grade two reference
+# comparisons (bench/macos_reference.py), check the dashboard, restart and recheck balances,
+# then uninstall with --purge. The build is unsigned: Developer ID signing and notarization need
 # the publisher's identity (deploy/macos/README.md), so this tests the runtime, not the signed
 # package. The unsigned binaries are kept as an artifact for testers.
 # Push a branch named node-test-macos/... to run it, or start it from the Actions tab once it is
@@ -45,15 +45,20 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
       RESULTS: ${{ github.workspace }}/node-test-results
       JOB_MINUTES: ${{ matrix.job_minutes }}
+      SERVICE_LABEL: io.github.thedarklightx.litepulse
     steps:
       - name: Set the deadline for every wait
-        # The job limit, less 200 s for the two agents to stop, as in node-test.yml.
+        # Round up the 394 s launchd unload window in service/launchd.rs to whole minutes.
         # The runner context is not available in a job's env, so the build paths are set here.
         run: |
-          echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+          cleanup_minutes=7
+          [ "$JOB_MINUTES" -gt "$cleanup_minutes" ]
+          echo "CHECK_DEADLINE=$(($(date +%s) + (JOB_MINUTES - cleanup_minutes) * 60))" >> "$GITHUB_ENV"
           echo "BUILD=$RUNNER_TEMP/litepulse-build" >> "$GITHUB_ENV"
           echo "LP=$RUNNER_TEMP/litepulse-build/payload/litepulse" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # The grader verifies its exported driver against commit 4586cbf.
       - name: Record the machine
         run: |
           mkdir -p "$RESULTS"
@@ -76,13 +81,15 @@ jobs:
             || { echo "build: FAIL exit $?" | tee -a "$RESULTS/summary.txt"; tail -n 40 "$RESULTS/build.txt"; exit 1; }
           echo "build: PASS in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
           cp "$BUILD/payload/build-info.txt" "$BUILD/payload.sha256" "$RESULTS/"
-      - name: C1 install both LaunchAgents and wait for a verified read
+      - name: C1 install the LaunchAgent and wait for a verified read
         run: |
           "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay --dry-run \
             > "$RESULTS/install-preview.txt" 2>&1
           start=$(date +%s)
+          wait=$((CHECK_DEADLINE - start))
+          [ "$wait" -gt 0 ]
           "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay \
-            --wait $((CHECK_DEADLINE - $(date +%s))) > "$RESULTS/install.txt" 2>&1 \
+            --wait "$wait" > "$RESULTS/install.txt" 2>&1 \
             || { echo "C1: FAIL install exit $?" | tee -a "$RESULTS/summary.txt"; exit 1; }
           echo "C1: PASS installed and verified a balance read in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
           echo "jwt mode: $(stat -f '%Lp' "$HOME/Library/Application Support/LitePulse/data/jwt.hex" 2>/dev/null || echo unknown)" \
@@ -96,30 +103,53 @@ jobs:
         run: python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
       - name: C10 dashboard, status and metrics
         run: python3 bench/node_test.py surface | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
-      - name: C3 to C9 compare with the reference node, round 1
-        run: python3 bench/node_test.py compare --round round-1 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: C3 to C9 grade the reference comparison, round 1
+        run: |
+          python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
+            --out "$RESULTS" --round round-1 | tee -a "$RESULTS/summary.txt"
       - name: Memory after round 1
         run: |
           echo "rss after round 1: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
-      - name: C11 restart both agents, then ready again
+      - name: C3 to C9 grade the reference comparison, round 2
+        run: |
+          python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
+            --out "$RESULTS" --round round-2 --wait-for-spacing | tee -a "$RESULTS/summary.txt"
+      - name: C11 restart the stack, then ready again
         run: |
           start=$(date +%s)
           "$LP" service restart > "$RESULTS/restart.txt" 2>&1
           python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
           echo "C11 restart to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
-      - name: C11 compare with the reference node after the restart, round 2
-        run: python3 bench/node_test.py compare --round round-2 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
-      - name: Memory after round 2
+      - name: C11 recheck three balances against the reference after restart
         run: |
-          echo "rss after round 2: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
+          python3 -I -S -B bench/macos_reference.py --pr-checkout "$GITHUB_WORKSPACE" --port 8545 \
+            --out "$RESULTS" --restart-from "$RESULTS/round-2.jsonl" | tee -a "$RESULTS/summary.txt"
+      - name: Memory after restart
+        run: |
+          echo "rss after restart: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
       - name: Uninstall with --purge
         if: always()
         run: |
-          if [ -x "$LP" ]; then "$LP" service uninstall --purge > "$RESULTS/uninstall.txt" 2>&1 || true; fi
-          left=$(ls -d "$HOME/Library/Application Support/LitePulse" "$HOME"/Library/LaunchAgents/io.github.thedarklightx.litepulse* 2>/dev/null || true)
-          running=$(launchctl print "gui/$(id -u)" 2>/dev/null | grep -c 'io.github.thedarklightx.litepulse' || true)
-          if [ -z "$left" ] && [ "$running" = 0 ]; then echo "uninstall: PASS nothing left"; else echo "uninstall: FAIL left $left, $running agents"; fi |
-            tee -a "$RESULTS/summary.txt"
+          mkdir -p "$RESULTS"
+          if [ -x "$LP" ]; then
+            "$LP" service uninstall --purge > "$RESULTS/uninstall.txt" 2>&1 || {
+              rc=$?
+              echo "uninstall: FAIL exit $rc" | tee -a "$RESULTS/summary.txt"
+              exit "$rc"
+            }
+          fi
+          jobs=$(launchctl print "gui/$(id -u)")
+          for path in "$HOME/Library/Application Support/LitePulse" "$HOME/Library/LaunchAgents/$SERVICE_LABEL"*.plist; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+              echo "uninstall: FAIL left $path" | tee -a "$RESULTS/summary.txt"
+              exit 1
+            fi
+          done
+          if [[ "$jobs" == *"$SERVICE_LABEL"* ]]; then
+            echo "uninstall: FAIL launchd still lists LitePulse" | tee -a "$RESULTS/summary.txt"
+            exit 1
+          fi
+          echo "uninstall: PASS nothing left" | tee -a "$RESULTS/summary.txt"
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,97 +1,60 @@
 #!/usr/bin/env python3
-"""Exercise both relay settings of the generated macOS RPC LaunchAgent.
+"""Exercise both macOS relay choices with a temporary RPC-only LaunchAgent.
 
-Run as the logged-in Apple Silicon desktop user. The paired Beacon plist is
-never loaded. Both the Beacon HTTP endpoint and the sole static execution peer
-are local fixtures. There is no connection to a public RPC or execution peer.
+Run in a disposable Apple Silicon desktop account. The install preview
+supplies the production RPC arguments. The fixture substitutes its own
+binary path, data, loopback ports and static execution peer.
 """
 import argparse
 from functools import partial
+import json
 import os
 from pathlib import Path
 import platform
 import plistlib
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from urllib.request import ProxyHandler, build_opener, install_opener
 
 from loopback_faults import until, verify_relay
 
 LAUNCHCTL = "/bin/launchctl"
 PREFIX = "io.github.thedarklightx.litepulse"
-# Deliberate allowlist: a future plist that can change fixture isolation needs
-# manual review before any of its arguments or environment reach launchd.
-RPC_KEYS = {
-    "Label", "LimitLoadToSessionType", "ProgramArguments", "EnvironmentVariables",
-    "KeepAlive", "ThrottleInterval", "ExitTimeOut", "Umask", "StandardOutPath", "StandardErrorPath",
-}
-
-
-def preview_blocks(preview):
-    """The install preview's blocks by path: each block follows a line `# /ABSOLUTE/PATH`."""
-    blocks, path = {}, None
-    for line in preview.decode().splitlines(keepends=True):
-        if line.startswith("# /"):
-            path = line[2:].rstrip("\n")
-            if path in blocks:
-                raise ValueError(f"the install preview names {path} twice")
-            blocks[path] = ""
-        elif path is None:
-            raise ValueError("the install preview does not start with a path line")
-        else:
-            blocks[path] += line
-    return blocks
-
-
-def exec_arguments(script):
-    """The argument vector of a generated rpc.sh: `#!/bin/sh`, then one `exec ARG...` line."""
-    lines = [line for line in script.splitlines() if line.strip()]
-    if len(lines) != 2 or lines[0] != "#!/bin/sh" or not lines[1].startswith("exec "):
-        raise ValueError("unrecognized rpc.sh in the install preview")
-    return shlex.split(lines[1])[1:]
-
-
-def rpc_plan(preview, label, root):
-    """The RPC LaunchAgent and the arguments its generation script runs, from the preview."""
-    blocks = preview_blocks(preview)
-    plans = [plistlib.loads(text.strip().encode()) for text in blocks.values() if text.lstrip().startswith("<?xml")]
-    if len(plans) != 2 or any(not isinstance(plan, dict) for plan in plans):
-        raise ValueError("expected exactly two LaunchAgent plists in the install preview")
-    by_label = {plan.get("Label"): plan for plan in plans}
-    if set(by_label) != {f"{label}.rpc", f"{label}.beacon"}:
-        raise ValueError("install preview does not match the isolated instance")
-    script = blocks.get(str(root / "generations" / "preview" / "rpc.sh"))
-    if script is None:
-        raise ValueError("the install preview has no RPC generation script")
-    return by_label[f"{label}.rpc"], exec_arguments(script)
-
-
-def fixture_plist(preview, label, root, installed, data, log, beacon_url, endpoint, enabled):
-    """Change only the listeners' ports and peer roster, never the relay flag."""
-    job, script_args = rpc_plan(preview, label, root)
-    if set(job) != RPC_KEYS or job["EnvironmentVariables"] != {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}:
-        raise ValueError("unrecognized RPC LaunchAgent settings")
-    if (job["LimitLoadToSessionType"] != "Aqua" or job["KeepAlive"] is not True or
-            job["StandardOutPath"] != str(log) or job["StandardErrorPath"] != str(log)):
-        raise ValueError("unexpected RPC launch policy or log destination")
-    if job["ProgramArguments"] != ["/bin/sh", str(root / "current" / "rpc.sh")]:
-        raise ValueError(f"unexpected RPC LaunchAgent program: {job['ProgramArguments']!r}")
-
+def fixture_plist(preview, label, installed, data, log, beacon_url, endpoint, enabled):
+    """Validate the preview and give its RPC program only loopback fixtures."""
+    _, _, body = preview.decode().partition("\n")
+    plist, separator, rest = body.partition("\n# Generation settings\n")
+    settings, args_marker, args = rest.partition("\n# RPC arguments\n")
+    if not separator or not args_marker:
+        raise ValueError("expected one LaunchAgent plist, generation settings and RPC arguments")
+    agent = plistlib.loads(plist.encode())
+    saved = json.loads(settings)
+    script_args = json.loads(args)
+    if (agent["Label"] != PREFIX or agent["LimitLoadToSessionType"] != "Aqua"
+            or agent["EnvironmentVariables"] != {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+            or saved["transactionRelay"] is not enabled):
+        raise ValueError("unexpected LaunchAgent settings or relay choice")
+    script = Path(agent["ProgramArguments"][-1])
+    if (script.name != "launch-agent.sh" or script.parent.parts[-3:] != ("Library", "Application Support", "LitePulse")):
+        raise ValueError("unexpected install preview root")
+    root = script.parent
     expected_args = [
         str(root / "generations" / "preview" / "bin" / "litepulse"), "--network", "pulsechain",
         "--listen", "127.0.0.1:8545", "--beacon", beacon_url,
-        "--datadir", str(data / "litepulse"), "--disk.watch", str(data / "lighthouse"),
-        "--authrpc.listen", "127.0.0.1:8551", "--authrpc.jwtsecret", str(data / "jwt.hex"),
+        "--datadir", str(root / "data" / "litepulse"), "--disk.watch", str(root / "data" / "lighthouse"),
+        "--authrpc.listen", "127.0.0.1:8551", "--authrpc.jwtsecret", str(root / "data" / "jwt.hex"),
     ]
     relay = [] if enabled else ["--no-transaction-relay"]
     if script_args != expected_args + relay:
         raise ValueError(f"unexpected RPC arguments for {'opted-in' if enabled else 'default'} preview: {script_args!r}")
-    # The fixture runs its own copy of the program with the previewed arguments.
-    args = job["ProgramArguments"] = [str(installed), *script_args[1:]]
+    args = [str(installed), *script_args[1:]]
+    for flag, path in (("--datadir", data / "litepulse"), ("--disk.watch", data / "lighthouse"),
+                       ("--authrpc.jwtsecret", data / "jwt.hex")):
+        args[args.index(flag) + 1] = str(path)
     if not re.fullmatch(r"enode://[0-9a-fA-F]{128}@127\.0\.0\.1:[1-9][0-9]{0,4}", endpoint):
         raise ValueError("peer fixture is not a loopback enode")
 
@@ -101,7 +64,10 @@ def fixture_plist(preview, label, root, installed, data, log, beacon_url, endpoi
     path = data / "fixture-peers"
     path.write_text(endpoint + "\n")
     args.extend(("--peers", str(path), "--no-discovery"))
-    return job
+    return {"Label": label, "ProgramArguments": args, "RunAtLoad": True,
+            "LimitLoadToSessionType": "Aqua", "EnvironmentVariables": agent["EnvironmentVariables"],
+            "ExitTimeOut": agent["ExitTimeOut"], "Umask": agent["Umask"],
+            "StandardOutPath": str(log), "StandardErrorPath": str(log)}
 
 
 def positive_seconds(text):
@@ -128,19 +94,21 @@ def launchctl(seconds, *args):
 
 
 def unload_rpc(target, allowance):
-    # bootout can wait for the job to exit, so it gets the whole unload allowance.
+    deadline = time.monotonic() + allowance
     launchctl(allowance, "bootout", target)
 
     def absent():
-        result = subprocess.run([LAUNCHCTL, "print", target], capture_output=True, text=True,
-                                timeout=allowance)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("launchd did not unload the RPC fixture")
+        result = subprocess.run([LAUNCHCTL, "print", target], capture_output=True, text=True, timeout=left)
         if result.returncode == 0:
             return False
         if result.returncode != 113 and "Could not find service" not in result.stderr:
             result.check_returncode()
         return True
 
-    until(absent, allowance)
+    until(absent, deadline - time.monotonic())
 
 
 def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
@@ -148,8 +116,7 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
     mode = "on" if enabled else "off"
     home = root / f"home-{mode}"
     home.mkdir(mode=0o700)
-    library = home / "Library"
-    install = library / "Application Support" / f"LitePulse-{instance}"
+    install = home / "fixture"
     installed = install / "bin" / "litepulse"
     data = install / "data"
     logs = install / "logs"
@@ -163,14 +130,13 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
          "--listen", "127.0.0.1:8545", "--engine-port", "8551",
          "--beacon-port", str(beacon.server_port), *options],
         cwd=home, check=True, capture_output=True, timeout=start_timeout,
-        env=dict(os.environ, LITEPULSE_MACOS_INSTANCE=instance, LITEPULSE_MACOS_HOME=str(home)),
     ).stdout
     for directory in (installed.parent, data / "litepulse", data / "lighthouse", logs):
         directory.mkdir(parents=True, mode=0o700)
     shutil.copy2(binary, installed)
     with open(data / "jwt.hex", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as jwt:
         jwt.write(secrets.token_hex(32) + "\n")
-    job = fixture_plist(preview, label, install, installed, data, log, beacon.url, endpoint, enabled)
+    job = fixture_plist(preview, label, installed, data, log, beacon.url, endpoint, enabled)
     allowance = unload_allowance(job)
     # Keep generated plists outside the login's LaunchAgents directory. Only the
     # unique fixture RPC label is ever bootstrapped, then booted out on context exit.
@@ -178,12 +144,13 @@ def start_rpc(stack, binary, root, beacon, endpoint, enabled, start_timeout):
     with path.open("xb") as plan:
         plistlib.dump(job, plan)
     domain = f"gui/{os.getuid()}"
+    deadline = time.monotonic() + start_timeout
     launchctl(start_timeout, "bootstrap", domain, str(path))
     stack.callback(unload_rpc, f"{domain}/{job['Label']}", allowance)
     try:
         match = until(
             lambda: log.exists() and re.search(r"LitePulse listening on (127\.0\.0\.1:\d+)", log.read_text()),
-            start_timeout,
+            deadline - time.monotonic(),
         )
     except AssertionError as error:
         raise AssertionError(log.read_text() if log.exists() else "RPC LaunchAgent did not start") from error

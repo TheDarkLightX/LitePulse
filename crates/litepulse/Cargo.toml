@@ -17,11 +17,13 @@ base64 = "=0.22.1"
 hex = "0.4"
 hmac = "=0.12.1"
 k256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+libc = "0.2"
 litepulse-peers = { path = "../litepulse-peers" }
 litepulse-verify = { path = "../litepulse-verify" }
 litepulse-wire = { path = "../litepulse-wire" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 revm = { version = "=43.0.3", default-features = false, features = ["optional_no_base_fee", "optional_eip3607", "optional_block_gas_limit"] }
+rustix = { version = "0.38", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "=0.10.9"

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Run native LitePulse and Lighthouse-Pulse on Apple Silicon through one desktop
+  LaunchAgent. Install and upgrade verify the new listener before publishing the
+  generation as verified. Interrupted activation rolls back to the last verified
+  generation. Purge can remove an earlier or damaged installation at the fixed
+  account root. [macOS installation guide](deploy/macos/README.md).
+
 ### Security
 
 - Update `ecdsa` to 0.17.1 and `serde` to 1.0.230. Their publishers

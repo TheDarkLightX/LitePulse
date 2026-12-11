@@ -1,6 +1,13 @@
-"""Run PR #45's comparison on a named macOS instance and grade the saved replies."""
+"""Run PR #45's comparison against the macOS service and grade the saved replies."""
+
+import sys
+
+if __name__ == "__main__" and not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+    import os
+    os.execv(sys.executable, [sys.executable, "-I", "-S", "-B", os.path.abspath(__file__), *sys.argv[1:]])
 
 import argparse
+import ctypes
 import hashlib
 import importlib
 import io
@@ -8,9 +15,7 @@ import ipaddress
 import json
 import os
 import re
-import shlex
 import subprocess
-import sys
 import sysconfig
 import tarfile
 import tempfile
@@ -34,22 +39,9 @@ C7_METHODS = frozenset({
 # Transaction::decode reads 0x00 as an EIP-2718 type tag it does not support
 # (TxError::UnsupportedType, "unsupported transaction type {tag:#x}"), and submit.rs Error::code
 # gives -32000 to every refusal except invalid parameters. Decoding happens before the relay switch
-# is consulted, so C9 also reads the relay switch from the loaded RPC job's arguments.
+# is consulted, so C9 also reads the relay switch from the serving RPC process's arguments.
 C9_REFUSAL = {"code": -32000, "message": "unsupported transaction type 0x0"}
-# The identities a C7 reply must carry, equal to the reference's, before its other fields are
-# compared. The pinned comparator compares only the keys both replies share, so without this a `{}`
-# against a populated reply would agree. `pinned` names keys that must also equal the shared block.
-C7_IDENTITY = {
-    "eth_getBlockByNumber": (("hash", "number", "stateRoot"), ("hash", "number")),
-    "eth_getBlockByHash": (("hash", "number", "stateRoot"), ("hash", "number")),
-    "eth_getBlockReceipts": (("transactionHash", "blockHash", "blockNumber", "transactionIndex"),
-                             ("blockHash", "blockNumber")),
-    "eth_getTransactionByHash": (("hash", "blockHash", "blockNumber", "transactionIndex"),
-                                 ("blockHash", "blockNumber")),
-    "eth_getTransactionReceipt": (("transactionHash", "blockHash", "blockNumber", "transactionIndex"),
-                                  ("blockHash", "blockNumber")),
-    "eth_getLogs": (("blockHash", "blockNumber", "transactionHash", "logIndex"), ()),
-}
+TX_IDENTITIES = ("blockHash", "blockNumber", "transactionIndex")
 # Keys the reference's C7 replies carry that LitePulse's may omit, at any depth, each a known shape
 # difference. Any other key the reference returns and LitePulse omits is a FAIL. Keys LitePulse adds
 # need no entry: only omissions are graded, and the pinned comparator compares shared keys. Those
@@ -62,9 +54,12 @@ C7_SHAPE_OMISSIONS = {
 }
 LAUNCHCTL = "/bin/launchctl"
 LSOF = "/usr/sbin/lsof"
-# The RPC LaunchAgent label of crates/litepulse/src/service/launchd.rs: LABEL, an optional
-# "-INSTANCE" suffix, then ".rpc", in the logged-in user's GUI domain.
-RPC_TARGET = re.compile(r"gui/[0-9]+/io\.github\.thedarklightx\.litepulse(-[a-z0-9][a-z0-9-]*)?\.rpc")
+LABEL = "io.github.thedarklightx.litepulse"
+# Darwin's libproc contract, bsd/sys/proc_info.h and bsd/sys/sysctl.h.
+PROC_PIDPATHINFO_MAXSIZE = 4096
+CTL_KERN = 1
+KERN_ARGMAX = 8
+KERN_PROCARGS2 = 49
 DISABLE_RELAY = "--no-transaction-relay"
 ENABLE_RELAY = "--enable-transaction-relay"
 
@@ -102,37 +97,6 @@ def parse_job(text):
     return {"state": state, "pid": pid, "arguments": arguments}
 
 
-def exec_arguments(script):
-    """The argument vector of a generated `rpc.sh`: `#!/bin/sh`, then one `exec ARG...` line."""
-    lines = [line for line in script.splitlines() if line.strip()]
-    if len(lines) != 2 or lines[0] != "#!/bin/sh" or not lines[1].startswith("exec "):
-        return None
-    try:
-        words = shlex.split(lines[1], posix=True)
-    except ValueError:
-        return None
-    return words[1:] or None
-
-
-def executable_from_lsof(text):
-    """The first file name of `lsof -a -p PID -d txt -Fn`: the process's executable."""
-    for line in text.splitlines():
-        if line.startswith("n"):
-            return line[1:]
-    return None
-
-
-def effective_arguments(job, read_text, realpath):
-    """The arguments the job's process runs with. A job that runs `/bin/sh ROOT/current/rpc.sh` is
-    read through the generation that `current` names now; any other job runs its own arguments."""
-    arguments = job["arguments"]
-    if len(arguments) == 2 and arguments[0] == "/bin/sh" and arguments[1].endswith("/current/rpc.sh"):
-        script = realpath(arguments[1])
-        text = read_text(script)
-        return exec_arguments(text) if text is not None else None
-    return list(arguments)
-
-
 def socket_address(text):
     """(ip_address, port) of `HOST:PORT` or `[HOST]:PORT`, or None."""
     host, separator, port = text.rpartition(":")
@@ -153,69 +117,128 @@ def url_address(url):
         return None
 
 
+def process_arguments(data):
+    """Decode Darwin's KERN_PROCARGS2 buffer: argc, exec path, NUL padding, argv."""
+    size = ctypes.sizeof(ctypes.c_int)
+    if len(data) < size:
+        return None
+    argc = int.from_bytes(data[:size], sys.byteorder, signed=True)
+    _, separator, tail = data[size:].partition(b"\0")
+    if not separator or not 0 < argc <= len(tail):
+        return None
+    fields = tail.lstrip(b"\0").split(b"\0", argc)
+    return [os.fsdecode(arg) for arg in fields[:argc]] if len(fields) == argc + 1 else None
+
+
+def process_identity(pid):
+    """Read the running executable and its actual argv, including paths containing spaces."""
+    darwin = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    darwin.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    darwin.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                             ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    path = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
+    executable = (os.fsdecode(path.value)
+                  if darwin.proc_pidpath(pid, path, ctypes.sizeof(path)) > 0 else None)
+    mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
+    maximum = ctypes.c_int()
+    length = ctypes.c_size_t(ctypes.sizeof(maximum))
+    limit = (ctypes.c_int * 2)(CTL_KERN, KERN_ARGMAX)
+    if darwin.sysctl(limit, len(limit), ctypes.byref(maximum), ctypes.byref(length), None, 0) != 0 or maximum.value <= 0:
+        return executable, None
+    size = ctypes.c_size_t(maximum.value)
+    buffer = ctypes.create_string_buffer(size.value)
+    if darwin.sysctl(mib, len(mib), buffer, ctypes.byref(size), None, 0) != 0:
+        return executable, None
+    return executable, process_arguments(buffer.raw[:size.value])
+
+
+def listener_pid(text):
+    """The unique listener PID in lsof's field mode."""
+    fields = [line[1:] for line in text.splitlines() if line.startswith("p")]
+    if not fields or any(not field.isdecimal() or not int(field) for field in fields):
+        return None
+    pids = {int(field) for field in fields}
+    return pids.pop() if len(pids) == 1 else None
+
+
 def relay_disabled(evidence, url):
-    """(True, False or None for unknown, reason) for the RPC process serving `url`. `evidence` is
-    rpc_evidence()'s dictionary: the job's state and pid, the process's executable and arguments."""
-    if evidence is None or evidence.get("job") is None:
-        return None, "launchctl print gave no job state and arguments"
-    job = evidence["job"]
-    if job["state"] != "running" or job["pid"] is None:
-        return None, f"the RPC job is {job['state']}, not running"
+    """Whether exactly one live LitePulse child of this LaunchAgent serves the tested address."""
+    if not evidence or evidence.get("pid") is None:
+        return None, "no unique listening PID"
+    job = evidence.get("job")
+    if not job or job["state"] != "running" or job["pid"] is None or job["pid"] != evidence.get("parent"):
+        return None, "the listener is not a child of the running LitePulse LaunchAgent"
+    launch = job["arguments"]
+    if len(launch) != 5 or launch[:2] != ["/bin/sh", "-c"] or launch[3] != LABEL:
+        return None, "the job does not run the LitePulse launcher"
+    script = Path(launch[4])
+    root = script.parent
+    if script.name != "launch-agent.sh" or root.parts[-3:] != ("Library", "Application Support", "LitePulse"):
+        return None, "the launcher does not use the fixed LitePulse root"
     arguments = evidence.get("arguments")
-    if not arguments:
-        return None, "the RPC job's effective arguments could not be read"
-    if evidence.get("executable") is None or os.path.realpath(evidence["executable"]) != os.path.realpath(arguments[0]):
-        return None, "the RPC job's pid does not run the program its arguments name"
+    executable = evidence.get("executable")
+    if not (arguments and executable and arguments[0] == executable):
+        return None, "the listener's executable and live argument vector did not agree"
+    executable = Path(executable)
+    generation = executable.parent.parent
+    if (executable.name != "litepulse" or executable.parent.name != "bin"
+            or generation.parent != root / "generations" or not re.fullmatch(r"[0-9]+-[0-9]+", generation.name)):
+        return None, "the listener does not run an installed LitePulse generation"
     listens = [arguments[i + 1] for i, value in enumerate(arguments[:-1]) if value == "--listen"]
     expected = url_address(url)
     if len(listens) != 1 or expected is None or socket_address(listens[0]) != expected:
-        return None, f"the RPC job does not listen on the compared address {url}"
-    if ENABLE_RELAY in arguments:
-        return False, f"the RPC job runs with {ENABLE_RELAY}"
-    if DISABLE_RELAY in arguments:
-        return True, f"the RPC job runs with {DISABLE_RELAY}"
-    # crates/litepulse/src/submit.rs: Relay defaults to On.
-    return False, f"the RPC job lacks {DISABLE_RELAY}, so relay is on"
+        return None, f"the listener's arguments do not name {url}"
+    if ENABLE_RELAY in arguments or DISABLE_RELAY not in arguments:
+        return False, "transaction relay is enabled in the serving process"
+    return True, f"listener PID {evidence['pid']} runs with {DISABLE_RELAY}"
 
 
-def rpc_evidence(target, destination):
-    """Saves `launchctl print TARGET`, the pid's executable and the script it runs, and returns
-    {"job", "executable", "arguments"}; unknown parts are None."""
-    printed = subprocess.run([LAUNCHCTL, "print", target], capture_output=True, text=True)
-    job = parse_job(printed.stdout) if printed.returncode == 0 else None
-    record = [f"launchctl print exit {printed.returncode}\n{printed.stdout}{printed.stderr}"]
-    evidence = {"job": job, "executable": None, "arguments": None}
-    if job is not None and job["pid"] is not None:
-        listed = subprocess.run([LSOF, "-a", "-p", str(job["pid"]), "-d", "txt", "-Fn"],
-                                capture_output=True, text=True)
-        record.append(f"lsof exit {listed.returncode}\n{listed.stdout}{listed.stderr}")
-        if listed.returncode == 0:
-            evidence["executable"] = executable_from_lsof(listed.stdout)
+def rpc_evidence(url, destination, timeout):
+    """Save listener, parent job and live process evidence at one side of C9."""
+    evidence = {}
+    record = []
+    deadline = time.monotonic() + timeout
+    target = f"gui/{os.geteuid()}/{LABEL}"
 
-        def read_text(path):
-            try:
-                text = Path(path).read_text()
-            except OSError as error:
-                record.append(f"{path}: {error}")
-                return None
-            record.append(f"{path}:\n{text}")
-            return text
+    def run(*args):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("C9 snapshot deadline expired")
+        command = subprocess.run(args, capture_output=True, text=True, timeout=left)
+        record.append(f"{' '.join(args)} exit {command.returncode}\n{command.stdout}{command.stderr}")
+        return command.stdout if command.returncode == 0 else ""
 
-        evidence["arguments"] = effective_arguments(job, read_text, os.path.realpath)
-    destination.write_text("\n".join(record))
+    try:
+        ip, port = url_address(url)
+        address = f"[{ip}]" if ip.version == 6 else str(ip)
+        def listen():
+            return listener_pid(run(LSOF, "-nP", "-a", "-i", f"TCP@{address}:{port}", "-sTCP:LISTEN", "-Fp"))
+        pid = listen()
+        if pid is not None:
+            executable, arguments = process_identity(pid)
+            parent = run("/bin/ps", "-o", "ppid=", "-p", str(pid)).strip()
+            job = parse_job(run(LAUNCHCTL, "print", target))
+            if listen() == pid and time.monotonic() < deadline:
+                evidence = {"pid": pid, "parent": int(parent) if parent.isdecimal() else None,
+                            "executable": executable, "arguments": arguments, "job": job}
+    except (OSError, subprocess.TimeoutExpired) as error:
+        record.append(str(error))
+    record.append(json.dumps(evidence, sort_keys=True))
+    destination.write_text("\n".join(record) + "\n")
     return evidence
 
 
 def c9_relay(before, after, url):
-    """Relay evidence across the C9 request: the same running pid serves `url` with relay off."""
+    """Require the same listener PID, executable, live argv and supervisor across the request."""
     first, why_first = relay_disabled(before, url)
     second, why_second = relay_disabled(after, url)
     if first is False or second is False:
         return False, why_first if first is False else why_second
     if first is None or second is None:
         return None, why_first if first is None else why_second
-    if before["job"]["pid"] != after["job"]["pid"] or before["arguments"] != after["arguments"]:
-        return None, "a different RPC process answered after the C9 request"
+    for field in ("pid", "parent", "executable", "arguments"):
+        if before[field] != after[field]:
+            return None, "the listener identity changed across the C9 request"
     return True, why_second
 
 
@@ -225,38 +248,106 @@ def refused_as_expected(reply):
             and {key: error.get(key) for key in C9_REFUSAL} == C9_REFUSAL) if reply else False
 
 
-def c7_problem(row, pinned):
-    """None when a C7 row's LitePulse reply carries every key the reference's reply carries and the
-    identities agree with it and with the pinned block; otherwise (verdict, reason). A missing or
-    different identity is a FAIL, and so is any other key LitePulse omits outside
-    C7_SHAPE_OMISSIONS."""
-    method = row["method"]
-    if method not in C7_IDENTITY:
-        return "BLOCKED", f"{method} is not a C7 method"
-    identities, block_keys = C7_IDENTITY[method]
-    ours, theirs = row["litepulse"]["result"], row["reference"]["result"]
-    if method in ("eth_getBlockReceipts", "eth_getLogs"):
-        if not isinstance(ours, list) or not isinstance(theirs, list) or len(ours) != len(theirs):
-            return "FAIL", f"{method}: LitePulse's list does not match the reference's"
-        pairs = list(zip(ours, theirs))
+def quantity(text):
+    if isinstance(text, str) and re.fullmatch(r"0x(?:0|[1-9a-f][0-9a-f]*)", text):
+        return int(text, 16)
+    return None
+
+
+def hash32(text):
+    return isinstance(text, str) and re.fullmatch(r"0x[0-9a-fA-F]{64}", text) is not None
+
+
+def c7_expectations(tool, method, params, pin):
+    """Bind each planned request to the selection receipt before judging its reply."""
+    number, block_hash = pin["number"], pin["hash"]
+    block_requests = {
+        "eth_getBlockByNumber": [number, False],
+        "eth_getBlockByHash": [block_hash, False],
+        "eth_getBlockReceipts": [number],
+        "eth_getLogs": [{"fromBlock": hex(quantity(number) - tool.LOG_RANGE_BLOCKS), "toBlock": number}],
+    }
+    if method in block_requests:
+        if params != block_requests[method]:
+            return f"request does not match the selected block {number} ({block_hash})"
+    elif method in ("eth_getTransactionByHash", "eth_getTransactionReceipt"):
+        if len(params) != 1 or not hash32(params[0]):
+            return "request has no transaction hash"
+        if pin["transactions"] is not None and params[0] not in pin["transactions"]:
+            return "requested transaction is outside the selected block"
     else:
-        pairs = [(ours, theirs)]
-    for mine, other in pairs:
-        if not isinstance(mine, dict) or not isinstance(other, dict):
-            return "FAIL", f"{method}: LitePulse's reply is not an object"
-        for key in identities:
-            if key in other and mine.get(key) != other[key]:
-                return "FAIL", f"{method}: {key} {json.dumps(mine.get(key))} against the reference's {json.dumps(other[key])}"
-            if key not in other:
-                return "BLOCKED", f"{method}: the reference's reply has no {key}"
-        for key in block_keys:
-            want = pinned.get("hash" if key in ("hash", "blockHash") else "number")
-            if want is None or mine.get(key) != want:
-                return "FAIL", f"{method}: {key} {json.dumps(mine.get(key))} is not the shared block's {json.dumps(want)}"
-        missing = [path for path in omitted(mine, other, "result")
-                   if path.rsplit(".", 1)[-1] not in C7_SHAPE_OMISSIONS]
-        if missing:
-            return "FAIL", f"{method}: LitePulse's reply lacks {', '.join(missing)}"
+        return "unexpected C7 request"
+    return None
+
+
+def tx_matches(obj, pin, key, requested=None, index=None):
+    if not isinstance(obj, dict):
+        return False
+    tx = obj.get(key)
+    position = quantity(obj.get("transactionIndex"))
+    roster = pin["transactions"]
+    return (hash32(tx) and obj.get("blockHash") == pin["hash"] and obj.get("blockNumber") == pin["number"]
+            and position is not None and (requested is None or tx == requested)
+            and (index is None or position == index)
+            and (roster is None or position < len(roster) and tx == roster[position]))
+
+
+def log_matches(log, pin, low, receipt=None):
+    if not isinstance(log, dict) or not hash32(log.get("blockHash")) or not hash32(log.get("transactionHash")):
+        return False
+    height = quantity(log.get("blockNumber"))
+    high = quantity(pin["number"])
+    if height is None or not low <= height <= high or any(
+        quantity(log.get(key)) is None for key in ("logIndex", "transactionIndex")
+    ):
+        return False
+    if height == high and not tx_matches(log, pin, "transactionHash"):
+        return False
+    return receipt is None or all(log.get(key) == receipt.get(key) for key in (*TX_IDENTITIES, "transactionHash"))
+
+
+def receipt_logs_match(receipt, pin):
+    logs = receipt.get("logs")
+    return isinstance(logs, list) and all(log_matches(log, pin, quantity(pin["number"]), receipt) for log in logs)
+
+
+def c7_matches(tool, method, params, value, pin):
+    if method in ("eth_getBlockByNumber", "eth_getBlockByHash"):
+        identity = {"hash": pin["hash"], "number": pin["number"], "stateRoot": pin["stateRoot"]}
+        return (isinstance(value, dict) and all(value.get(k) == v for k, v in identity.items())
+                and (pin["transactions"] is None or value.get("transactions") == pin["transactions"]))
+    if method == "eth_getBlockReceipts":
+        return (isinstance(value, list) and (pin["transactions"] is None or len(value) == len(pin["transactions"]))
+                and all(tx_matches(receipt, pin, "transactionHash", index=i)
+                        and receipt_logs_match(receipt, pin) for i, receipt in enumerate(value)))
+    if method == "eth_getLogs":
+        low = quantity(pin["number"]) - tool.LOG_RANGE_BLOCKS
+        return isinstance(value, list) and all(log_matches(log, pin, low) for log in value)
+    if method == "eth_getTransactionByHash":
+        return tx_matches(value, pin, "hash", requested=params[0])
+    return tx_matches(value, pin, "transactionHash", requested=params[0]) and receipt_logs_match(value, pin)
+
+
+def c7_problem(tool, row, pin):
+    """Judge each observed reply before checking whether the full set answered."""
+    method, params = row["method"], row["params"]
+    ours, theirs = ((row.get(side) or {}).get("result") for side in ("litepulse", "reference"))
+    if pin is None:
+        return "BLOCKED", "no canonical selection receipt"
+    if problem := c7_expectations(tool, method, params, pin):
+        return "FAIL", f"{method}: {problem}"
+    if ours is None and "result" in (row.get("litepulse") or {}):
+        return "FAIL", f"{method}: LitePulse returned null for a selected block or transaction"
+    if ours is not None and not c7_matches(tool, method, params, ours, pin):
+        return "FAIL", f"{method}: LitePulse result does not match its request and the selected block"
+    if theirs is not None and not c7_matches(tool, method, params, theirs, pin):
+        return "BLOCKED", f"{method}: reference result does not match its request and the selected block"
+    if ours is None or theirs is None:
+        return "BLOCKED", f"{method}: missing result"
+    missing = [path for path in omitted(ours, theirs, "result")
+               if path.rsplit(".", 1)[-1] not in C7_SHAPE_OMISSIONS]
+    if missing:
+        return "FAIL", f"{method}: LitePulse's reply lacks {', '.join(missing)}"
     return None
 
 
@@ -272,24 +363,21 @@ def omitted(mine, other, where):
     return []
 
 
-def c7_pinned(items):
-    """The shared block's hash and number, from the C7 requests the driver planned for it."""
-    pinned = {}
-    for row in items:
-        if row["method"] == "eth_getBlockByHash" and row["params"]:
-            pinned["hash"] = row["params"][0]
-        if row["method"] in ("eth_getBlockByNumber", "eth_getBlockReceipts") and row["params"]:
-            pinned.setdefault("number", row["params"][0])
-    return pinned
-
-
-def grade(tool, rows, relay=None):
+def grade(tool, rows, relay=None, pin=None):
     """PASS, FAIL or BLOCKED per check; `relay` is relay_disabled()'s first value."""
     grades = {}
     for check in CHECKS:
         items = [row for row in rows if row["check"] == check]
-        if check == "C9" and any(row.get("litepulse") is None for row in items):
-            grades[check] = "BLOCKED"
+        if check == "C9":
+            observed = [row for row in items if row.get("litepulse") is not None]
+            wrong = any(row["method"] != "eth_sendRawTransaction" or row["params"] != ["0x00"]
+                        or not refused_as_expected(row["litepulse"]) for row in observed)
+            if wrong or relay is False:
+                grades[check] = "FAIL"
+            elif len(items) == len(observed) == 1 and relay is True:
+                grades[check] = "PASS"
+            else:
+                grades[check] = "BLOCKED"
             continue
         if any(row["verdict"] == "different" for row in items):
             grades[check] = "FAIL"
@@ -305,26 +393,14 @@ def grade(tool, rows, relay=None):
                     methods[call["to"]].add(call["data"][:10])
             selectors = {tool.SELECTOR_TOTAL_SUPPLY, tool.SELECTOR_BALANCE_OF}
             complete = any(selectors <= pair for pair in methods.values())
-        elif check == "C9":
-            if not items:
-                grades[check] = "BLOCKED"
-            elif not all(refused_as_expected(row["litepulse"]) for row in items) or relay is False:
-                grades[check] = "FAIL"
-            else:
-                grades[check] = "PASS" if relay is True else "BLOCKED"
-            continue
         elif check == "C7":
-            complete = {row["method"] for row in items} >= C7_METHODS and all(
-                row["verdict"] == "same" and tool.succeeded((row["litepulse"], row["reference"]))
-                for row in items
-            )
-            if complete:
-                pinned = c7_pinned(items)
-                problems = [problem for problem in (c7_problem(row, pinned) for row in items) if problem]
-                if any(verdict == "FAIL" for verdict, _ in problems):
-                    grades[check] = "FAIL"
-                    continue
-                complete = not problems
+            problems = [problem for row in items if (problem := c7_problem(tool, row, pin))]
+            if any(verdict == "FAIL" for verdict, _ in problems):
+                grades[check] = "FAIL"
+                continue
+            complete = (pin is not None and pin["transactions"] is not None and not problems
+                        and {row["method"] for row in items} == C7_METHODS
+                        and all(row["verdict"] == "same" for row in items))
         else:
             complete = bool(items) and all(
                 row["verdict"] == "same" and tool.succeeded((row["litepulse"], row["reference"]))
@@ -422,13 +498,13 @@ def observed_shared_block(tool):
     return number, block_hash, problem, observed
 
 
-def state_root_proof(probes, expected, block_hash):
-    """FAIL when both nodes' replies name `block_hash` with different state roots, PASS when every
-    reply names it with one state root, otherwise BLOCKED."""
+def state_root_proof(probes, expected, number, block_hash):
+    """Check the requested height, selected hash and state root in each observation."""
     if [probe["url"] for probe in probes] != expected or not block_hash:
         return "BLOCKED"
     blocks = [(probe["reply"] or {}).get("result") or {} for probe in probes]
-    if not all(block.get("hash") == block_hash and block.get("stateRoot") for block in blocks):
+    if not all(isinstance(block, dict) and block.get("hash") == block_hash and block.get("number") == number
+               and hash32(block.get("stateRoot")) for block in blocks):
         return "BLOCKED"
     return "PASS" if len({block["stateRoot"] for block in blocks}) == 1 else "FAIL"
 
@@ -493,15 +569,23 @@ def round_with_receipt(tool, params, directory, evidence=None):
         chosen_after = [probe for probe in after if pin is not None and probe["params"] == pin]
         expected = [tool.LITEPULSE, params.reference]
         block_hash = selected["hash"] if selected else None
+        number = selected["number"] if selected else None
+        selection = state_root_proof(chosen_before, expected, number, block_hash)
+        if selection == "PASS":
+            blocks = [probe["reply"]["result"] for probe in chosen_before]
+            roster = blocks[0].get("transactions")
+            selected["stateRoot"] = blocks[0]["stateRoot"]
+            selected["transactions"] = (roster if isinstance(roster, list) and all(map(hash32, roster))
+                                        and len(set(roster)) == len(roster) and roster == blocks[1].get("transactions")
+                                        else None)
         if selected and selected["problem"]:
             # The driver stopped at a block whose hash matched and whose state roots differed:
             # grade the replies it decided from, never a later query of the same block.
-            proof = state_root_proof(chosen_before, expected, block_hash)
-            proof = "FAIL" if proof == "FAIL" else "BLOCKED"
+            proof = "FAIL" if selection == "FAIL" else "BLOCKED"
         elif [probe["url"] for probe in chosen_after] == expected:
-            proof = state_root_proof(chosen_before, expected, block_hash)
+            proof = selection
             if proof == "PASS":
-                proof = state_root_proof(chosen_before + chosen_after, expected * 2, block_hash)
+                proof = state_root_proof(chosen_before + chosen_after, expected * 2, number, block_hash)
         else:
             proof = "BLOCKED"
         receipt = {"started_at": started, "finished_at": time.time(), "pin": selected,
@@ -540,7 +624,7 @@ def check_export(listing, bench, object_format):
             found[path.relative_to(root).as_posix()] = git_blob_id(path.read_bytes(), object_format)
     if found != expected:
         differing = sorted(set(found) ^ set(expected) | {k for k in found if expected.get(k) not in (None, found[k])})
-        raise ImportError(f"the export of {PR_HEAD} differs from the commit: {', '.join(differing[:5])}")
+        raise ImportError(f"the export of {PR_HEAD} differs in {len(differing)} files: {', '.join(differing)}")
 
 
 def outside_allowed(module, bench, trusted):
@@ -555,6 +639,8 @@ def outside_allowed(module, bench, trusted):
 def load_driver(checkout, directory):
     """Imports the pinned driver from a verified clean export of PR_HEAD, never from a working tree,
     and refuses when any module it imports comes from anywhere but the export or Python itself."""
+    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+        raise ImportError("load the pinned driver in a fresh Python interpreter with -I -S -B")
     git = ["git", "-C", str(checkout)]
     subprocess.run([*git, "cat-file", "-e", f"{PR_HEAD}^{{commit}}"], check=True, capture_output=True)
     object_format = subprocess.run([*git, "rev-parse", "--show-object-format"], check=True,
@@ -567,8 +653,11 @@ def load_driver(checkout, directory):
         tar.extractall(directory, filter="data")
     bench = (directory / "bench").resolve()
     check_export(listing, bench, object_format)
+    preloaded = {path.stem for path in bench.glob("*.py")} & sys.modules.keys()
+    if preloaded:
+        raise ImportError(f"driver modules were preloaded: {', '.join(sorted(preloaded))}")
     trusted = [Path(path).resolve() for name, path in sysconfig.get_paths().items()
-               if name in ("stdlib", "platstdlib", "purelib", "platlib")]
+               if name in ("stdlib", "platstdlib")]
     before = set(sys.modules)
     # Only the export may supply bench modules: drop this script's own directory, the working tree.
     here = Path(__file__).resolve().parent
@@ -593,7 +682,7 @@ def finished_round(out, round_name):
         return None
 
 
-def run_round(driver, round_name, out, port, rpc_target, evidence=None):
+def run_round(driver, round_name, out, evidence=None, wait_for_spacing=False):
     receipt = out / f"{round_name}.jsonl"
     timestamp = out / f"{round_name}.started"
     if receipt.exists() or timestamp.exists():
@@ -605,19 +694,26 @@ def run_round(driver, round_name, out, port, rpc_target, evidence=None):
         if first is None or first.get("code") != 0 or not (out / "round-1.jsonl").is_file():
             raise ValueError("round 2 needs a round 1 that passed every check")
         began = out / "round-1.started"
-        if not began.is_file() or started - float(began.read_text()) < ROUND_SPACING_SECONDS:
+        if not began.is_file():
+            raise ValueError("round 2 needs the recorded start time of round 1")
+        earliest = float(began.read_text()) + ROUND_SPACING_SECONDS
+        while wait_for_spacing and started < earliest:
+            time.sleep(earliest - started)
+            started = time.time()
+        if started < earliest:
             raise ValueError(f"round 2 needs to begin at least {ROUND_SPACING_SECONDS} seconds after round 1 began")
     timestamp.write_text(f"{started:.3f}\n")
-    if evidence is None and rpc_target:
-        def evidence(when):
-            return rpc_evidence(rpc_target, out / f"{round_name}.c9-{when}.txt")
+    # The pinned driver's command_compare allows one replay after a reorg.
     for attempt in (1, 2):
         name = f"{round_name}-attempt-{attempt}"
         params = argparse.Namespace(
             reference=driver.REFERENCE, round=name, senders=10, recipients=10, contracts=5, transactions=5
         )
+        def live_evidence(when):
+            return rpc_evidence(driver.LITEPULSE, out / f"{name}.c9-{when}.txt",
+                                driver.DIAL_TIMEOUT_SECONDS)
         try:
-            result, canonical, proof, c9 = round_with_receipt(driver, params, out, evidence)
+            result, canonical, proof, c9 = round_with_receipt(driver, params, out, evidence or live_evidence)
         except driver.NoReply as error:
             print(f"{round_name}: BLOCKED: {error}")
             return 2
@@ -644,7 +740,12 @@ def run_round(driver, round_name, out, port, rpc_target, evidence=None):
         return 2
     relay, reason = c9_relay(c9.get("before"), c9.get("after"), driver.LITEPULSE)
     print(f"{round_name}: relay evidence: {reason}")
-    grades = grade(driver, read_rows(receipt), relay)
+    rows = read_rows(receipt)
+    for row in rows:
+        if row["check"] == "C7" and (problem := c7_problem(driver, row, pin)):
+            verdict, reason = problem
+            print(f"C7 {verdict}: {reason}")
+    grades = grade(driver, rows, relay, pin)
     print(json.dumps(grades, sort_keys=True))
     if "FAIL" in grades.values():
         code = 1
@@ -663,15 +764,15 @@ def main():
     parser.add_argument("--pr-checkout", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--rpc-target", help="the RPC LaunchAgent's launchd target, gui/UID/LABEL.rpc")
+    parser.add_argument("--wait-for-spacing", action="store_true", help="wait until round 2 can begin")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--round", choices=("round-1", "round-2"))
     mode.add_argument("--restart-from", type=Path)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("the loopback port must be between 1 and 65535")
-    if args.round and not (args.rpc_target and RPC_TARGET.fullmatch(args.rpc_target)):
-        parser.error("a round needs --rpc-target gui/UID/io.github.thedarklightx.litepulse[-INSTANCE].rpc")
+    if args.wait_for_spacing and args.round != "round-2":
+        parser.error("--wait-for-spacing requires --round round-2")
     with tempfile.TemporaryDirectory(prefix="litepulse-pr45-driver-") as export:
         try:
             driver = load_driver(args.pr_checkout.resolve(), Path(export))
@@ -682,7 +783,7 @@ def main():
         if args.restart_from:
             return restart_balances(driver, args.restart_from, args.out / "restart.jsonl")
         try:
-            return run_round(driver, args.round, args.out, args.port, args.rpc_target)
+            return run_round(driver, args.round, args.out, wait_for_spacing=args.wait_for_spacing)
         except ValueError as error:
             parser.error(str(error))
 
