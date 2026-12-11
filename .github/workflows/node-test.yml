@@ -116,6 +116,40 @@ jobs:
           done | tee -a "$RESULTS/summary.txt"
           echo "footprint disk: $(sudo du -sk /var/lib/litepulse/litepulse /var/lib/litepulse/lighthouse /var/lib/litepulse 2>/dev/null | tr '\t\n' ' ') (KiB)" | tee -a "$RESULTS/summary.txt"
           echo "footprint binaries: $(du -k /usr/local/bin/litepulse /usr/local/lib/litepulse/lighthouse 2>/dev/null | tr '\t\n' ' ') (KiB)" | tee -a "$RESULTS/summary.txt"
+      # The only other self-hosted PulseChain RPC that does not run a full node is the Go service
+      # LitePulse was forked from. Run it on the same machine, against the same lighthouse, through
+      # the same phase LitePulse's footprint above covers (start, ready, one comparison round), and
+      # record the same systemd accounting.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The Go release line of pulselite/Dockerfile.
+          go-version: "1.27"
+          cache: false
+      - name: Build the Go service from this commit
+        working-directory: pulselite
+        env:
+          # The Go service builds from pulselite/vendor alone: no module is downloaded.
+          GOFLAGS: -mod=vendor
+          GOPROXY: "off"
+          GOTOOLCHAIN: local
+        run: go build -o "$RUNNER_TEMP/pulselite" ./cmd/pulselite
+      - name: The Go service's footprint, same machine and same lighthouse
+        run: |
+          sudo systemctl stop litepulse.service
+          sudo mkdir -m 700 /var/lib/pulselite-go
+          start=$(date +%s)
+          sudo systemd-run --unit=pulselite-go --property=MemoryAccounting=yes --property=CPUAccounting=yes \
+            "$RUNNER_TEMP/pulselite" --mode=rpc --beacon http://127.0.0.1:5052 --datadir /var/lib/pulselite-go \
+            --rpc.addr=127.0.0.1 --rpc.port=8545 --authrpc.addr=127.0.0.1 --authrpc.port=8551 \
+            --authrpc.jwtsecret /var/lib/litepulse/jwt.hex --metrics.addr=127.0.0.1:6060 > /dev/null
+          python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/go /' | tee -a "$RESULTS/summary.txt"
+          echo "go start to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+          python3 bench/node_test.py compare --round go --out "$RESULTS" | grep -- '-go: \(PASS\|FAIL\)\|^go: ' | sed 's/^/go /' | tee -a "$RESULTS/summary.txt" || true
+          echo "footprint pulselite-go.service: $(systemctl show -p MemoryPeak,MemoryCurrent,CPUUsageNSec,NRestarts pulselite-go.service | tr '\n' ' ')" | tee -a "$RESULTS/summary.txt"
+          echo "footprint go disk: $(sudo du -sk /var/lib/pulselite-go | tr '\t\n' ' ') (KiB); binary $(du -k "$RUNNER_TEMP/pulselite" | cut -f1) KiB" | tee -a "$RESULTS/summary.txt"
+          sudo systemctl stop pulselite-go.service
+          sudo rm -rf /var/lib/pulselite-go
+          sudo systemctl start litepulse.service
       - name: Uninstall with --purge
         if: always()
         run: |
