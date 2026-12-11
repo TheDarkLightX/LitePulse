@@ -548,7 +548,12 @@ def refused(reply, message):
     return reply
 
 
-def verify_relay(args, root):
+def relay_service(stack, binary, root, beacon, endpoint, enabled):
+    flags, instance = ((), "-relay-on") if enabled else (("--no-transaction-relay",), "-relay-off")
+    return service(stack, binary, root, beacon, [endpoint], *flags, instance=instance)[1]
+
+
+def verify_relay(args, root, run_service=relay_service):
     received = root / "received-transactions"
     with contextlib.ExitStack() as fixture:
         _, _, endpoint, head, signed = peer(fixture, args.peer, root, 8, int(time.time()), transactions=received)
@@ -556,15 +561,13 @@ def verify_relay(args, root):
         # The fixture admits one peer, so the two services meet it in turn, and
         # one session's messages are read in order before the next session.
         with contextlib.ExitStack() as off:
-            process, url, _ = service(off, args.service, root, beacon, [endpoint], "--no-transaction-relay",
-                                      instance="-relay-off")
+            url = run_service(off, args.service, root, beacon, endpoint, False)
             until(lambda: available(url).get("ready"))
             switched_off = refused(send(url, signed["free"]), "transaction propagation not available")
-            refused(send(url, signed["unfunded"]), "insufficient funds")
-            stop(process)
-        record("relay-off", result=switched_off)
+            off_unfunded = refused(send(url, signed["unfunded"]), "insufficient funds")
+        record("relay-off", refused=off_unfunded, result=switched_off)
         with contextlib.ExitStack() as on:
-            _, url, _ = service(on, args.service, root, beacon, [endpoint], instance="-relay-on")
+            url = run_service(on, args.service, root, beacon, endpoint, True)
             until(lambda: available(url).get("ready"))
             # This session opened after the first one ended and was read out.
             assert not received.exists(), received.read_text()
@@ -572,8 +575,9 @@ def verify_relay(args, root):
             relayed = send(url, signed["free"])
             assert relayed.get("result") == signed["free_hash"].lower(), relayed
             # Nothing was sent before the relayed transaction, on either session.
-            lines = until(lambda: received.exists() and received.read_text().split())
-            assert lines == [signed["free"][2:]], lines
+            until(lambda: received.exists() and received.read_text().split())
+        lines = received.read_text().split()
+        assert lines == [signed["free"][2:]], lines
         record("relay-on", refused=unfunded, result=relayed, received=len(lines))
 
 

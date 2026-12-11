@@ -243,10 +243,11 @@ settings manually.
 
 ### Other systems
 
-macOS (launchd) and Windows are not supported by the installer or by
-`litepulse service` yet: neither could be tested here. On those systems, run
-LitePulse from source or in Docker as described below, with your own
-lighthouse-pulse.
+The published v0.2.0 installer and archives support Linux with systemd.
+The [Apple Silicon port](../../deploy/macos/README.md) has a separate build
+and per-user LaunchAgent installer, with native release qualification pending.
+Windows users can follow the source or Docker instructions below with their
+own lighthouse-pulse.
 
 ## Run from source
 
