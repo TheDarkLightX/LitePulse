@@ -153,6 +153,7 @@ mod tests {
             "bodiesRange",
             "receiptsRange",
             "traceDrops",
+            "privacyMode",
         ] {
             assert!(overview.contains(&format!(r#"id="{field}""#)), "{field}");
         }
@@ -254,7 +255,11 @@ mod tests {
         // Peer and chain observations are conditional. The route adds trace counts
         // when tracing is enabled.
         const OPTIONAL: [&str; 4] = ["head", "finalized", "p2p", "requestTrace"];
-        let status = Status::new().snapshot(None, Usage::default()).status_json();
+        let privacy = crate::privacy::Policy::default().status(true, true);
+        let status = Status::new()
+            .snapshot(None, Usage::default())
+            .status_with_privacy(&privacy);
+        assert_eq!(status["privacy"]["mode"], "standard");
         let script = std::str::from_utf8(script(PAGE).unwrap()).unwrap();
         let fields = status_fields(script);
         assert!(

@@ -1,7 +1,8 @@
 //! Pure startup decisions. The shell supplies config facts before it opens files or dials.
-use std::net::SocketAddr;
-pub(crate) const ACCOUNT_BATCH: usize = 4;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
+
+pub(crate) const ACCOUNT_BATCH: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -84,8 +85,14 @@ impl Policy {
             Mode::Tor => "tor",
             Mode::Strict => "strict",
         };
-        json!({"mode":mode,"proxyRequired":self.proxy.is_some(),"ephemeralIdentity":self.protected(),
-            "discovery":discovery,"transactionRelay":relay,"accountBatch":if self.strict(){ACCOUNT_BATCH}else{1}})
+        json!({
+            "mode": mode,
+            "proxyRequired": self.proxy.is_some(),
+            "ephemeralIdentity": self.protected(),
+            "discovery": discovery,
+            "transactionRelay": relay,
+            "accountBatch": if self.strict() { ACCOUNT_BATCH } else { 1 },
+        })
     }
 }
 

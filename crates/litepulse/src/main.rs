@@ -563,8 +563,7 @@ impl Operations {
                 }
                 response
             } else {
-                let mut status = snapshot.status_json();
-                status["privacy"] = self.privacy.clone();
+                let mut status = snapshot.status_with_privacy(&self.privacy);
                 status["retainedMemory"] = self.retention.json(rpc, source, &self.status);
                 if let Some(trace) = rpc.request_trace() {
                     status["requestTrace"] = json!({"dropped": trace.dropped()});
