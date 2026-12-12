@@ -16,6 +16,7 @@ pub mod limits;
 mod live_call;
 pub mod managed_peers;
 pub mod peers;
+pub mod privacy;
 pub mod read;
 pub mod receipts;
 pub mod retention;

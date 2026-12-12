@@ -281,6 +281,7 @@ pub struct PeerPool {
     widened: bool,
     dial_guard: Option<DialGuard>,
     capture_payloads: bool,
+    proxy: Option<SocketAddr>,
 }
 
 /// Upper charge for the peer indexes and bounded handoff buffers. Transient
@@ -351,7 +352,14 @@ impl PeerPool {
             widened: false,
             dial_guard,
             capture_payloads: true,
+            proxy: None,
         })
+    }
+
+    /// Route all subsequent admission dials through a local SOCKS listener.
+    pub fn with_proxy(mut self, proxy: Option<SocketAddr>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     /// Before starting workers, opt out of retaining raw handshake and proof
@@ -588,6 +596,7 @@ impl PeerPool {
                 stop,
                 wait: self.policy.probe_timeout,
                 capture_payloads: self.capture_payloads,
+                proxy: self.proxy,
             };
             let worker = thread::Builder::new().spawn(move || {
                 let completion =
@@ -739,6 +748,7 @@ struct AttemptWindow {
     stop: Instant,
     wait: Duration,
     capture_payloads: bool,
+    proxy: Option<SocketAddr>,
 }
 
 fn attempt(
@@ -756,13 +766,14 @@ fn attempt(
         stop,
         wait,
         capture_payloads,
+        proxy,
     } = window;
     let mut connection = ConnectionObservation::default();
     let connected = dial_guard
         .map_or(Ok(()), DialGuard::reserve)
         .map_err(session::Error::from)
         .and_then(|()| {
-            Session::connect_observed(
+            Session::connect_observed_via(
                 endpoint,
                 key,
                 &peer.key,
@@ -770,6 +781,7 @@ fn attempt(
                 probe.head,
                 dial_stop,
                 &mut connection,
+                proxy,
             )
         });
     if !capture_payloads {

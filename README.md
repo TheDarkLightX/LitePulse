@@ -45,6 +45,9 @@ Two things live in this repository:
    covers installation and the verified-read wait. The dashboard puts readiness, blockers, next steps,
    peer counts, held history and trace drops in the overview.
 
+   In the **0.3 development build**, you can also [look up an address or transaction](crates/litepulse/README.md#account-lookup)
+   directly in the dashboard. Check a balance and nonce at the same block or see the outcome and gas cost of a recent transaction.
+
 The Rust service can write a local [request decision trace](crates/litepulse/README.md#request-decision-trace)
 with `--trace-requests PATH`. The optional `--measure-peer-order` switch adds isolated second-peer
 observations for conformance. It requires tracing and a Beacon source and defaults to off.

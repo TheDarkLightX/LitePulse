@@ -6,7 +6,8 @@ mod request_path;
 use std::{cell::Cell, fmt, num::NonZeroUsize, sync::RwLock, time::Instant};
 
 use litepulse_verify::{
-    state::{Address, Word, parse_storage_key},
+    consensus::Verified,
+    state::{Account, Address, Word, parse_storage_key},
     trie::{Digest, Hasher},
 };
 use serde_json::Value;
@@ -16,7 +17,7 @@ use crate::{
     discover::{self, Stats},
     follow::Follower,
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
-    history::data,
+    history::{data, object_fields, quantity},
     live_call::{Calls, Source},
     peers::{PeerPool, Requester, VerifiedRead, WaveCounts},
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
@@ -232,10 +233,13 @@ impl Rpc {
         let latest = Cell::new(None);
         let context = context.map(|ctx| ctx.track_latest(&latest));
         let answer = match method {
-            "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
+            "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_getCode"
+            | "eth_getStorageAt"
+            | "litepulse_getAccount" => {
                 trace.used = true;
                 self.read_state(context, method, params, trace)
-                    .map(Value::String)
                     .map_err(error)
             }
             "eth_call" | "eth_estimateGas" => {
@@ -274,8 +278,8 @@ impl Rpc {
         method: &str,
         params: Option<&Value>,
         trace: &mut StateTrace,
-    ) -> Result<String, StateError> {
-        let (address, slot, selector) =
+    ) -> Result<Value, StateError> {
+        let (address, query, selector) =
             state_params(method, params).ok_or(StateError::InvalidParams)?;
         let ctx = ctx.ok_or(StateError::Resolve(ResolveError::NoHead))?;
         let (header, root) = ctx.resolve_state(selector).map_err(StateError::selection)?;
@@ -288,8 +292,8 @@ impl Rpc {
             .reader;
         let peers = ctx.peers.ok_or(StateError::ReaderUnavailable)?;
         let deadline = Instant::now() + RPC_DEADLINE;
-        let answer = verified_read(peers, &header, &mut trace.counts, |counts| match slot {
-            Some(slot) => reader
+        let answer = verified_read(peers, &header, &mut trace.counts, |counts| match query {
+            StateRead::Storage(slot) => reader
                 .storage(
                     peers,
                     Requester::Caller,
@@ -299,8 +303,9 @@ impl Rpc {
                     deadline,
                     counts,
                 )
-                .and_then(|word| StateValue::Storage(&word).quantity_or_data_at(&pinned)),
-            None if method == "eth_getCode" => reader
+                .and_then(|word| StateValue::Storage(&word).quantity_or_data_at(&pinned))
+                .map(Value::String),
+            StateRead::Code => reader
                 .with_code(
                     peers,
                     Requester::Caller,
@@ -310,17 +315,11 @@ impl Rpc {
                     counts,
                     |code| StateValue::Code(code).quantity_or_data_at(&pinned),
                 )
-                .flatten(),
-            None => reader
+                .flatten()
+                .map(Value::String),
+            StateRead::Account(field) => reader
                 .account(peers, Requester::Caller, &root, address, deadline, counts)
-                .and_then(|account| {
-                    if method == "eth_getBalance" {
-                        StateValue::Balance(&account)
-                    } else {
-                        StateValue::Nonce(&account)
-                    }
-                    .quantity_or_data_at(&pinned)
-                }),
+                .and_then(|account| field.render(address, &header, &account)),
         })
         .map_err(StateError::Read);
         crate::request_trace::shadow_account(|| crate::peers::shadow::AccountRead {
@@ -532,7 +531,7 @@ impl StateTrace {
                 ("x-litepulse-state-block-number", format!("0x{number:x}")),
                 (
                     "x-litepulse-state-block-hash",
-                    format!("0x{}", hex::encode(hash)),
+                    revm::primitives::hex::encode_prefixed(hash),
                 ),
             ]);
         }
@@ -580,25 +579,91 @@ impl fmt::Display for StateError {
     }
 }
 
+enum StateRead {
+    Account(AccountField),
+    Storage(Word),
+    Code,
+}
+
+enum AccountField {
+    Balance,
+    Nonce,
+    Summary,
+}
+
+impl AccountField {
+    /// The account and its block identity must come from the same pin, even
+    /// when the head advances during the exchange. Absence is a checked value.
+    fn render(
+        self,
+        address: Address,
+        header: &Header,
+        account: &Verified<Option<Account>>,
+    ) -> Result<Value, read::Error> {
+        let pinned = header.state_root();
+        let balance = || {
+            StateValue::Balance(account)
+                .quantity_or_data_at(&pinned)
+                .map(Value::String)
+        };
+        let nonce = || {
+            StateValue::Nonce(account)
+                .quantity_or_data_at(&pinned)
+                .map(Value::String)
+        };
+        match self {
+            Self::Balance => balance(),
+            Self::Nonce => nonce(),
+            Self::Summary => {
+                let balance = balance()?;
+                let nonce = nonce()?;
+                let fields = account.value().as_ref();
+                Ok(Value::Object(object_fields([
+                    ("address", data(address)),
+                    ("blockNumber", quantity(header.number())),
+                    ("blockHash", data(header.hash())),
+                    ("exists", Value::Bool(fields.is_some())),
+                    ("balance", balance),
+                    ("nonce", nonce),
+                    (
+                        "codeHash",
+                        fields.map_or(Value::Null, |v| data(v.code_hash)),
+                    ),
+                    (
+                        "storageRoot",
+                        fields.map_or(Value::Null, |v| data(v.storage_root)),
+                    ),
+                ])))
+            }
+        }
+    }
+}
+
 fn state_params(
     method: &str,
     params: Option<&Value>,
-) -> Option<(Address, Option<Word>, BlockSelector)> {
-    let params = params?.as_array()?;
-    let (address, slot, selector) = match (method, params.as_slice()) {
+) -> Option<(Address, StateRead, BlockSelector)> {
+    let (address, query, selector) = match (method, params?.as_array()?.as_slice()) {
         ("eth_getStorageAt", [address, slot, selector]) => (
             address,
-            Some(parse_storage_key(slot.as_str()?).ok()?),
+            StateRead::Storage(parse_storage_key(slot.as_str()?).ok()?),
             selector,
         ),
-        ("eth_getBalance" | "eth_getTransactionCount" | "eth_getCode", [address, selector]) => {
-            (address, None, selector)
+        (method, [address, selector]) => {
+            let query = match method {
+                "eth_getBalance" => StateRead::Account(AccountField::Balance),
+                "eth_getTransactionCount" => StateRead::Account(AccountField::Nonce),
+                "litepulse_getAccount" => StateRead::Account(AccountField::Summary),
+                "eth_getCode" => StateRead::Code,
+                _ => return None,
+            };
+            (address, query, selector)
         }
         _ => return None,
     };
     Some((
         fixed_hex(address.as_str()?)?,
-        slot,
+        query,
         block_selector(selector)?,
     ))
 }
@@ -862,6 +927,7 @@ mod tests {
     fn state_requests_refuse_without_a_head_or_root() {
         let address = format!("0x{}", "ab".repeat(20));
         for method in [
+            "litepulse_getAccount",
             "eth_getBalance",
             "eth_getTransactionCount",
             "eth_getCode",

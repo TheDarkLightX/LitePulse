@@ -6,17 +6,17 @@ use std::{
     convert::Infallible,
     mem,
     num::NonZeroUsize,
-    sync::RwLock,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
-use litepulse_verify::consensus::TrustedRoot;
+use litepulse_verify::consensus::{TrustedRoot, Verified};
 use revm::{
     DatabaseRef,
     bytecode::Bytecode,
     context::{BlockEnv, result::ExecutionResult},
     database_interface::WrapDatabaseRef,
-    primitives::{Address, B256, Bytes, KECCAK_EMPTY, U256},
+    primitives::{Address, B256, Bytes, KECCAK_EMPTY, U256, eip170::MAX_CODE_SIZE},
     state::AccountInfo,
 };
 use serde_json::Value;
@@ -35,11 +35,37 @@ use crate::{
 const EXECUTION_DEADLINE: Duration = Duration::from_secs(20);
 
 type Database = WrapDatabaseRef<CallDb>;
+type CodeToken = Arc<Verified<Vec<u8>>>;
+type Analysis = (CodeToken, Bytecode);
+
+// Retained analyses cover at most 192 KiB of source per request, plus revm's
+// padding, jump bitsets and metadata. Additional contracts still run normally.
+const MAX_ANALYZED_CONTRACTS: usize = 8;
 
 #[derive(Default)]
 struct Reads {
     state: Witness,
     blocks: HashMap<u64, [u8; 32]>,
+    analyzed: RefCell<[Option<Analysis>; MAX_ANALYZED_CONTRACTS]>,
+}
+
+impl Reads {
+    fn bytecode(&self, hash: B256) -> Option<Bytecode> {
+        // Only a token still present in this pass's witness permits reuse.
+        // revm shares immutable analysis across clones, including gas trials.
+        let token = self.state.codes.get(&hash.0)?;
+        let analyze = || Bytecode::new_legacy(Bytes::copy_from_slice(token.value()));
+        if token.value().len() <= MAX_CODE_SIZE {
+            // Fill slots in order so the first empty slot always ends the search.
+            for slot in self.analyzed.borrow_mut().iter_mut() {
+                let (held, code) = slot.get_or_insert_with(|| (Arc::clone(token), analyze()));
+                if Arc::ptr_eq(held, token) {
+                    return Some(code.clone());
+                }
+            }
+        }
+        Some(analyze())
+    }
 }
 
 #[derive(Default)]
@@ -72,12 +98,7 @@ impl DatabaseRef for CallDb {
         if hash == KECCAK_EMPTY {
             return Ok(Bytecode::default());
         }
-        let available = self
-            .reads
-            .state
-            .codes
-            .get(&hash.0)
-            .map(|token| Bytecode::new_legacy(Bytes::copy_from_slice(token.value())));
+        let available = self.reads.bytecode(hash);
         Ok(self
             .pass
             .borrow_mut()
@@ -261,10 +282,9 @@ fn simulate(
 ) -> Result<Value, RpcError> {
     match method {
         Method::Call => match exec::replay_call(engine) {
-            Ok(ExecutionResult::Success { output, .. }) => Ok(Value::String(format!(
-                "0x{}",
-                hex::encode(output.into_data())
-            ))),
+            Ok(ExecutionResult::Success { output, .. }) => {
+                Ok(crate::history::data(output.into_data()))
+            }
             Ok(ExecutionResult::Revert { output, .. }) => Err(revert(&output)),
             Ok(ExecutionResult::Halt { reason, .. }) => {
                 Err(RpcError::new(-32000, reason.to_string()))
@@ -304,7 +324,7 @@ fn revert(output: &[u8]) -> RpcError {
         || "execution reverted".to_owned(),
         |reason| format!("execution reverted: {reason}"),
     );
-    RpcError::new(3, message).with_data(Value::String(format!("0x{}", hex::encode(output))))
+    RpcError::new(3, message).with_data(crate::history::data(output))
 }
 
 fn revert_reason(output: &[u8]) -> Option<&str> {
@@ -322,7 +342,124 @@ fn revert_reason(output: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litepulse_verify::trie::Hasher;
+    use litepulse_wire::{
+        messages::{Account as WireAccount, Snap},
+        rlp::ListItem,
+    };
     use revm::{context::TxEnv, primitives::TxKind};
+
+    fn verified_code(bytes: &[u8]) -> (B256, CodeToken) {
+        let address = [1; 20];
+        let hash = Keccak.hash(bytes);
+        // Slim account with zero nonce and balance, empty storage and this code hash.
+        let mut slim = vec![0xe4, 0x80, 0x80, 0x80, 0xa0];
+        slim.extend_from_slice(&hash);
+        let digest = crate::read::fixture_singleton_root(address, &slim);
+        let (_, root) = crate::head::fixture_state_root(digest);
+        let reply = Snap::AccountRange {
+            id: 0,
+            accounts: vec![WireAccount {
+                hash: Keccak.hash(&address),
+                body: ListItem::decode(&slim).unwrap(),
+            }],
+            proof: Vec::new(),
+        };
+        let account = crate::read::checked_account(&root, &address, &[reply]).unwrap();
+        let token = root.verify_code(&account, bytes).unwrap().into_owned();
+        (hash.into(), Arc::new(token))
+    }
+
+    #[test]
+    fn repeated_code_requires_a_witness_and_records_each_pass() {
+        let bytes = [0x5b, 0x60, 0x01];
+        let (hash, token) = verified_code(&bytes);
+        let mut db = CallDb::default();
+        db.reads.state.codes.insert(hash.0, Arc::clone(&token));
+        let first = db.reads.bytecode(hash).unwrap();
+        db.reads.state.codes.clear();
+
+        // Even a previously analyzed contract must be fetched when its proof is absent.
+        let discovery = Discovery::new(crate::limits::READ_SET_BYTES, DEFAULT_MAX_ROUNDS).unwrap();
+        let completed = discovery
+            .run(
+                [1; 32],
+                &mut db,
+                |db, pass| {
+                    let code = db.code_by_hash_ref(hash)?;
+                    *pass = db.pass.take();
+                    Ok::<_, Infallible>(code)
+                },
+                |db, missing| {
+                    assert_eq!(missing, &[ReadKey::Code(hash.0)]);
+                    db.reads.state.codes.insert(hash.0, Arc::clone(&token));
+                    Ok::<_, Infallible>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(completed.stats.passes, 2);
+        assert_eq!(completed.stats.waves, 1);
+        // A verified code read on the final pass populated the next request's read set.
+        assert!(discovery.cache_usage().unwrap().bytes > 0);
+        assert_eq!(completed.value.original_byte_slice(), bytes);
+        assert!(std::ptr::eq(
+            first.original_byte_slice(),
+            completed.value.original_byte_slice()
+        ));
+
+        let mut other = Reads::default();
+        other.state.codes.insert(hash.0, token);
+        assert!(!std::ptr::eq(
+            first.original_byte_slice(),
+            other.bytecode(hash).unwrap().original_byte_slice()
+        ));
+    }
+
+    #[cfg(feature = "alloc-profile")]
+    #[test]
+    fn allocations_for_repeated_bytecode_analysis() {
+        let bytes = [0x5b; 4096];
+        let (hash, token) = verified_code(&bytes);
+        let mut reads = Reads::default();
+        reads.state.codes.insert(hash.0, Arc::clone(&token));
+        let before = allocation_counter::measure(|| {
+            for _ in 0..10 {
+                std::hint::black_box(Bytecode::new_legacy(Bytes::copy_from_slice(token.value())));
+            }
+        });
+        let after = allocation_counter::measure(|| {
+            for _ in 0..10 {
+                std::hint::black_box(reads.bytecode(hash).unwrap());
+            }
+        });
+        eprintln!(
+            "Ten 4 KiB contract reads: {} -> {} allocations, {} -> {} allocated bytes",
+            before.count_total, after.count_total, before.bytes_total, after.bytes_total
+        );
+        assert!(after.count_total < before.count_total);
+        assert!(after.bytes_total < before.bytes_total);
+    }
+
+    #[test]
+    fn analysis_limits_do_not_restrict_which_code_can_run() {
+        let mut reads = Reads::default();
+        let oversized = vec![0; MAX_CODE_SIZE + 1];
+        let (hash, token) = verified_code(&oversized);
+        reads.state.codes.insert(hash.0, token);
+        assert_eq!(
+            reads.bytecode(hash).unwrap().original_byte_slice(),
+            oversized
+        );
+        assert!(reads.analyzed.borrow().iter().all(Option::is_none));
+
+        for index in 0..=MAX_ANALYZED_CONTRACTS {
+            let bytes = [0x60, u8::try_from(index).unwrap(), 0x00];
+            let (hash, token) = verified_code(&bytes);
+            reads.state.codes.insert(hash.0, token);
+            assert_eq!(reads.bytecode(hash).unwrap().original_byte_slice(), bytes);
+        }
+        assert!(reads.analyzed.borrow().iter().all(Option::is_some));
+    }
 
     #[test]
     fn request_execution_recovers_after_intrinsic_gas_refusal() {

@@ -183,7 +183,7 @@ class DefinitionTest(unittest.TestCase):
     def test_every_served_method_is_checked_or_named_as_not_checked(self):
         served = set()
         for path in RUST_SOURCES:
-            served |= set(re.findall(r'"((?:eth|net|web3)_[A-Za-z0-9]+)"', path.read_text()))
+            served |= set(re.findall(r'"((?:eth|net|web3|litepulse)_[A-Za-z0-9]+)"', path.read_text()))
         self.assertFalse(conformance.CHECKED_METHODS & set(conformance.NOT_CHECKED))
         self.assertEqual(served, conformance.CHECKED_METHODS | set(conformance.NOT_CHECKED))
         self.assertEqual(set(conformance.CONSTANT_INPUTS), report.CONSTANT_METHODS)

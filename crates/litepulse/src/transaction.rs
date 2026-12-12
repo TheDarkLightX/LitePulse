@@ -10,9 +10,13 @@ use litepulse_verify::{
 };
 use litepulse_wire::rlp::{self, Item};
 use revm::primitives::U256;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{fees::TxPrice, read::Keccak};
+use crate::{
+    fees::TxPrice,
+    history::{data, object_fields, quantity},
+    read::Keccak,
+};
 
 type Address = [u8; ADDRESS_BYTES];
 
@@ -323,58 +327,57 @@ impl<'a> Transaction<'a> {
         sender: Address,
         hash: Digest,
     ) -> Result<Value, TxError> {
-        let mut value = json!({
-            "blockHash": data_hex(location.block_hash),
-            "blockNumber": format!("{:#x}", location.block_number),
-            "from": data_hex(sender),
-            "gas": format!("{:#x}", self.gas_limit()),
-            "gasPrice": format!("{:#x}", self.effective_gas_price(location.base_fee)),
-            "hash": data_hex(hash),
-            "input": data_hex(self.input),
-            "nonce": format!("{:#x}", self.nonce()),
-            "to": self.to().map(data_hex),
-            "transactionIndex": format!("{:#x}", location.transaction_index),
-            "value": format!("{:#x}", self.value()),
-            "type": format!("{:#x}", self.tx_type()),
-            "v": format!("{:#x}", self.v),
-            "r": format!("{:#x}", self.r),
-            "s": format!("{:#x}", self.s),
-        });
-        let fields = value.as_object_mut().ok_or(TxError::Envelope)?;
+        let mut fields = object_fields([
+            ("blockHash", data(location.block_hash)),
+            ("blockNumber", quantity(location.block_number)),
+            ("from", data(sender)),
+            ("gas", quantity(self.gas_limit())),
+            (
+                "gasPrice",
+                quantity(self.effective_gas_price(location.base_fee)),
+            ),
+            ("hash", data(hash)),
+            ("input", data(self.input)),
+            ("nonce", quantity(self.nonce())),
+            ("to", self.to().map_or(Value::Null, data)),
+            ("transactionIndex", quantity(location.transaction_index)),
+            ("value", quantity(self.value())),
+            ("type", quantity(self.tx_type())),
+            ("v", quantity(self.v)),
+            ("r", quantity(self.r)),
+            ("s", quantity(self.s)),
+        ]);
         if let Some(chain_id) = self.chain_id()
             && (self.tx_type() != LEGACY || chain_id != U256::ZERO)
         {
-            fields.insert("chainId".into(), json!(format!("{chain_id:#x}")));
+            fields.insert("chainId".into(), quantity(chain_id));
         }
         if self.tx_type() != LEGACY {
             let access = self
                 .access_list
                 .iter()
                 .map(|entry| {
-                    json!({
-                        "address": data_hex(entry.address),
-                        "storageKeys": entry.storage_keys.iter().map(data_hex).collect::<Vec<_>>(),
-                    })
+                    Value::Object(object_fields([
+                        ("address", data(entry.address)),
+                        (
+                            "storageKeys",
+                            Value::Array(entry.storage_keys.iter().map(data).collect()),
+                        ),
+                    ]))
                 })
                 .collect::<Vec<_>>();
-            fields.insert("accessList".into(), json!(access));
-            fields.insert(
-                "yParity".into(),
-                json!(if self.parity { "0x1" } else { "0x0" }),
-            );
+            fields.insert("accessList".into(), Value::Array(access));
+            fields.insert("yParity".into(), quantity(u8::from(self.parity)));
         }
         if let TxPrice::Dynamic {
             max_fee,
             max_priority_fee,
         } = self.price()
         {
-            fields.insert("maxFeePerGas".into(), json!(format!("{max_fee:#x}")));
-            fields.insert(
-                "maxPriorityFeePerGas".into(),
-                json!(format!("{max_priority_fee:#x}")),
-            );
+            fields.insert("maxFeePerGas".into(), quantity(max_fee));
+            fields.insert("maxPriorityFeePerGas".into(), quantity(max_priority_fee));
         }
-        Ok(value)
+        Ok(Value::Object(fields))
     }
 }
 
@@ -419,14 +422,12 @@ fn read_access_list(item: Item<'_>) -> Result<Vec<Access>, TxError> {
     Ok(access)
 }
 
-fn data_hex(bytes: impl AsRef<[u8]>) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use k256::ecdsa::SigningKey;
+    use revm::primitives::hex::encode_prefixed as data_hex;
+    use serde_json::json;
 
     fn eip_155() -> Vec<u8> {
         // EIP-155's published signed example, independent of this encoder.
