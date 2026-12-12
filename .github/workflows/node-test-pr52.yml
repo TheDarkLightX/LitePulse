@@ -1,0 +1,118 @@
+# CI-only qualification for #52. The test branch contains no product changes.
+name: LitePulse 0.2.0 to 0.2.1
+on:
+  push:
+    branches: ["node-test/0.2.1-143153c"]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    name: Candidate on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE: 143153cfa4fb2caac5221b6dc11133e37f696855
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      HELPER: 5caecf21b910fd2b2e49cdb7efefb314699f9e24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build and check the exact PR head
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = ad2965097ed88d0d108940c10dc39123052e6469
+          echo "CHECK_DEADLINE=$(($(date +%s) + 6900))" >> "$GITHUB_ENV"
+          test "$(uname -m)-unknown-linux-musl" = "$TARGET"
+          deploy/scripts/release-notes.sh v0.2.1
+          rustup toolchain install || rustup show
+          rustup target add "$TARGET"
+          cargo build --release --locked -p litepulse --target "$TARGET"
+          name=litepulse-v0.2.1-$TARGET
+          mkdir "$RUNNER_TEMP/$name"
+          cp "target/$TARGET/release/litepulse" LICENSE.txt "$RUNNER_TEMP/$name/"
+          cd "$RUNNER_TEMP"
+          strip "$name/litepulse"
+          file "$name/litepulse" | tee binary-type
+          grep -Eq 'statically linked|static-pie linked' binary-type
+          "$name/litepulse" --help >/dev/null
+          sha256sum "$name/litepulse"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1796957941 -cf - "$name" | gzip -n > "$name.tar.gz"
+          sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          echo "ARCHIVE=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_ENV"
+          echo "BINARY=$RUNNER_TEMP/$name/litepulse" >> "$GITHUB_ENV"
+      - name: Restore the pinned consensus client
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/lighthouse
+          key: lighthouse-v2.5.1-x86_64-unknown-linux-gnu-portable.tar.gz-687ac0ff9fa690bdea470693013d86855ccba96ad0fe71bde86730faa05afb9b
+      - name: Verify the published baseline and Linux helper from PR 47
+        if: matrix.arch == 'x86_64'
+        run: |
+          url=https://github.com/TheDarkLightX/LitePulse/releases/download/v0.2.0
+          old="$RUNNER_TEMP/litepulse-v0.2.0-$TARGET.tar.gz"
+          curl --retry 3 -fsSL "$url/${old##*/}" -o "$old"
+          echo "a5a2dfd7ae8c16fe819a723c2bd1de97c0804cb6390ea52509b90e6cd52e4af8  $old" | sha256sum -c -
+          (cd "$RUNNER_TEMP" && sha256sum "${old##*/}") > "$old.sha256"
+          lh="$RUNNER_TEMP/lighthouse/lighthouse-v2.5.1-x86_64-unknown-linux-gnu-portable.tar.gz"
+          if [ ! -f "$lh" ]; then
+            mkdir -p "$RUNNER_TEMP/lighthouse"
+            base=$(sed -n 's/^LIGHTHOUSE_BASE=//p' deploy/install.sh)
+            curl --retry 5 -fsSL "$base/${lh##*/}" -o "$lh"
+          fi
+          echo "687ac0ff9fa690bdea470693013d86855ccba96ad0fe71bde86730faa05afb9b  $lh" | sha256sum -c -
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/TheDarkLightX/LitePulse/$HELPER/bench/node_test.py" -o "$RUNNER_TEMP/node_test.py"
+          echo "a4449727702e4eefb5a73dbee773dc122c9e3d2cbb6b0317f30589e80ccc4340  $RUNNER_TEMP/node_test.py" | sha256sum -c -
+          echo "OLD=$old" >> "$GITHUB_ENV"
+          echo "LH=$lh" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$PWD/bench" >> "$GITHUB_ENV"
+          sh deploy/install.sh --dry-run --archive "$ARCHIVE" --lighthouse-archive "$lh" >/dev/null
+      - name: Install published 0.2.0 and verify a balance
+        if: matrix.arch == 'x86_64'
+        run: |
+          deploy/scripts/check-service-install.sh root "$OLD" --lighthouse-archive "$LH" --network pulsechain
+          curl -fsS http://127.0.0.1:8545/api/status | jq -e '.version == "0.2.0"'
+      - name: Upgrade to the local archive and check retained settings
+        if: matrix.arch == 'x86_64'
+        run: deploy/scripts/check-service-install.sh upgrade "$ARCHIVE" --lighthouse-archive "$LH"
+      - name: Compare canonical reads with the reference before and after restart
+        if: matrix.arch == 'x86_64'
+        run: |
+          node() { python3 -B "$RUNNER_TEMP/node_test.py" "$@"; }
+          identity() {
+            pid=$(systemctl show -p MainPID --value litepulse.service)
+            sudo cmp "$BINARY" "/proc/$pid/exe"
+            curl -fsS http://127.0.0.1:8545/api/status | jq -e '.version == "0.2.1"'
+          }
+          mkdir "$RUNNER_TEMP/rounds"
+          for round in before after; do
+            if [ "$round" = after ]; then
+              sudo systemctl restart litepulse-lighthouse.service litepulse.service
+            fi
+            node wait-ready --deadline "$CHECK_DEADLINE"
+            identity
+            node surface
+            rc=0
+            node compare --round "$round" --out "$RUNNER_TEMP/rounds" > "$RUNNER_TEMP/$round.log" 2>&1 || rc=$?
+            grep -E "^$round: (PASS |FAIL |shared block |C6 |C9 )" "$RUNNER_TEMP/$round.log" || true
+            test "$rc" = 0
+            identity
+          done
+          python3 -B bench/scan_results.py "$RUNNER_TEMP/rounds"
+      - name: Uninstall on the disposable host
+        if: always() && matrix.arch == 'x86_64'
+        run: |
+          if [ -x /usr/local/bin/litepulse ]; then deploy/scripts/check-service-install.sh uninstall; fi
