@@ -1550,16 +1550,21 @@ impl<const N: usize> Choices<N> {
             Some(Value::Array(values)) => values.as_slice(),
             Some(value) => std::slice::from_ref(value),
         };
-        let mut choices = Vec::with_capacity(values.len());
-        for value in values {
-            choices.push(Choice {
-                value: value
+        // Collect only validated values. A long array of invalid short
+        // terms must not reserve room for a full set of 32-byte keys.
+        let mut choices = values
+            .iter()
+            .map(|value| {
+                let value = value
                     .as_str()
                     .and_then(fixed_hex)
-                    .ok_or(Error::Parameters)?,
-                bloom: OnceCell::new(),
-            });
-        }
+                    .ok_or(Error::Parameters)?;
+                Ok(Choice {
+                    value,
+                    bloom: OnceCell::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         choices.sort_unstable_by_key(|choice| choice.value);
         choices.dedup_by_key(|choice| choice.value);
         Ok(Self(choices))

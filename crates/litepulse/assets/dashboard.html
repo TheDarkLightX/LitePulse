@@ -494,11 +494,19 @@ function lookupResult(request, reply, symbol) {
   if (!matches(value.transactionHash) || gas === null || price === null) return invalid;
   const facts = [["Gas used", gas.toLocaleString("en-US")], ["Gas cost", lookupAmount(gas * price, symbol)],
                  ["Block hash", value.blockHash]];
+  if ("status" in value && "root" in value) return invalid;
   if (value.status === "0x1") return { tone: "good", message: "Transaction succeeded" + at, facts };
   if (value.status === "0x0") return { tone: "bad", message: "Transaction failed" + at, facts };
   if (value.status === undefined && hash(value.root))
     return { tone: "wait", message: "Included" + at + ". This receipt has no execution status.", facts };
   return invalid;
+}
+
+function lookupFailure(status) {
+  if (status === 503) return { tone: "wait", message: "This node is busy. Try again in a moment." };
+  if (status === 401 || status === 403)
+    return { tone: "bad", message: "This listener denied the lookup. Check its access settings." };
+  return { tone: "bad", message: "The node could not answer the lookup. Check its status and try again." };
 }
 
 // Only an explicit lookup can start a read. Editing the input retires any in-flight reply.
@@ -539,7 +547,8 @@ async function lookup() {
     const answer = await fetch(rpcUrl, { method: "POST", mode: "same-origin", redirect: "error",
       cache: "no-store", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request), signal: query.signal });
-    if (!answer.ok) throw new Error("RPC unavailable");
+    if (activeLookup !== query) return;
+    if (!answer.ok) return showLookup(lookupFailure(answer.status));
     const reply = await answer.json();
     if (activeLookup === query) showLookup(lookupResult(request, reply, $("currencySymbol").textContent));
   } catch (error) {

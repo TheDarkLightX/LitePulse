@@ -17,7 +17,7 @@ use crate::{
     discover::{self, Stats},
     follow::Follower,
     head::{BlockSelector, Header, HeaderWindow, ResolveError},
-    history::data,
+    history::{data, object_fields, quantity},
     live_call::{Calls, Source},
     peers::{PeerPool, Requester, VerifiedRead, WaveCounts},
     per_head::{Context, Error as HistoryError, History, RPC_DEADLINE},
@@ -618,22 +618,19 @@ impl AccountField {
                 let balance = balance()?;
                 let nonce = nonce()?;
                 let fields = account.value().as_ref();
-                Ok(Value::Object(serde_json::Map::from_iter([
-                    ("address".into(), data(address)),
+                Ok(Value::Object(object_fields([
+                    ("address", data(address)),
+                    ("blockNumber", quantity(header.number())),
+                    ("blockHash", data(header.hash())),
+                    ("exists", Value::Bool(fields.is_some())),
+                    ("balance", balance),
+                    ("nonce", nonce),
                     (
-                        "blockNumber".into(),
-                        Value::String(format!("0x{:x}", header.number())),
-                    ),
-                    ("blockHash".into(), data(header.hash())),
-                    ("exists".into(), Value::Bool(fields.is_some())),
-                    ("balance".into(), balance),
-                    ("nonce".into(), nonce),
-                    (
-                        "codeHash".into(),
+                        "codeHash",
                         fields.map_or(Value::Null, |v| data(v.code_hash)),
                     ),
                     (
-                        "storageRoot".into(),
+                        "storageRoot",
                         fields.map_or(Value::Null, |v| data(v.storage_root)),
                     ),
                 ])))

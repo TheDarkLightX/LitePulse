@@ -178,25 +178,25 @@ impl<'a> HeaderFields<'a> {
     }
 
     fn json_fields(&self) -> Map<String, Value> {
-        let mut output = Map::from_iter([
-            ("number".to_owned(), quantity(self.header.number())),
-            ("hash".to_owned(), data(self.header.hash())),
-            ("parentHash".to_owned(), data(self.header.parent_hash())),
-            ("nonce".to_owned(), data(self.nonce)),
-            ("mixHash".to_owned(), data(self.mix_hash)),
-            ("sha3Uncles".to_owned(), data(self.ommers_hash)),
-            ("logsBloom".to_owned(), data(self.logs_bloom)),
-            ("stateRoot".to_owned(), data(self.header.state_root())),
-            ("miner".to_owned(), data(self.beneficiary)),
-            ("difficulty".to_owned(), quantity(self.difficulty)),
-            ("extraData".to_owned(), data(self.extra_data)),
-            ("gasLimit".to_owned(), quantity(self.gas_limit)),
-            ("gasUsed".to_owned(), quantity(self.gas_used)),
-            ("timestamp".to_owned(), quantity(self.header.timestamp())),
-            ("transactionsRoot".to_owned(), data(self.transactions_root)),
-            ("receiptsRoot".to_owned(), data(self.receipts_root)),
+        let mut output = object_fields([
+            ("number", quantity(self.header.number())),
+            ("hash", data(self.header.hash())),
+            ("parentHash", data(self.header.parent_hash())),
+            ("nonce", data(self.nonce)),
+            ("mixHash", data(self.mix_hash)),
+            ("sha3Uncles", data(self.ommers_hash)),
+            ("logsBloom", data(self.logs_bloom)),
+            ("stateRoot", data(self.header.state_root())),
+            ("miner", data(self.beneficiary)),
+            ("difficulty", quantity(self.difficulty)),
+            ("extraData", data(self.extra_data)),
+            ("gasLimit", quantity(self.gas_limit)),
+            ("gasUsed", quantity(self.gas_used)),
+            ("timestamp", quantity(self.header.timestamp())),
+            ("transactionsRoot", data(self.transactions_root)),
+            ("receiptsRoot", data(self.receipts_root)),
             // The incumbent's block representation has an empty uncles list.
-            ("uncles".to_owned(), Value::Array(Vec::new())),
+            ("uncles", Value::Array(Vec::new())),
         ]);
         for (field, value) in [
             ("baseFeePerGas", self.base_fee.map(quantity)),
@@ -216,6 +216,18 @@ impl<'a> HeaderFields<'a> {
 
 pub fn header_json(header: &Header) -> Result<Value, Error> {
     Ok(Value::Object(HeaderFields::decode(header)?.json_fields()))
+}
+
+/// Insert owned fields directly. Collecting into the underlying BTreeMap
+/// first allocates a temporary vector and sorts it, even for a small object.
+pub(crate) fn object_fields<const N: usize>(fields: [(&str, Value); N]) -> Map<String, Value> {
+    let mut object = Map::new();
+    object.extend(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+    );
+    object
 }
 
 pub(crate) fn quantity(value: impl fmt::LowerHex) -> Value {
@@ -261,11 +273,11 @@ impl Withdrawal {
     }
 
     pub fn json(&self) -> Value {
-        Value::Object(Map::from_iter([
-            ("index".to_owned(), quantity(self.index)),
-            ("validatorIndex".to_owned(), quantity(self.validator_index)),
-            ("address".to_owned(), data(self.address)),
-            ("amount".to_owned(), quantity(self.amount)),
+        Value::Object(object_fields([
+            ("index", quantity(self.index)),
+            ("validatorIndex", quantity(self.validator_index)),
+            ("address", data(self.address)),
+            ("amount", quantity(self.amount)),
         ]))
     }
 }

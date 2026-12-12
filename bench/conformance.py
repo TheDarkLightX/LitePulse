@@ -77,6 +77,7 @@ CONSTANT_PHASES = ("cold", "warm")
 CHECKED_METHODS = set(SCENARIO_METHODS.values()) | set(EXTENSIONS) | report.CONSTANT_METHODS
 # Methods the Rust service serves whose answers are not compared, with the reason.
 NOT_CHECKED = {
+    "litepulse_getAccount": "LitePulse extension with no Go counterpart",
     "eth_sendRawTransaction": "submits a transaction; this check sends none",
     "web3_clientVersion": "each program's own name and version",
     "net_peerCount": "this node's peers; the Go service always answers 0x0",

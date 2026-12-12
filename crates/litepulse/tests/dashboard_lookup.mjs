@@ -1,4 +1,4 @@
-// Run with node --test crates/litepulse/tests/dashboard_lookup.mjs. No node or browser service required.
+// Run with node --test crates/litepulse/tests/dashboard_lookup.mjs. No running LitePulse service or browser required.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -71,6 +71,7 @@ test("reject mismatched responses, malformed quantities and contradictory fields
     { balance: "0x" + "a".repeat(65) }, { blockHash: null }, { balance: 1 }])
     assert.match(inspect(address, { ...account, ...change }).message, /unexpected/);
   assert.match(inspect(hash, { ...receipt, transactionHash: address, status: "0x1" }).message, /unexpected/);
+  assert.match(inspect(hash, { ...receipt, root: pin.blockHash, status: "0x1" }).message, /unexpected/);
   for (const change of [{ id: 2 }, { error: { code: -32000 } }, { jsonrpc: "1.0" }])
     assert.match(lookupResult(lookupRequest(address), { ...reply(account), ...change }, "PLS").message, /unexpected/);
 });
@@ -103,4 +104,17 @@ test("a late reply cannot replace a newer result or repopulate a cleared lookup"
   field.handlers.input();
   assert.equal(message.textContent, "");
   assert.equal(element("lookupFacts").children.length, 0);
+});
+
+test("a busy or restricted listener leaves lookup available for a retry", async () => {
+  const field = element("lookupInput"), button = element("lookupButton");
+  field.value = address;
+  field.handlers.input();
+  for (const [status, expected] of [[503, /busy/], [401, /denied/], [403, /denied/]]) {
+    const pending = button.handlers.click();
+    calls.at(-1).resolve({ ok: false, status });
+    await pending;
+    assert.match(element("lookupMessage").textContent, expected);
+    assert.equal(button["aria-disabled"], undefined);
+  }
 });

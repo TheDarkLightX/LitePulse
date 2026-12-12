@@ -15,11 +15,11 @@ use litepulse_wire::{
     session::EthVersion,
 };
 use revm::primitives::U256;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
     head::Header,
-    history::{HeaderFields, VerifiedBody, data, quantity},
+    history::{HeaderFields, VerifiedBody, data, object_fields, quantity},
     peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{Transaction, TxError},
@@ -262,30 +262,30 @@ fn receipt_json(
     };
     // Move the complete log array into the result. Serializing it through
     // json! would recursively copy each log, including its payload and topics.
-    Value::Object(Map::from_iter([
-        ("blockHash".into(), data(header.hash())),
-        ("blockNumber".into(), quantity(header.number())),
-        ("transactionHash".into(), data(hash)),
-        ("transactionIndex".into(), quantity(index)),
-        ("from".into(), data(sender)),
-        ("to".into(), to.map_or(Value::Null, data)),
+    Value::Object(object_fields([
+        ("blockHash", data(header.hash())),
+        ("blockNumber", quantity(header.number())),
+        ("transactionHash", data(hash)),
+        ("transactionIndex", quantity(index)),
+        ("from", data(sender)),
+        ("to", to.map_or(Value::Null, data)),
         (
-            "contractAddress".into(),
+            "contractAddress",
             match to {
                 Some(_) => Value::Null,
                 None => data(created_address(sender, transaction.nonce())),
             },
         ),
-        ("gasUsed".into(), quantity(receipt.gas_used)),
-        ("cumulativeGasUsed".into(), quantity(receipt.cumulative_gas)),
-        ("logs".into(), Value::Array(receipt.logs)),
-        ("logsBloom".into(), data(receipt.bloom)),
-        ("type".into(), quantity(receipt.kind)),
+        ("gasUsed", quantity(receipt.gas_used)),
+        ("cumulativeGasUsed", quantity(receipt.cumulative_gas)),
+        ("logs", Value::Array(receipt.logs)),
+        ("logsBloom", data(receipt.bloom)),
+        ("type", quantity(receipt.kind)),
         (
-            "effectiveGasPrice".into(),
+            "effectiveGasPrice",
             quantity(transaction.effective_gas_price(base_fee)),
         ),
-        (outcome.0.into(), outcome.1),
+        outcome,
     ]))
 }
 
@@ -456,17 +456,17 @@ fn log_json(
     topics: impl Iterator<Item = Digest>,
     payload: &[u8],
 ) -> Value {
-    Value::Object(Map::from_iter([
-        ("address".into(), data(address)),
-        ("topics".into(), Value::Array(topics.map(data).collect())),
-        ("data".into(), data(payload)),
-        ("blockHash".into(), data(header.hash())),
-        ("blockNumber".into(), quantity(header.number())),
-        ("blockTimestamp".into(), quantity(header.timestamp())),
-        ("transactionHash".into(), data(hash)),
-        ("transactionIndex".into(), quantity(index)),
-        ("logIndex".into(), quantity(log_index)),
-        ("removed".into(), Value::Bool(false)),
+    Value::Object(object_fields([
+        ("address", data(address)),
+        ("topics", Value::Array(topics.map(data).collect())),
+        ("data", data(payload)),
+        ("blockHash", data(header.hash())),
+        ("blockNumber", quantity(header.number())),
+        ("blockTimestamp", quantity(header.timestamp())),
+        ("transactionHash", data(hash)),
+        ("transactionIndex", quantity(index)),
+        ("logIndex", quantity(log_index)),
+        ("removed", Value::Bool(false)),
     ]))
 }
 
