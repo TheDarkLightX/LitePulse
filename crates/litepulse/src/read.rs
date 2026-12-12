@@ -280,13 +280,24 @@ impl Reader {
         if let Some(account) = self.cached_account(root, address)? {
             return Ok(account);
         }
-        let account = peers.snap_verified(
-            &[account_request(root, address)],
-            requester,
-            deadline,
-            counts,
-            |replies| checked_account(root, &address, replies),
-        )?;
+        let account = if let Some(seed) = peers
+            .cover_seed()
+            .filter(|_| requester == Requester::Caller)
+        {
+            let plan = AccountBatch::new(address, seed);
+            let requests = plan.requests(root);
+            peers.snap_verified(&requests, requester, deadline, counts, |replies| {
+                plan.check(root, replies)
+            })?
+        } else {
+            peers.snap_verified(
+                &[account_request(root, address)],
+                requester,
+                deadline,
+                counts,
+                |replies| checked_account(root, &address, replies),
+            )?
+        };
         self.remember_account(address, account)
     }
 
@@ -488,6 +499,67 @@ impl Reader {
     }
 }
 
+// Randomness is supplied by the caller. Retries keep the same group and
+// position. Check every reply under the one root and retain only the real one.
+struct AccountBatch {
+    addresses: [Address; crate::privacy::ACCOUNT_BATCH],
+    real: usize,
+}
+
+impl AccountBatch {
+    // Per-start secret, independent of the node key. Keep cover addresses
+    // stable across blocks so intersection does not immediately reveal the
+    // sole repeated address. All fields of the hash input have fixed width.
+    fn new(address: Address, seed: &[u8; 32]) -> Self {
+        let mut hash = Keccak256::new();
+        hash.update(b"litepulse/account-cover/v1");
+        hash.update(seed);
+        hash.update(address);
+        let mut addresses = [address; crate::privacy::ACCOUNT_BATCH];
+        let mut real = 0;
+        for (i, slot) in addresses[..3].iter_mut().enumerate() {
+            let digest = hash.clone().chain_update([i as u8]).finalize();
+            slot.copy_from_slice(&digest[..20]);
+            if i == 0 {
+                real = usize::from(digest[20] & 3);
+            }
+        }
+        addresses.swap(3, real);
+        Self { addresses, real }
+    }
+
+    fn requests(&self, root: &TrustedRoot<Keccak>) -> [Snap<'static>; 4] {
+        std::array::from_fn(|i| {
+            let mut request = account_request(root, self.addresses[i]);
+            if let Snap::GetAccountRange { id, .. } = &mut request {
+                *id = i as u64;
+            }
+            request
+        })
+    }
+
+    fn check(
+        &self,
+        root: &TrustedRoot<Keccak>,
+        replies: &[Snap<'_>],
+    ) -> Result<Verified<Option<Account>>, ReplyError> {
+        if replies.len() != self.addresses.len() {
+            return Err(ReplyError::Shape);
+        }
+        let mut result = None;
+        for (i, (address, reply)) in self.addresses.iter().zip(replies).enumerate() {
+            if reply.request_id() != i as u64 {
+                return Err(ReplyError::Shape);
+            }
+            let checked = proof::account(root, address, reply)?;
+            if i == self.real {
+                result = Some(checked);
+            }
+        }
+        result.ok_or(ReplyError::Shape)
+    }
+}
+
 pub(crate) fn checked_account(
     root: &TrustedRoot<Keccak>,
     address: &Address,
@@ -561,6 +633,49 @@ fn code_bytes<'a>(reply: &Snap<'a>) -> Result<Option<&'a [u8]>, ReplyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_cover_is_stable_and_checks_every_reply() {
+        let address = [9; 20];
+        let group = AccountBatch::new(address, &[1; 32]);
+        assert_eq!(
+            group.addresses,
+            AccountBatch::new(address, &[1; 32]).addresses
+        );
+        assert_ne!(
+            group.addresses,
+            AccountBatch::new(address, &[2; 32]).addresses
+        );
+        assert_eq!(group.addresses[group.real], address);
+        let (_, root) = crate::head::fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let requests = group.requests(&root);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.request_id(), i as u64);
+            let Snap::GetAccountRange { origin, limit, .. } = request else {
+                panic!()
+            };
+            assert_eq!(origin, limit);
+            assert_eq!(*origin, Keccak.hash(&group.addresses[i]));
+        }
+        let mut replies: Vec<_> = (0..4)
+            .map(|id| Snap::AccountRange {
+                id,
+                accounts: vec![],
+                proof: vec![],
+            })
+            .collect();
+        assert!(group.check(&root, &replies).unwrap().value().is_none());
+        assert!(group.check(&root, &replies[..3]).is_err());
+        replies.swap(0, 1);
+        assert!(group.check(&root, &replies).is_err());
+        replies.swap(0, 1);
+        let decoy = (group.real + 1) % 4;
+        replies[decoy] = Snap::ByteCodes {
+            id: decoy as u64,
+            codes: vec![],
+        };
+        assert!(group.check(&root, &replies).is_err());
+    }
 
     #[test]
     fn rpc_renderer_refuses_a_checked_value_for_a_different_pinned_root() {

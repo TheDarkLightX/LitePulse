@@ -29,6 +29,7 @@ use litepulse::{
     jwt::JwtSecret,
     limits, managed_peers,
     peers::PeerPool,
+    privacy::{Mode, Policy},
     read::Keccak,
     retention::Usage as StoreUsage,
     runtime::{Drain, Server, Shutdown},
@@ -44,6 +45,7 @@ mod startup;
 use settings::Flag;
 
 struct Settings {
+    privacy: Value,
     address: SocketAddr,
     access: Access,
     relay: Relay,
@@ -74,6 +76,8 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     let mut response_bytes = limits::BEACON_BYTES;
     let mut peers = None::<PathBuf>;
     let mut discovery = true;
+    let mut mode = None;
+    let mut proxy = None;
     let mut datadir = PathBuf::from(settings::DATADIR);
     let mut auth_address = None::<SocketAddr>;
     let mut jwt_secret = None::<PathBuf>;
@@ -154,6 +158,19 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
                             "--network is unknown. Use pulsechain or pulsechain-testnet-v4.",
                         )?;
                     }
+                    Flag::Privacy => {
+                        if mode.replace(Mode::parse(value)?).is_some() {
+                            return Err("Duplicate --privacy".into());
+                        }
+                    }
+                    Flag::TorProxy => {
+                        if proxy
+                            .replace(parse_flag::<SocketAddr>(name, value)?)
+                            .is_some()
+                        {
+                            return Err("Duplicate --tor-proxy".into());
+                        }
+                    }
                     Flag::Listen => address = parse_flag(name, value)?,
                     Flag::HttpConnections => http_connections = parse_positive(name, value)?,
                     Flag::HttpHosts => hosts = Allowed::parse(value),
@@ -203,6 +220,22 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
     })
         })
         .transpose()?;
+    let policy = Policy::resolve(
+        mode.unwrap_or_default(),
+        proxy,
+        address.ip().is_loopback()
+            && auth_address.is_none_or(|a| a.ip().is_loopback())
+            && beacon.as_ref().is_some_and(Beacon::numeric_loopback),
+        peers.is_some(),
+        request_trace.is_some()
+            || measure_peer_order
+            || env::var_os("LITEPULSE_DIAL_JOURNAL").is_some(),
+    )?;
+    discovery &= !policy.protected();
+    if policy.strict() {
+        relay = Relay::Off;
+    }
+    let privacy = policy.status(discovery, relay == Relay::On);
     startup::Runtime {
         public: address,
         public_jwt: http_secret.is_some(),
@@ -255,7 +288,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
             let data_owner = startup::claim_directory(&datadir, network)?;
             let disk = Arc::new(DiskGuard::new(datadir.clone(), watched, disk_limits)
                 .map_err(|error| format!("Cannot check --datadir or --disk.watch ({error}). Verify the directory paths and disk limits."))?);
-            let (peers, managed) = PeerPool::managed(peers.as_deref(), datadir, discovery, Arc::clone(&disk))
+            let (peers, managed) = PeerPool::managed_with_policy(peers.as_deref(), datadir, discovery, Arc::clone(&disk),policy)
                 .map_err(|error| format!("Cannot initialize execution peers ({error}). Check --peers and --datadir."))?;
             let peer_discovery_memory = managed
                 .retention_usage()
@@ -274,6 +307,7 @@ fn settings(authority: HeadAuthority<Keccak>) -> Result<Option<Settings>, Box<dy
         })
         .transpose()?;
     Ok(Some(Settings {
+        privacy,
         address,
         access,
         relay,
@@ -450,6 +484,7 @@ fn retention_overflow() -> io::Error {
 }
 
 struct Operations {
+    privacy: Value,
     retention: Retention,
     status: Status,
     usage: RwLock<Option<DiskUsage>>,
@@ -529,6 +564,7 @@ impl Operations {
                 response
             } else {
                 let mut status = snapshot.status_json();
+                status["privacy"] = self.privacy.clone();
                 status["retainedMemory"] = self.retention.json(rpc, source, &self.status);
                 if let Some(trace) = rpc.request_trace() {
                     status["requestTrace"] = json!({"dropped": trace.dropped()});
@@ -733,6 +769,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         retention.ceiling
     );
     let operations = Arc::new(Operations {
+        privacy: settings.privacy,
         retention,
         status,
         usage: RwLock::new(usage),

@@ -585,7 +585,7 @@ mod tests {
         let reference = || {
             serde_json::json!({
                 "address": old_hex(&[1; 20]),
-                "topics": [[2; 32]].iter().map(|topic| old_hex(topic)).collect::<Vec<_>>(),
+                "topics": [old_hex(&[2; 32])],
                 "data": old_hex(&payload),
                 "blockHash": format!("0x{}", hex::encode(header.hash())),
                 "blockNumber": format!("0x{:x}", header.number()),

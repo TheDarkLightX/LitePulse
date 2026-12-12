@@ -55,6 +55,8 @@ limits also accept a unit and a decimal amount, such as `3GiB`, `8 GB` or
 | `--help, -h` | switch | `off` | Print this reference and exit. |
 | `--network` | name | `pulsechain` | Follow PulseChain mainnet (chain ID 369) or pulsechain-testnet-v4 (chain ID 943). |
 | `--listen` | IP:port | `127.0.0.1:8545` | Use the Go wallet port on loopback. |
+| `--privacy` | mode | `standard` | Choose standard, private, tor or strict. Protected modes require fixed peers and a local Beacon. |
+| `--tor-proxy` | IP:port | `127.0.0.1:9050` | Local SOCKS5 listener for tor and strict modes only. |
 | `--http.max-connections` | connections | `6` | Match Chromium and Firefox’s normal HTTP connection group, with one additional status-only connection. |
 | `--http.vhosts` | names | `localhost` | Serve these Host names, as geth does by default, so a DNS-rebinding page cannot reach the service. IP addresses are always served; `*` serves every name. |
 | `--http.corsdomain` | origins | `empty` | Send no CORS headers, so a web page cannot read the answers; `*` admits every origin. |
@@ -316,6 +318,51 @@ is available only on the public JSON-RPC listener.
 open `eth` peer sessions; the Go service always answers `0x0`. `net_listening`
 is `false`, since the service only dials out; the Go service listens on its
 devp2p port and answers `true`.
+
+## Execution privacy
+
+Choose a mode when starting the 0.3 development binary. Standard is the default.
+The dashboard shows the configured policy. It cannot verify who runs the proxy
+or whether traffic has reached Tor.
+
+| Mode | Execution peer connections | Account reads on cache miss |
+| --- | --- | --- |
+| `standard` | Direct, normal discovery settings and saved identity | Single lookup |
+| `private` | Direct, fixed peers and a fresh identity at startup | Single lookup |
+| `tor` | Fixed peers through a required local SOCKS5 proxy | Single lookup |
+| `strict` | Same proxy requirement, transaction relay disabled | One lookup plus three cover lookups |
+
+Example with a local Beacon client, a file containing one numeric `enode://`
+URL per line and a separately operated Tor SOCKS listener:
+
+```sh
+litepulse --privacy tor --tor-proxy 127.0.0.1:9050 \
+  --beacon http://127.0.0.1:3500 --peers ./peers.txt --datadir ./private-data
+```
+
+All three opt-in modes require loopback listeners, a numeric loopback Beacon
+endpoint and a fixed peer file. They disable UDP discovery, use a new execution
+node key on each start and reject request tracing, peer measurement and dial
+journaling. Existing files remain on disk. In private mode peers still see your
+public IP. Peers can link sessions using the same node key during a run.
+
+Tor and strict require a trusted local proxy (default `127.0.0.1:9050`).
+LitePulse requests [Tor SOCKS isolation](https://spec.torproject.org/socks-extensions.html)
+with fresh credentials per connection. Check that the listener honors SOCKS
+authentication isolation and permits numeric targets. Exit policies, proxy
+refusal or long circuit setup can leave the node without peers. LitePulse
+does not retry directly. Only execution peer TCP connections use this route.
+The consensus client, wallet and other applications manage their own traffic.
+
+Strict groups each uncached caller account lookup with three pseudorandom
+addresses. The group and order stay stable for that account until restart.
+All four responses must verify against the same root. Only the requested
+account enters the cache. Expect four times the account request count and
+additional proof work. Uncovered state requests are refused, so storage,
+code, contract calls and gas estimates can fail. Block and receipt requests
+do not receive cover. Peers can still recognize known account hashes, identify
+a funded account among empty decoys or correlate timing. These modes cannot
+guarantee anonymity or hide on-chain activity.
 
 ## Account lookup
 

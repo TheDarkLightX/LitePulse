@@ -142,6 +142,7 @@ footer { color: var(--dim); font-size: .8125rem; margin-block-start: 1rem; }
   <div class="panel"><dt>Connected peers</dt><dd id="peers">Waiting for status</dd></div>
   <div class="panel"><dt>Block bodies held</dt><dd id="bodiesRange">Waiting for status</dd></div>
   <div class="panel"><dt>Receipts held</dt><dd id="receiptsRange">Waiting for status</dd></div>
+  <div class="panel"><dt>Execution privacy</dt><dd id="privacyMode">Waiting for status</dd></div>
   <div class="panel"><dt>Request trace</dt><dd id="traceDrops">Waiting for status</dd></div>
 </dl>
 
@@ -161,6 +162,10 @@ footer { color: var(--dim); font-size: .8125rem; margin-block-start: 1rem; }
 </section>
 
 <div class="details">
+  <details class="panel">
+    <summary>What does this privacy mode cover?</summary>
+    <p id="privacyInfo">Waiting for status</p>
+  </details>
   <details class="panel">
     <summary>Readiness checks</summary>
     <div class="detail"><ul id="checks" class="checks"><li>Waiting for status.</li></ul></div>
@@ -299,6 +304,21 @@ function traceDrops(trace) {
   if (trace === undefined) return "Tracing off";
   return count(trace?.dropped) ? int(trace.dropped) + " dropped since start" : "Unavailable";
 }
+function privacyView(p) {
+  const labels = new Map([["standard", "Standard · direct"], ["private", "Private · direct"],
+    ["tor", "Tor · proxy required"], ["strict", "Strict · proxy required"]]);
+  if (!labels.has(p?.mode)) return ["Unknown", "Privacy settings unavailable."];
+  const info = [
+    p.proxyRequired ? "Execution peer connections require the configured proxy. Verify Tor separately." :
+      "Execution peers can see your public IP address.",
+    p.ephemeralIdentity ? "The peer identity changes on restart." : "",
+    "Peer discovery is " + (p.discovery ? "on." : "off."),
+    "Transaction relay is " + (p.transactionRelay ? "on." : "off."),
+    p.mode === "strict" ? "Account misses use three cover lookups. Other uncached state reads may fail." : "",
+    "Peers can recognize account queries. Beacon and wallet connections are separate."
+  ];
+  return [labels.get(p.mode), info.filter(Boolean).join(" ")];
+}
 function render(s) {
   const checks = Array.isArray(s.checks) ? s.checks : [];
   const blockers = checks.filter(c => !c.ok).map(c =>
@@ -394,6 +414,9 @@ function render(s) {
   set("bodiesRange", heldRange(w.bodiesFrom, w.bodiesThrough, coverage.canonicalBodies));
   set("receiptsRange", heldRange(w.receiptsFrom, w.receiptsThrough, coverage.canonicalReceipts));
   set("traceDrops", traceDrops(s.requestTrace));
+  const [mode, info] = privacyView(s.privacy);
+  set("privacyMode", mode);
+  set("privacyInfo", info);
   set("logsWin", count(h.number) && count(w.logsFrom) && h.number >= w.logsFrom
     ? "the latest " + int(h.number - w.logsFrom + 1) + " blocks" : "a recent window of blocks");
 }

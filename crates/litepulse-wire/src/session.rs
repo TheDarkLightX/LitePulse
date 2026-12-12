@@ -18,6 +18,8 @@ use crate::{
 };
 use k256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 
+mod socks;
+
 // RLPx capability negotiation reserves the first 16 codes for base protocol.
 const CAPABILITY_START: u64 = 0x10;
 // go-pulse p2p/peer.go baseProtocolMaxMsgSize bounds the initial Hello.
@@ -431,7 +433,7 @@ impl Session {
         observed: &mut Exchange,
     ) -> Result<Self, Error> {
         Self::connect_inner(
-            endpoint, local, remote, local_name, head, until, observed, None,
+            endpoint, local, remote, local_name, head, until, observed, None, None,
         )
     }
 
@@ -445,6 +447,23 @@ impl Session {
         head: Head,
         until: Instant,
         observed: &mut ConnectionObservation,
+    ) -> Result<Self, Error> {
+        Self::connect_observed_via(
+            endpoint, local, remote, local_name, head, until, observed, None,
+        )
+    }
+
+    /// The proxy handshake shares the TCP budget. No retry on the direct route.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_observed_via(
+        endpoint: SocketAddr,
+        local: &SecretKey,
+        remote: &PublicKey,
+        local_name: &str,
+        head: Head,
+        until: Instant,
+        observed: &mut ConnectionObservation,
+        proxy: Option<SocketAddr>,
     ) -> Result<Self, Error> {
         *observed = ConnectionObservation::default();
         let mut exchange = Exchange::default();
@@ -462,6 +481,7 @@ impl Session {
             until,
             &mut exchange,
             Some(&mut recorder),
+            proxy,
         );
         if result.is_err() {
             recorder.observation.failure_phase = recorder.active.map(|(phase, _)| phase);
@@ -484,6 +504,7 @@ impl Session {
         until: Instant,
         observed: &mut Exchange,
         mut recorder: Option<&mut ConnectionRecorder<'_>>,
+        proxy: Option<SocketAddr>,
     ) -> Result<Self, Error> {
         let start = Instant::now();
         if let Some(recorder) = &mut recorder {
@@ -493,7 +514,10 @@ impl Session {
         if timeout.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "pass deadline").into());
         }
-        let socket = TcpStream::connect_timeout(&endpoint, timeout)?;
+        let socket = match proxy {
+            Some(proxy) => socks::connect(proxy, endpoint, start + timeout)?,
+            None => TcpStream::connect_timeout(&endpoint, timeout)?,
+        };
         observed.tcp = Some(start.elapsed());
         socket.set_nodelay(true)?;
         let handshake_start = Instant::now();

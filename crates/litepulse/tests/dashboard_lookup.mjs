@@ -118,3 +118,15 @@ test("a busy or restricted listener leaves lookup available for a retry", async 
     assert.equal(button["aria-disabled"], undefined);
   }
 });
+
+test("privacy summary distinguishes direct peers, proxy policy and unknown status", () => {
+  const { privacyView } = page;
+  assert.equal(privacyView()[0], "Unknown");
+  assert.equal(privacyView({mode: "__proto__"})[0], "Unknown");
+  assert.match(privacyView({mode: "private"})[1], /public IP/);
+  assert.match(privacyView({mode: "tor", proxyRequired: true})[0], /proxy required/);
+  const [, info] = privacyView({mode: "strict", proxyRequired: true, transactionRelay: false});
+  assert.match(info, /relay is off/);
+  assert.match(info, /three cover/);
+  assert.match(info, /Verify Tor separately/);
+});

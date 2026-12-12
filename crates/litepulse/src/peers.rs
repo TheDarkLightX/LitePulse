@@ -170,6 +170,9 @@ impl<E> fmt::Display for PoolError<E> {
             Self::NoServingPeers => f.write_str("no verified serving peers"),
             Self::Poisoned => f.write_str("peer pool state unavailable"),
             Self::InvalidRequest => f.write_str("unsupported ETH request"),
+            Self::InvalidSnap(SnapRefusal::StrictPrivacy) => {
+                f.write_str("strict privacy refuses uncovered state reads")
+            }
             Self::InvalidSnap(reason) => write!(f, "invalid SNAP wave: {reason:?}"),
             Self::Persistence(error) => error.fmt(f),
             Self::Deadline(attempts) => {
@@ -299,6 +302,7 @@ pub enum AttemptError<E> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapRefusal {
+    StrictPrivacy,
     Empty,
     UnsupportedRequest(u64),
     DuplicateId(u64),
@@ -795,6 +799,7 @@ pub struct PeerPool {
     // Only library callers that select the fixed dial-on-demand constructor
     // have a key here. Managed service sockets enter through admit_managed.
     secret: Option<SecretKey>,
+    cover_seed: Option<[u8; 32]>,
     peers: RwLock<Vec<Arc<Peer>>>,
     control: RwLock<Control>,
     bootstrapped: AtomicBool,
@@ -886,6 +891,7 @@ impl PeerPool {
             return Err(ConfigError::NoPeers);
         }
         Ok(Self {
+            cover_seed: None,
             secret: Some(load_key_with_guard(key_path, guard.as_deref())?),
             peers: RwLock::new(peers.into_iter().map(Arc::new).collect()),
             control: RwLock::default(),
@@ -904,6 +910,23 @@ impl PeerPool {
         discovery: bool,
         disk: Arc<disk::DiskGuard>,
     ) -> Result<(Self, managed_peers::Config), ConfigError> {
+        Self::managed_with_policy(
+            fixed,
+            datadir,
+            discovery,
+            disk,
+            crate::privacy::Policy::default(),
+        )
+    }
+
+    pub fn managed_with_policy(
+        fixed: Option<&Path>,
+        datadir: PathBuf,
+        discovery: bool,
+        disk: Arc<disk::DiskGuard>,
+        policy: crate::privacy::Policy,
+    ) -> Result<(Self, managed_peers::Config), ConfigError> {
+        let discovery = discovery && !policy.protected();
         let mut roster = Vec::new();
         if let Some(path) = fixed {
             let mut text = String::new();
@@ -933,10 +956,25 @@ impl PeerPool {
         disk.check()?;
         disk.owns(&key_path)?;
         disk.owns(&remembered)?;
-        let key = Arc::new(load_key_with_guard(&key_path, Some(&disk))?);
-        let dial_guard = std::env::var_os("LITEPULSE_DIAL_JOURNAL")
-            .map(DialGuard::open)
-            .transpose()?;
+        let (key, dial_guard) = if policy.protected() {
+            (Arc::new(generate_key()?), None)
+        } else {
+            (
+                Arc::new(load_key_with_guard(&key_path, Some(&disk))?),
+                std::env::var_os("LITEPULSE_DIAL_JOURNAL")
+                    .map(DialGuard::open)
+                    .transpose()?,
+            )
+        };
+        let cover_seed = if policy.strict() {
+            let mut seed = [0; 32];
+            OsRng
+                .try_fill_bytes(&mut seed)
+                .map_err(ConfigError::Random)?;
+            Some(seed)
+        } else {
+            None
+        };
         let default = managed_peers::DEFAULT_POLICY;
         let (order, adaptive) = match std::env::var("LITEPULSE_PEER_POLICY") {
             Err(std::env::VarError::NotPresent) => default,
@@ -954,6 +992,7 @@ impl PeerPool {
         Ok((
             Self {
                 secret: None,
+                cover_seed,
                 peers: RwLock::new(Vec::with_capacity(MAX_OUTBOUND)),
                 control: RwLock::default(),
                 bootstrapped: AtomicBool::new(false),
@@ -964,6 +1003,7 @@ impl PeerPool {
                 fixture_snap: None,
             },
             managed_peers::Config {
+                proxy: policy.proxy(),
                 fixed: roster,
                 key,
                 remembered,
@@ -974,6 +1014,10 @@ impl PeerPool {
                 dial_guard,
             },
         ))
+    }
+
+    pub(crate) fn cover_seed(&self) -> Option<&[u8; 32]> {
+        self.cover_seed.as_ref()
     }
 
     pub(crate) fn is_managed(&self) -> bool {
@@ -1508,6 +1552,10 @@ impl PeerPool {
         counts: &mut WaveCounts,
         verify: impl FnMut(&[Snap<'_>]) -> Result<T, E>,
     ) -> Result<T, PoolError<E>> {
+        // Contract, storage and code misses can disclose the account or its dependencies.
+        if self.cover_seed.is_some() && requester == Requester::Caller {
+            return Err(PoolError::InvalidSnap(SnapRefusal::StrictPrivacy));
+        }
         self.snap_from(requests, requester, deadline, counts, verify)
             .map(|(value, _)| value)
     }
@@ -1523,6 +1571,15 @@ impl PeerPool {
         counts: &mut WaveCounts,
         verify: impl FnMut(&[Snap<'_>]) -> Result<Verified<T>, E>,
     ) -> Result<Verified<T>, PoolError<E>> {
+        if self.cover_seed.is_some()
+            && requester == Requester::Caller
+            && (requests.len() != crate::privacy::ACCOUNT_BATCH
+                || !requests
+                    .iter()
+                    .all(|r| matches!(r, Snap::GetAccountRange { .. })))
+        {
+            return Err(PoolError::InvalidSnap(SnapRefusal::StrictPrivacy));
+        }
         let (value, peer) = self.snap_from(requests, requester, deadline, counts, verify)?;
         if let Some(book) = self.remembered.as_ref() {
             book.record(&peer.address).map_err(PoolError::Persistence)?;
@@ -2523,6 +2580,7 @@ pub(crate) fn loopback_pool<const N: usize>(claim: &HeadClaim, ports: [u16; N]) 
         })
     });
     PeerPool {
+        cover_seed: None,
         secret: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
         peers: RwLock::new(peers.into()),
         control: RwLock::new(Control {
@@ -2593,6 +2651,24 @@ mod tests {
     /// loop tries them in order: port 1, then port 2.
     fn two_peer_pool(claim: &HeadClaim) -> PeerPool {
         loopback_pool(claim, [1, 2])
+    }
+
+    #[test]
+    fn strict_refuses_uncovered_caller_before_dispatch() {
+        let (claim, _) = fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let mut pool = two_peer_pool(&claim);
+        pool.cover_seed = Some([7; 32]);
+        let result = pool.snap(
+            &[],
+            Requester::Caller,
+            Instant::now(),
+            &mut WaveCounts::default(),
+            |_| Ok::<(), ()>(()),
+        );
+        assert!(matches!(
+            result,
+            Err(PoolError::InvalidSnap(SnapRefusal::StrictPrivacy))
+        ));
     }
 
     #[test]

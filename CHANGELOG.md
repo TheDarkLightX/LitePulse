@@ -4,6 +4,10 @@
 
 ### Added for 0.3
 
+- Choose [execution privacy](crates/litepulse/README.md#execution-privacy)
+  at startup and see the policy on the dashboard. Tor and strict require
+  a local SOCKS5 proxy. Strict adds account cover reads and disables relay.
+
 - Look up an address or transaction hash on the local dashboard. Account
   balances and nonces share a verified block. Receipt results distinguish
   an unavailable outcome from a failed transaction.
