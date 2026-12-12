@@ -183,20 +183,14 @@ impl StateValue<'_> {
                     .value()
                     .as_ref()
                     .map_or(Word::default(), |account| account.balance);
-                let hex = hex::encode(value);
-                let significant = hex.trim_start_matches('0');
-                if significant.is_empty() {
-                    "0x0".to_owned()
-                } else {
-                    format!("0x{significant}")
-                }
+                format!("{:#x}", revm::primitives::U256::from_be_bytes(value))
             }
             Self::Nonce(account) => {
                 let nonce = account.value().as_ref().map_or(0, |account| account.nonce);
                 format!("0x{nonce:x}")
             }
-            Self::Storage(slot) => format!("0x{}", hex::encode(slot.value())),
-            Self::Code(code) => format!("0x{}", hex::encode(code.bytes())),
+            Self::Storage(slot) => revm::primitives::hex::encode_prefixed(slot.value()),
+            Self::Code(code) => revm::primitives::hex::encode_prefixed(code.bytes()),
         }
     }
 }
@@ -310,20 +304,19 @@ impl Reader {
         deadline: Instant,
         counts: &mut WaveCounts,
     ) -> Result<Arc<Verified<Word>>, Error> {
-        let (cached, account) = {
+        // A verified slot is self-contained. Only a miss needs the account,
+        // and only a peer request needs the secure address and slot keys.
+        let account = {
             let cache = self.cache.lock().map_err(|_| Error::CacheUnavailable)?;
-            (
-                cache.storage(root.digest(), address, slot),
-                cache.account(root.digest(), address),
-            )
+            if let Some(cached) = cache.storage(root.digest(), address, slot) {
+                drop(cache);
+                crate::request_trace::cache("storage", "hit");
+                return Ok(cached);
+            }
+            cache.account(root.digest(), address)
         };
-        crate::request_trace::cache("storage", if cached.is_some() { "hit" } else { "miss" });
-        if let Some(cached) = cached {
-            return Ok(cached);
-        }
+        crate::request_trace::cache("storage", "miss");
         crate::request_trace::cache("account", if account.is_some() { "hit" } else { "miss" });
-        let key = Keccak.hash(&slot);
-        let request = storage_request(root, address, &key);
         let value = if let Some(account) = account {
             if account
                 .value()
@@ -331,6 +324,8 @@ impl Reader {
             {
                 proof::storage(root, &account, &slot, None)?
             } else {
+                let key = Keccak.hash(&slot);
+                let request = storage_request(root, address, &key);
                 peers.snap(&[request], requester, deadline, counts, |replies| {
                     let [reply] = replies else {
                         return Err(ReplyError::Shape);
@@ -339,8 +334,13 @@ impl Reader {
                 })?
             }
         } else {
+            let key = Keccak.hash(&slot);
+            let account_key = Keccak.hash(&address);
             let (account, storage) = peers.snap(
-                &[account_request(root, address), request],
+                &[
+                    account_range(root, account_key),
+                    storage_range(root, account_key, &key),
+                ],
                 requester,
                 deadline,
                 counts,
@@ -500,7 +500,10 @@ pub(crate) fn checked_account(
 }
 
 pub(crate) fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> Snap<'static> {
-    let key = Keccak.hash(&address);
+    account_range(root, Keccak.hash(&address))
+}
+
+fn account_range(root: &TrustedRoot<Keccak>, key: Digest) -> Snap<'static> {
     Snap::GetAccountRange {
         id: 0,
         root: root.digest(),
@@ -511,10 +514,14 @@ pub(crate) fn account_request(root: &TrustedRoot<Keccak>, address: Address) -> S
 }
 
 fn storage_request<'a>(root: &TrustedRoot<Keccak>, address: Address, key: &'a Digest) -> Snap<'a> {
+    storage_range(root, Keccak.hash(&address), key)
+}
+
+fn storage_range<'a>(root: &TrustedRoot<Keccak>, account_key: Digest, key: &'a Digest) -> Snap<'a> {
     Snap::GetStorageRanges {
         id: 1,
         root: root.digest(),
-        accounts: vec![Keccak.hash(&address)],
+        accounts: vec![account_key],
         origin: key,
         limit: key,
         bytes: ONE_KEY,

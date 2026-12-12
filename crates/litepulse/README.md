@@ -294,11 +294,14 @@ The old `p2p/good-peers.txt` is also read as a list of hints with discovery on.
 ## JSON-RPC methods
 
 The public listener answers the methods below, and any other method gets
-`-32601`. The Engine listener answers them too, besides its `engine_` methods.
+`-32601`. The Engine listener also answers the standard `eth_`, `net_` and
+`web3_` methods alongside its `engine_` methods. The `litepulse_` extension
+is available only on the public JSON-RPC listener.
 
 | Methods | Answer |
 | --- | --- |
 | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` | Verified state at a block within `--state.window` of the head. |
+| `litepulse_getAccount` | [Account details at one verified block](#account-lookup) in the state window. |
 | `eth_call`, `eth_estimateGas` | Executed locally on verified state. |
 | `eth_sendRawTransaction` | Checked, then sent to peers (see [Transaction submission](#transaction-submission)). |
 | `eth_getBlockByNumber`, `eth_getBlockByHash` | Checked headers within `--headers.window`, with bodies within `--logs.window`. |
@@ -313,6 +316,39 @@ The public listener answers the methods below, and any other method gets
 open `eth` peer sessions; the Go service always answers `0x0`. `net_listening`
 is `false`, since the service only dials out; the Go service listens on its
 devp2p port and answers `true`.
+
+## Account lookup
+
+On the 0.3 development branch, paste a public address into the dashboard
+to check a balance and nonce together. The result includes the exact block
+number and hash, so you can tell which state the node checked. A developer
+can request that same snapshot directly.
+
+```sh
+curl -s http://127.0.0.1:8545/ -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"litepulse_getAccount","params":["0x0000000000000000000000000000000000000000","latest"]}'
+```
+
+Supply a 20-byte address and the same block selector you would pass to
+`eth_getBalance`. The service selects the block once and reads one verified
+account. It needs no extra fetch for code or storage. The response includes
+`address`, `blockHash`, `blockNumber`, `balance` in wei, `nonce`, `exists`,
+`codeHash` and `storageRoot`. Numbers are hexadecimal quantities. The two
+commitments are 32-byte hashes when the account exists.
+
+Proved absence returns `exists: false`, zero balance and nonce, and null
+commitments. An unavailable or rejected proof returns an error. The result
+does not contain the proof nodes. A recent head can change after the read.
+For a repeatable follow-up, pass the returned hash as
+`{"blockHash":"0x…","requireCanonical":true}` while the block remains in
+the local state window.
+
+For a transaction hash, the dashboard calls `eth_getTransactionReceipt`
+and reports the execution outcome and gas cost when available. A missing
+receipt leaves the outcome unknown. Inclusion alone does not imply finality.
+These lookups run only when you request them. The dashboard sends the input
+to the same listener that served the page. A peer may observe a request
+for missing data. Enter public addresses or transaction hashes only.
 
 ## Block reads
 
@@ -482,7 +518,8 @@ omitted until they can be reported.
 Open `/dashboard` or navigate to the wallet RPC URL in a browser. The
 overview shows verified readiness, blockers and the next step, head
 freshness, peers by kind, held history bounds and trace drops. The page
-uses the same-origin status endpoint. It can pause updates and offers a
+reads the same-origin status endpoint. A manual [lookup](#account-lookup)
+sends one JSON-RPC POST. The page can pause status updates and offers a
 raw-status link when JavaScript is blocked. Wallet setup, recent blocks
 and the detailed readiness checks are in separate disclosures. See
 [`dashboard.rs`](src/dashboard.rs) and the
@@ -650,7 +687,7 @@ SNAP exchanges and data volume. A build with Cargo feature
 `alloc-profile` includes JSON, dispatch and telemetry allocation counts.
 
 The dashboard is served at `/dashboard` and to HTML clients at `/`. It reads
-`/api/status` from the same listener. The
+`/api/status` and sends manual account and receipt queries to the same listener. The
 [wallet workload guide](../../bench/WORKLOAD.md) covers pinned comparisons.
 
 ## Loopback fault check

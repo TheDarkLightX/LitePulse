@@ -64,6 +64,12 @@ def recorded_pair():
 
 
 class TraceReaderTests(unittest.TestCase):
+    def test_only_the_known_litepulse_extension_can_be_named(self):
+        record = recorded_shape()
+        validate(record | {"method": "litepulse_getAccount"})
+        with self.assertRaises(ValueError):
+            validate(record | {"method": "litepulse_arbitrary"})
+
     def test_reads_record_and_checks_its_driver_id(self):
         with TemporaryDirectory() as directory:
             directory = Path(directory)

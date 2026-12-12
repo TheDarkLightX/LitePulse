@@ -1,7 +1,11 @@
 //! JSON-RPC request and response encoding for the HTTP service.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, fmt};
 
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Value, value::RawValue};
 
 use crate::request_trace::{self, Outcome, Pending, RequestTrace};
@@ -105,7 +109,7 @@ pub(crate) fn encode(
     body: &[u8],
     dispatch: impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
 ) -> serde_json::Result<Vec<u8>> {
-    encode_with_limits(trace, body, dispatch, BATCH_LIMIT, BATCH_RESPONSE_BYTES)
+    encode_with_limits::<BATCH_LIMIT>(trace, body, dispatch, BATCH_RESPONSE_BYTES)
 }
 
 struct Reply<'a> {
@@ -161,11 +165,49 @@ impl<'a> Reply<'a> {
     }
 }
 
-fn raw_fields(message: &RawValue) -> Option<HashMap<String, &RawValue>> {
+// Borrow unescaped text directly from the packet. Serde decodes escapes into owned text.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Default)]
+struct Fields<'a> {
+    jsonrpc: Option<&'a RawValue>,
+    method: Option<&'a RawValue>,
+    id: Option<&'a RawValue>,
+    params: Option<&'a RawValue>,
+}
+
+fn raw_fields(message: &RawValue) -> Option<Fields<'_>> {
     if !message.get().starts_with('{') {
         return None;
     }
-    serde_json::from_str(message.get()).ok()
+    struct Request;
+    impl<'de> Visitor<'de> for Request {
+        type Value = Fields<'de>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON-RPC request object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            // As with the old map, the final occurrence wins. Keep explicit nulls and
+            // preserve the exact bytes used by ID echo and request tracing.
+            let mut fields = Fields::default();
+            while let Some((Text(key), value)) = map.next_entry::<Text<'de>, &'de RawValue>()? {
+                match key.as_ref() {
+                    "jsonrpc" => fields.jsonrpc = Some(value),
+                    "method" => fields.method = Some(value),
+                    "id" => fields.id = Some(value),
+                    "params" => fields.params = Some(value),
+                    _ => {}
+                }
+            }
+            Ok(fields)
+        }
+    }
+    serde_json::Deserializer::from_str(message.get())
+        .deserialize_map(Request)
+        .ok()
 }
 
 fn valid_id(id: &RawValue) -> bool {
@@ -174,14 +216,13 @@ fn valid_id(id: &RawValue) -> bool {
         || matches!(id.get().as_bytes().first(), Some(b'"' | b'-' | b'0'..=b'9'))
 }
 
-fn request_method(fields: &HashMap<String, &RawValue>) -> Option<String> {
-    let version = fields
-        .get("jsonrpc")
-        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
-    let method = fields
-        .get("method")
-        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
-    method.filter(|method| !method.is_empty() && version.as_deref() == Some("2.0"))
+fn request_method<'a>(fields: &Fields<'a>) -> Option<Cow<'a, str>> {
+    let Text(version) = serde_json::from_str(fields.jsonrpc?.get()).ok()?;
+    if version != "2.0" {
+        return None;
+    }
+    let Text(method) = serde_json::from_str(fields.method?.get()).ok()?;
+    (!method.is_empty()).then_some(method)
 }
 
 fn handle<'a>(
@@ -192,7 +233,7 @@ fn handle<'a>(
     let Some(fields) = raw_fields(message) else {
         return Some(Reply::error(None, INVALID_REQUEST, "invalid request"));
     };
-    let id = fields.get("id").copied();
+    let id = fields.id;
     let Some(method) = request_method(&fields).filter(|_| id.is_none_or(valid_id)) else {
         return Some(Reply::error(
             id.filter(|id| valid_id(id)),
@@ -200,7 +241,7 @@ fn handle<'a>(
             "invalid request",
         ));
     };
-    let raw_params = fields.get("params");
+    let raw_params = fields.params;
     let params = raw_params
         .map(|raw| serde_json::from_str::<Value>(raw.get()))
         .transpose();
@@ -208,7 +249,7 @@ fn handle<'a>(
         trace.begin(
             id.map(RawValue::get),
             &method,
-            raw_params.map(|raw| raw.get()),
+            raw_params.map(RawValue::get),
         )
     });
     let perform = || match params {
@@ -235,56 +276,91 @@ fn handle<'a>(
     })
 }
 
-fn encode_with_limits(
+enum Batch<'a> {
+    Accepted(usize),
+    TooLarge(Option<&'a RawValue>),
+}
+
+struct CollectBatch<'buf, 'a>(&'buf mut [&'a RawValue]);
+
+impl<'de> Visitor<'de> for CollectBatch<'_, 'de> {
+    type Value = Batch<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON-RPC batch")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        fn request_id(message: &RawValue) -> Option<&RawValue> {
+            let fields = raw_fields(message)?;
+            let id = fields.id.filter(|id| valid_id(id))?;
+            request_method(&fields)?;
+            Some(id)
+        }
+
+        let mut count = 0;
+        while let Some(message) = seq.next_element::<&RawValue>()? {
+            let Some(slot) = self.0.get_mut(count) else {
+                // Validate the rest even after finding an ID. A malformed tail takes
+                // precedence over the batch limit, and neither may dispatch a prefix.
+                let mut id = self.0.iter().copied().chain([message]).find_map(request_id);
+                while let Some(extra) = seq.next_element::<&RawValue>()? {
+                    id = id.or_else(|| request_id(extra));
+                }
+                return Ok(Batch::TooLarge(id));
+            };
+            *slot = message;
+            count += 1;
+        }
+        Ok(Batch::Accepted(count))
+    }
+}
+
+fn encode_with_limits<const ITEM_LIMIT: usize>(
     trace: Option<&RequestTrace>,
     body: &[u8],
     mut dispatch: impl FnMut(&str, Option<&Value>) -> Result<Value, RpcError>,
-    item_limit: usize,
     response_limit: usize,
 ) -> serde_json::Result<Vec<u8>> {
     let mut output = Vec::new();
     // The incumbent reads the first JSON value. EOF before a value gives no reply.
-    let message = match serde_json::Deserializer::from_slice(body)
-        .into_iter::<&RawValue>()
-        .next()
-    {
-        Some(Ok(message)) => message,
-        None => return Ok(output),
-        Some(Err(_)) => {
-            output.extend_from_slice(PARSE_ERROR_RESPONSE);
-            return Ok(output);
-        }
-    };
-    if !message.get().starts_with('[') {
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let first = body
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(&b'[') {
+        let message = match json.into_iter::<&RawValue>().next() {
+            Some(Ok(message)) => message,
+            None => return Ok(output),
+            Some(Err(_)) => return Ok(PARSE_ERROR_RESPONSE.to_vec()),
+        };
         if let Some(reply) = handle(message, trace, &mut dispatch) {
             reply.write(&mut output)?;
         }
         return Ok(output);
     }
 
-    let messages: Vec<&RawValue> = serde_json::from_str(message.get())?;
-    if messages.is_empty() {
-        Reply::error(None, INVALID_REQUEST, "empty batch").write(&mut output)?;
-        return Ok(output);
-    }
-    if messages.len() > item_limit {
-        let id = messages.iter().find_map(|message| {
-            let fields = raw_fields(message)?;
-            let id = fields.get("id").copied().filter(|id| valid_id(id))?;
-            request_method(&fields)?;
-            Some(id)
-        });
-        output.push(b'[');
-        Reply::error(id, INVALID_REQUEST, "batch too large").write(&mut output)?;
-        output.push(b']');
-        return Ok(output);
-    }
+    let mut items = [RawValue::NULL; ITEM_LIMIT];
+    let messages = match json.deserialize_seq(CollectBatch(&mut items)) {
+        Err(_) => return Ok(PARSE_ERROR_RESPONSE.to_vec()),
+        Ok(Batch::Accepted(0)) => {
+            Reply::error(None, INVALID_REQUEST, "empty batch").write(&mut output)?;
+            return Ok(output);
+        }
+        Ok(Batch::TooLarge(id)) => {
+            output.push(b'[');
+            Reply::error(id, INVALID_REQUEST, "batch too large").write(&mut output)?;
+            output.push(b']');
+            return Ok(output);
+        }
+        Ok(Batch::Accepted(count)) => &items[..count],
+    };
 
     let mut result_bytes = 0usize;
-    for message in messages {
+    for &message in messages {
         let reply = if result_bytes > response_limit {
             raw_fields(message)
-                .and_then(|fields| fields.get("id").copied())
+                .and_then(|fields| fields.id)
                 .filter(|id| valid_id(id))
                 .map(|id| Reply::error(Some(id), RESPONSE_TOO_LARGE, "response too large"))
         } else {
@@ -317,6 +393,44 @@ mod tests {
 
     fn reply(input: &[u8]) -> Value {
         serde_json::from_slice(&encode(None, input, dispatch).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn escaped_and_duplicate_fields_keep_the_last_raw_value() {
+        let input = br#"{
+            "jsonrpc":null, "\u006asonrpc":"2\u002e0",
+            "method":[], "meth\u006fd":"e\u0063ho",
+            "id":[1], "\u0069d":"\u0030",
+            "params":{}, "\u0070arams":[ 7 , "text" ],
+            "ignored":1e999
+        }"#;
+        let fields = raw_fields(serde_json::from_slice(input).unwrap()).unwrap();
+        assert_eq!(fields.params.unwrap().get(), r#"[ 7 , "text" ]"#);
+        let output = encode(None, input, dispatch).unwrap();
+        assert_eq!(
+            output,
+            br#"{"jsonrpc":"2.0","id":"\u0030","result":[7,"text"]}"#
+        );
+
+        let invalid = reply(br#"{"jsonrpc":"2.0","id":1,"method":"echo","method":null}"#);
+        assert_eq!(invalid["id"], 1);
+        assert_eq!(invalid["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn plain_requests_borrow_method_and_distinguish_null_params() {
+        let input = br#"{"jsonrpc":"2.0","method":"read","id":null,"params":null}"#;
+        let fields = raw_fields(serde_json::from_slice(input).unwrap()).unwrap();
+        assert!(matches!(
+            request_method(&fields),
+            Some(Cow::Borrowed("read"))
+        ));
+        let output = encode(None, input, |_, params| {
+            assert_eq!(params, Some(&Value::Null));
+            Ok(Value::Null)
+        })
+        .unwrap();
+        assert_eq!(output, br#"{"jsonrpc":"2.0","id":null,"result":null}"#);
     }
 
     #[test]
@@ -433,14 +547,13 @@ mod tests {
     fn refuses_an_over_limit_batch_before_dispatch() {
         let packet = br#"[{"jsonrpc":"1.0","id":9,"method":"echo","params":[]},{"jsonrpc":"2.0","id":10,"method":"echo","params":[]}]"#;
         let mut calls = 0;
-        let output = encode_with_limits(
+        let output = encode_with_limits::<1>(
             None,
             packet,
             |method, params| {
                 calls += 1;
                 dispatch(method, params)
             },
-            1,
             BATCH_RESPONSE_BYTES,
         )
         .unwrap();
@@ -452,6 +565,54 @@ mod tests {
     }
 
     #[test]
+    fn validates_the_complete_batch_and_preserves_a_late_id() {
+        let prefix = [r#"{"jsonrpc":"2.0","method":"echo"}"#; BATCH_LIMIT].join(",");
+        let mut calls = 0;
+        let exact = format!(" \r\n\t[{prefix}] extra");
+        let output = encode(None, exact.as_bytes(), |_, _| {
+            calls += 1;
+            Ok(Value::Null)
+        })
+        .unwrap();
+        assert!(output.is_empty());
+        assert_eq!(calls, BATCH_LIMIT);
+
+        let late = r#"{"jsonrpc":"2.0","method":"echo","id":18446744073709551617}"#;
+        let packet = format!("[{prefix},null,{late},0]");
+        let output = encode(None, packet.as_bytes(), |_, _| panic!("dispatched")).unwrap();
+        assert_eq!(
+            output,
+            br#"[{"jsonrpc":"2.0","id":18446744073709551617,"error":{"code":-32600,"message":"batch too large"}}]"#
+        );
+
+        let malformed = format!("[{prefix},null,{late},]");
+        let output = encode(None, malformed.as_bytes(), |_, _| panic!("dispatched")).unwrap();
+        assert_eq!(output, PARSE_ERROR_RESPONSE);
+    }
+
+    #[cfg(feature = "alloc-profile")]
+    #[test]
+    fn envelope_allocations_do_not_grow_with_flat_batch_length() {
+        let notification = r#"{"jsonrpc":"2.0","method":"read"}"#;
+        let measure = |n| {
+            let packet = format!("[{}]", vec![notification; n].join(","));
+            allocation_counter::measure(|| {
+                let output = encode(None, packet.as_bytes(), |_, _| Ok(Value::Null)).unwrap();
+                assert_eq!(output.is_empty(), n <= BATCH_LIMIT);
+            })
+        };
+        let exact = measure(BATCH_LIMIT);
+        let over = measure(BATCH_LIMIT + 1);
+        let large = measure(4096);
+        eprintln!(
+            "100 flat notifications: {} allocations. Oversize batches (101 vs 4096): {} vs {} bytes",
+            exact.count_total, over.bytes_total, large.bytes_total
+        );
+        assert_eq!(exact.count_total, 0);
+        assert_eq!(over.bytes_total, large.bytes_total);
+    }
+
+    #[test]
     fn stops_dispatching_after_the_batch_result_budget_is_exceeded() {
         let packet = br#"[
             {"jsonrpc":"2.0","id":1,"method":"echo","params":[12]},
@@ -460,14 +621,13 @@ mod tests {
             {"jsonrpc":"2.0","id":3,"method":"echo","params":[56]}
         ]"#;
         let mut calls = 0;
-        let output = encode_with_limits(
+        let output = encode_with_limits::<BATCH_LIMIT>(
             None,
             packet,
             |method, params| {
                 calls += 1;
                 dispatch(method, params)
             },
-            BATCH_LIMIT,
             b"[12]".len(),
         )
         .unwrap();

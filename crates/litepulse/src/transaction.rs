@@ -357,7 +357,7 @@ impl<'a> Transaction<'a> {
                     })
                 })
                 .collect::<Vec<_>>();
-            fields.insert("accessList".into(), json!(access));
+            fields.insert("accessList".into(), Value::Array(access));
             fields.insert(
                 "yParity".into(),
                 json!(if self.parity { "0x1" } else { "0x0" }),
@@ -420,7 +420,7 @@ fn read_access_list(item: Item<'_>) -> Result<Vec<Access>, TxError> {
 }
 
 fn data_hex(bytes: impl AsRef<[u8]>) -> String {
-    format!("0x{}", hex::encode(bytes))
+    revm::primitives::hex::encode_prefixed(bytes)
 }
 
 #[cfg(test)]

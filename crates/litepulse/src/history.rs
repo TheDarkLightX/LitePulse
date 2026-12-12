@@ -218,12 +218,12 @@ pub fn header_json(header: &Header) -> Result<Value, Error> {
     Ok(Value::Object(HeaderFields::decode(header)?.json_fields()))
 }
 
-fn quantity(value: impl fmt::LowerHex) -> Value {
+pub(crate) fn quantity(value: impl fmt::LowerHex) -> Value {
     Value::String(format!("0x{value:x}"))
 }
 
 pub(crate) fn data(bytes: impl AsRef<[u8]>) -> Value {
-    Value::String(format!("0x{}", hex::encode(bytes)))
+    Value::String(revm::primitives::hex::encode_prefixed(bytes))
 }
 
 fn uint256(item: Item<'_>) -> Result<U256, rlp::Error> {
