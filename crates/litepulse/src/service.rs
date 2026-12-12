@@ -1591,13 +1591,21 @@ mod tests {
     }
 
     #[test]
-    fn installer_installs_this_version_and_the_compose_stack_lighthouse() {
+    fn installer_pins_the_published_release_and_the_compose_stack_lighthouse() {
         let installer = include_str!("../../../deploy/install.sh");
         let compose = include_str!("../../../deploy/docker-compose.yml");
-        let version = env!("CARGO_PKG_VERSION");
-        assert!(installer.contains(&format!(
-            "LITEPULSE_VERSION=${{LITEPULSE_VERSION:-v{version}}}\n"
-        )));
+        // Keep the public download on 0.2.0 while staging 0.2.1.
+        // Remove this exception in the installer promotion change.
+        let published = match env!("CARGO_PKG_VERSION") {
+            "0.2.1" => "0.2.0",
+            version => version,
+        };
+        let mut pins = installer
+            .lines()
+            .filter(|s| s.starts_with("LITEPULSE_VERSION="));
+        let pin = format!("LITEPULSE_VERSION=${{LITEPULSE_VERSION:-v{published}}}");
+        assert_eq!(pins.next(), Some(pin.as_str()));
+        assert_eq!(pins.next(), None);
         let lighthouse = installer
             .split("\nLIGHTHOUSE_VERSION=")
             .nth(1)

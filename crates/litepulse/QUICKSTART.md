@@ -1,6 +1,6 @@
 # Run LitePulse
 
-LitePulse 0.2.0 needs a trusted PulseChain Beacon REST endpoint for verified
+LitePulse needs a trusted PulseChain Beacon REST endpoint for verified
 state reads. It discovers execution peers and checks their proofs against
 headers anchored to that Beacon node.
 
@@ -39,7 +39,9 @@ The installer's own options:
   download. Under `curl ... | sh`, pass options after `sh -s --`.
 
 `LITEPULSE_VERSION` selects the release to download and defaults to
-`v0.2.0`. The wrapper accepts
+`v0.2.0`. To test this checkout’s 0.2.1 build before publication, pass
+`--archive FILE` with the local archive and its adjacent checksum.
+The wrapper accepts
 `--network`, `--listen`, `--engine-port`, `--beacon-port` and `--p2p-port`.
 The LitePulse release archive contains one executable named `litepulse`.
 The consensus portable archive contains `lighthouse` at its top level.

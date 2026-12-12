@@ -29,7 +29,8 @@ Two things live in this repository:
 1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with updated
    dependencies, additional tests, and an optional tracing and fixed-peer measurement profile. To run it, see
    [The Go service](#the-go-service-pulsechain-lite-rpc) below.
-2. **LitePulse 0.2.0 is the Rust service in `crates/`.** See the [changelog](CHANGELOG.md#020).
+2. **LitePulse is the Rust service in `crates/`.** This checkout builds [0.2.1](CHANGELOG.md#021).
+   The Linux installer still defaults to [0.2.0](CHANGELOG.md#020).
    In a comparison on 4 December 2026, an earlier Rust build answered 10 of 23 request types faster
    than the Go service, up to 12×, with identical comparable answers. See [Speed](#speed).
    The Rust service follows the head named by the consensus client, finds and checks its own peers, and answers
