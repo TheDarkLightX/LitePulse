@@ -15,9 +15,9 @@
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?setup">
 <script src="theme.js"></script>
-<script src="main.js" defer></script>
+<script src="main.js?setup" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -29,7 +29,11 @@
       <img src="favicon.svg" width="26" height="26" alt="">
       <span>LitePulse</span>
     </a>
-    <ul>
+    <button type="button" class="menu" aria-expanded="false" aria-controls="nav-links" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      Menu
+    </button>
+    <ul id="nav-links">
       <li><a href="#efficiency">Efficiency</a></li>
       <li><a href="#how">How it works</a></li>
       <li><a href="#speed">Speed</a></li>
@@ -43,6 +47,15 @@
     </button>
   </nav>
 </header>
+
+<template id="copy-content">
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+    <g><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></g>
+    <path class="check" d="m4 12 5 5L20 6"/>
+  </svg>
+  <span>Copy</span>
+</template>
+<div id="copy-status" role="status"></div>
 
 <main id="main">
 
@@ -78,15 +91,24 @@
     <div class="install">
       <div class="install-head">
         <span class="label">Linux with systemd · installs LitePulse and lighthouse-pulse</span>
-        <button class="copy" type="button" data-copy="install-cmd">Copy</button>
+        <button class="copy" type="button" data-copy="install-cmd" aria-label="Copy install command" hidden></button>
       </div>
       <pre><code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
     </div>
 
     <p class="actions">
-      <a class="button primary" href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">Read the quick start</a>
-      <a class="button" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">Download v0.2.0</a>
-      <a class="button" href="https://github.com/TheDarkLightX/LitePulse">Source</a>
+      <a class="button primary" href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></svg>
+        Read the quick start
+      </a>
+      <a class="button" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+        Download v0.2.0
+      </a>
+      <a class="button" href="https://github.com/TheDarkLightX/LitePulse">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>
+        Source
+      </a>
     </p>
     <p class="fine">Static binaries for Linux x86-64 and arm64, with published checksums. Experimental and not
       independently security-audited.</p>
@@ -336,7 +358,10 @@
             user services. To see the plan without installing, end the command with <code>sh -s -- --dry-run</code>
             instead of <code>sh</code>.</p>
           <div class="install small">
-            <button class="copy" type="button" data-copy="install-cmd-2">Copy</button>
+            <div class="install-head">
+              <span class="label">Linux with systemd</span>
+              <button class="copy" type="button" data-copy="install-cmd-2" aria-label="Copy install command" hidden></button>
+            </div>
             <pre><code id="install-cmd-2">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
           </div>
         </li>
@@ -355,9 +380,18 @@
         <li>
           <h3>Point your wallet at it</h3>
           <dl class="kv">
-            <dt>RPC URL</dt><dd><code>http://127.0.0.1:8545</code></dd>
-            <dt>Chain ID</dt><dd><code>369</code></dd>
-            <dt>Currency</dt><dd><code>PLS</code></dd>
+            <dt>RPC URL</dt>
+            <dd><code id="rpc-url">http://127.0.0.1:8545</code>
+              <button class="copy" type="button" data-copy="rpc-url" aria-label="Copy RPC URL" hidden></button>
+            </dd>
+            <dt>Chain ID</dt>
+            <dd><code id="chain-id">369</code>
+              <button class="copy" type="button" data-copy="chain-id" aria-label="Copy chain ID" hidden></button>
+            </dd>
+            <dt>Currency</dt>
+            <dd><code id="currency">PLS</code>
+              <button class="copy" type="button" data-copy="currency" aria-label="Copy currency symbol" hidden></button>
+            </dd>
           </dl>
           <p>Testnet v4 (chain ID <code>943</code>) is experimental: install by ending the
             command with <code>sh -s -- --network pulsechain-testnet-v4</code> instead of <code>sh</code>; it may need a list of known peers, as the service reference explains. Prefer Docker, or building from
@@ -424,14 +458,14 @@
         <div class="install">
           <div class="install-head">
             <span class="label">PulseChain · PLS and PRC-20 tokens</span>
-            <button class="copy" type="button" data-copy="donate-pls">Copy</button>
+            <button class="copy" type="button" data-copy="donate-pls" aria-label="Copy PulseChain donation address" hidden></button>
           </div>
           <pre><code id="donate-pls">0x1D1c4d491C89BE54cFC60E53ed3d266b0152c2a8</code></pre>
         </div>
         <div class="install">
           <div class="install-head">
             <span class="label">Ethereum · ETH</span>
-            <button class="copy" type="button" data-copy="donate-eth">Copy</button>
+            <button class="copy" type="button" data-copy="donate-eth" aria-label="Copy Ethereum donation address" hidden></button>
           </div>
           <pre><code id="donate-eth">0xe55Ab4133f24A9f36C829055E2E03e3b641AC781</code></pre>
         </div>

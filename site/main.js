@@ -21,23 +21,64 @@ if (intro && player?.showModal) {
   });
 }
 
-// Copy buttons: each button names the id of the element whose text it copies.
+// The same section links serve the desktop navigation and the mobile menu.
+const menu = document.querySelector(".menu");
+if (menu) {
+  const nav = menu.closest("nav");
+  const closeMenu = () => menu.setAttribute("aria-expanded", "false");
+  menu.hidden = false;
+  menu.addEventListener("click", () => {
+    menu.setAttribute("aria-expanded", menu.getAttribute("aria-expanded") !== "true");
+  });
+  document.addEventListener("click", (event) => {
+    if (!menu.contains(event.target)) closeMenu();
+  });
+  nav.addEventListener("focusout", (event) => {
+    if (!nav.contains(event.relatedTarget)) closeMenu();
+  });
+  nav.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+      closeMenu();
+      menu.focus();
+    }
+  });
+  matchMedia("(max-width: 820px)").addEventListener("change", closeMenu);
+}
+
+// Each button copies only the visible value named by data-copy.
+const copyContent = document.getElementById("copy-content");
+const copyStatus = document.getElementById("copy-status");
+let statusTimer;
+function resetCopy() {
+  clearTimeout(statusTimer);
+  copyStatus.textContent = "";
+  const previous = document.querySelector(".copy.done");
+  if (previous) {
+    previous.classList.remove("done");
+    previous.querySelector("span").textContent = "Copy";
+  }
+}
 document.querySelectorAll("button[data-copy]").forEach((button) => {
+  const source = document.getElementById(button.dataset.copy);
+  if (!source || !copyContent) return;
+  button.append(copyContent.content.cloneNode(true));
+  button.hidden = false;
   button.addEventListener("click", async () => {
-    const source = document.getElementById(button.dataset.copy);
-    if (!source || !navigator.clipboard) return;
     try {
       await navigator.clipboard.writeText(source.textContent.trim());
-      button.textContent = "Copied";
+      resetCopy();
+      button.querySelector("span").textContent = "Copied";
       button.classList.add("done");
+      copyStatus.classList.remove("manual");
+      copyStatus.textContent = "Copied " + button.getAttribute("aria-label").replace(/^Copy /, "") + ".";
+      statusTimer = setTimeout(resetCopy, 1800);
     } catch {
-      button.textContent = "Select and copy";
+      resetCopy();
+      window.getSelection().selectAllChildren(source);
+      copyStatus.classList.add("manual");
+      copyStatus.textContent = "Text selected. Use your device’s Copy command.";
+      statusTimer = setTimeout(resetCopy, 4000);
     }
-    // Reset after a short pause so the button can be used again; a presentation choice, not a limit.
-    setTimeout(() => {
-      button.textContent = "Copy";
-      button.classList.remove("done");
-    }, 1600);
   });
 });
 
