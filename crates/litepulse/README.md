@@ -3,7 +3,7 @@
 LitePulse is a PulseChain light JSON-RPC client. Give it a trusted Beacon
 REST endpoint and a writable working directory. It discovers execution peers
 and verifies state before serving a wallet. See the repository
-[changelog](../../CHANGELOG.md#020) for 0.2.0 release notes.
+[changelog](../../CHANGELOG.md#021) for the 0.2.1 dependency updates.
 
 ```sh
 cargo build --locked --release -p litepulse

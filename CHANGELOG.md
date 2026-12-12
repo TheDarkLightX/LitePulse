@@ -2,12 +2,17 @@
 
 ## Unreleased
 
-### Security
+## [0.2.1]
 
-- Update `ecdsa` to 0.17.1 and `serde` to 1.0.230. Their publishers
-  yanked the versions 0.2.0 locked (0.17.0 and 1.0.229). The `ecdsa`
-  release fixes P-521 prehash conversion; LitePulse uses secp256k1.
-  [ecdsa changelog](https://github.com/RustCrypto/signatures/blob/master/ecdsa/CHANGELOG.md).
+### Dependency updates
+
+- Replace the yanked versions of `ecdsa` (0.17.0 → 0.17.1) and `serde`
+  (1.0.229 → 1.0.230), including `serde_core` and `serde_derive`.
+  These are the only external package changes since 0.2.0.
+  [Dependency update](https://github.com/TheDarkLightX/LitePulse/pull/44).
+- The [ecdsa fix](https://github.com/RustCrypto/signatures/blob/master/ecdsa/CHANGELOG.md)
+  concerns P-521 prehash conversion. LitePulse uses secp256k1. The
+  withdrawals alone do not establish a vulnerability in LitePulse 0.2.0.
 
 ## [0.2.0]
 
