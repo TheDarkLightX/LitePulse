@@ -3,6 +3,15 @@ const intro = document.querySelector(".intro-film");
 const player = document.querySelector(".film-player");
 if (intro && player?.showModal) {
   const video = player.querySelector("video");
+  const caption = player.querySelector(".film-caption");
+  const track = video.textTracks[0];
+  if (track && caption) {
+    track.mode = "hidden";
+    track.addEventListener("cuechange", () => {
+      const cue = track.activeCues?.[0];
+      if (cue) caption.textContent = cue.text;
+    });
+  }
   intro.setAttribute("aria-haspopup", "dialog");
   intro.addEventListener("click", (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -11,6 +20,12 @@ if (intro && player?.showModal) {
     if (!video.src) video.src = intro.href;
     video.play().catch(() => { /* Native controls remain available. */ });
   });
+  const start = player.querySelector("a");
+  if (start) {
+    video.addEventListener("ended", () => { start.hidden = false; });
+    video.addEventListener("play", () => { start.hidden = true; });
+    start.addEventListener("click", () => player.close());
+  }
   player.querySelector("button").addEventListener("click", () => player.close());
   player.addEventListener("click", (event) => {
     if (event.target === player) player.close();

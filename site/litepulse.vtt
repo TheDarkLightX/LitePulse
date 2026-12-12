@@ -1,0 +1,22 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+LitePulse runs your own PulseChain RPC without a full node or a hosted RPC provider.
+
+00:00:05.000 --> 00:00:09.125
+Your wallet asks LitePulse for your balance with eth_getBalance.
+
+00:00:09.125 --> 00:00:14.250
+LitePulse requests one account. PulseChain peers send the account data and a proof.
+
+00:00:14.250 --> 00:00:19.500
+LitePulse checks the proof against the state root from your own consensus client.
+
+00:00:19.500 --> 00:00:24.500
+Your wallet gets the balance only if the proof matches.
+
+00:00:24.500 --> 00:00:32.000
+In one test with 75+ requests, LitePulse peaked at 58 MB and DevJuyoung’s Go client at 216 MB. Both used about 1 GB more for consensus.
+
+00:00:32.000 --> 00:00:37.000
+Run LitePulse on Linux. The software is experimental and hasn’t had an independent security audit.

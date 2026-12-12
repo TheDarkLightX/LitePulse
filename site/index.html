@@ -5,19 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>LitePulse: the most efficient PulseChain RPC you can run yourself</title>
-<meta name="description" content="LitePulse is a verified PulseChain RPC that runs in under 90 MB of memory with about 140 MB of data on disk. It checks every answer against your own consensus client. No full node, no RPC provider. Apache-2.0.">
-<meta property="og:title" content="LitePulse: the most efficient PulseChain RPC you can run yourself">
-<meta property="og:description" content="Under 90 MB of memory, about 140 MB of data on disk, every answer checked against your own consensus client. No full node, no RPC provider.">
+<title>LitePulse: Run your own PulseChain RPC</title>
+<meta name="description" content="Run a lightweight PulseChain RPC on Linux. LitePulse checks account proofs against your local consensus client before your wallet gets a balance.">
+<meta property="og:title" content="LitePulse: Run your own PulseChain RPC">
+<meta property="og:description" content="Run a lightweight PulseChain RPC on Linux. LitePulse checks account proofs against your local consensus client before your wallet gets a balance.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://thedarklightx.github.io/LitePulse/icon-512.png">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="style.css?setup">
+<link rel="stylesheet" href="style.css?film37">
 <script src="theme.js"></script>
-<script src="main.js?setup" defer></script>
+<script src="main.js?film37" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -63,43 +63,41 @@
   <div class="wrap">
     <div class="hero-intro">
       <div>
-        <p class="eyebrow">Light JSON-RPC · PulseChain · v0.2.0 · Apache-2.0</p>
-        <h1>The most efficient PulseChain RPC <span class="accent">you can run yourself.</span></h1>
-        <p class="lede">Under 90 MB of memory, about 140 MB of data on disk, ready in minutes. LitePulse serves your wallet, dapps and
-          scripts from ordinary PulseChain peers and checks every answer against your own consensus client. No full node.
-          No RPC provider.</p>
+        <p class="eyebrow">LitePulse v0.2.0 · Open source</p>
+        <h1>Run your own <span class="accent">PulseChain RPC.</span></h1>
+        <p class="lede">When your wallet asks for a balance, LitePulse gets a proof from PulseChain peers and checks it against your local consensus client. You can run it on Linux without a full node or hosted RPC provider.</p>
       </div>
-      <a class="intro-film" href="litepulse.mp4" aria-label="Watch intro to LitePulse, 9 seconds">
+      <a class="intro-film" href="litepulse.mp4?film37" aria-label="Watch how LitePulse works, 37 seconds">
         <img src="litepulse-poster.webp" width="1280" height="720" alt="" fetchpriority="high">
         <span class="film-play">
           <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
             <circle cx="24" cy="24" r="24" fill="currentColor"/>
             <path d="M20 15 34 24 20 33Z" fill="#111"/>
           </svg>
-          <span>Watch intro <span class="film-time">0:09</span></span>
+          <span>How it works <span class="film-time">0:37</span></span>
         </span>
       </a>
     </div>
     <dialog class="film-player" aria-label="LitePulse introduction">
-      <button type="button" autofocus>Close <span aria-hidden="true">×</span></button>
-      <video controls playsinline preload="none" width="1280" height="720" aria-label="LitePulse" aria-describedby="film-text"></video>
-      <p id="film-text" hidden>Electronic music plays. The LitePulse logo appears. Your own PulseChain RPC.
-        No full node. No hosted provider. A wallet opens. Your wallet asks for a balance with eth_getBalance.
-        LitePulse answers on your computer.</p>
+      <div class="film-head">
+        <span>LitePulse</span>
+        <a href="#start" hidden>Get started →</a>
+        <button type="button" autofocus>Close <span aria-hidden="true">×</span></button>
+      </div>
+      <video controls playsinline poster="litepulse-poster.webp" preload="none" width="1280" height="720" aria-label="How LitePulse works" aria-describedby="film-text">
+        <track kind="metadata" src="litepulse.vtt" label="On-screen text" srclang="en" default>
+      </video>
+      <p class="film-caption" aria-hidden="true"></p>
+      <p id="film-text" hidden>Music accompanies a wallet asking for a balance. PulseChain peers send account data and a proof.
+        LitePulse checks that proof against the state root from the local consensus client before returning the balance.
+        In one test of at least 75 requests, LitePulse used 58 MB of peak RPC memory and DevJuyoung’s Go client used 216 MB.
+        Each required about 1 GB more for consensus. LitePulse runs on Linux and is experimental, without an independent security audit.</p>
     </dialog>
 
-    <div class="install">
-      <div class="install-head">
-        <span class="label">Linux with systemd · installs LitePulse and lighthouse-pulse</span>
-        <button class="copy" type="button" data-copy="install-cmd" aria-label="Copy install command" hidden></button>
-      </div>
-      <pre><code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
-    </div>
-
     <p class="actions">
-      <a class="button primary" href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">
+      <a class="button primary" href="#start">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></svg>
-        Read the quick start
+        Get started
       </a>
       <a class="button" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
@@ -110,33 +108,28 @@
         Source
       </a>
     </p>
-    <p class="fine">Static binaries for Linux x86-64 and arm64, with published checksums. Experimental and not
-      independently security-audited.</p>
+    <p class="fine">Linux x86-64 and arm64 · Apache-2.0 · Experimental software with no independent security audit.</p>
 
     <ul class="facts" aria-label="Measured results">
       <li>
-        <span class="k">Memory</span>
-        <span class="num">87 MB</span>
-        <span class="what">peak for LitePulse in three runs, 2.5× less than the current Go light client on the same
-          machine. Its consensus client, lighthouse-pulse, uses about 1 GB more (<a href="#efficiency">details</a>)</span>
+        <span class="k">RPC memory</span>
+        <span class="num">58–87 MB</span>
+        <span class="what">Peak across three <a href="#efficiency">LitePulse runs</a>.</span>
       </li>
       <li>
-        <span class="k">Disk</span>
-        <span class="num">140 MB</span>
-        <span class="what">of data at most, nearly all of it lighthouse-pulse's, where a go-pulse full node asks for
-          1 TB. About 370 MB installed, both programs included (<a href="#efficiency">details</a>)</span>
+        <span class="k">Consensus</span>
+        <span class="num">~1 GB</span>
+        <span class="what">Additional memory for lighthouse-pulse.</span>
       </li>
       <li>
-        <span class="k">Ready</span>
+        <span class="k">Installed size</span>
+        <span class="num">~370 MB</span>
+        <span class="what">Both programs and their data in <a href="#efficiency">these tests</a>.</span>
+      </li>
+      <li>
+        <span class="k">First answer</span>
         <span class="num">4 min</span>
-        <span class="what">from the install command to the first verified answer, median of five runs (213 s to
-          1,105 s) (<a href="#start">details</a>)</span>
-      </li>
-      <li>
-        <span class="k">Speed</span>
-        <span class="num">12×</span>
-        <span class="what">faster than the Go version it was forked from on a cold <code>eth_feeHistory</code>, the
-          largest of 10 faster request types out of 23, on an earlier build (<a href="#speed">details</a>)</span>
+        <span class="what">Median time to a verified read in <a href="#start">five installs</a>.</span>
       </li>
     </ul>
   </div>
@@ -146,35 +139,30 @@
   <div class="wrap split">
     <div class="side">
       <p class="eyebrow">01 · Efficiency</p>
-      <h2>A fraction of a full node.</h2>
+      <h2>What fits on your machine?</h2>
     </div>
     <div class="body">
-      <p class="lead"><strong>LitePulse keeps almost nothing on disk and peaked at 58–87 MB of memory in three runs, at
-        least 2.5× less than DevJuyoung's current Go light client (216 MB) on the same machine and workload.</strong> A go-pulse full node asks for at least
-        8 GB of memory and 1 TB of disk. Our search found no lighter self-hosted PulseChain RPC.</p>
+      <p class="lead">In a <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48721135787">side-by-side test</a> of 75 or more requests, <strong>LitePulse peaked at 58 MB of memory and DevJuyoung’s Go light client at 216 MB.</strong> Both used about 1 GB more for the consensus client.</p>
       <div class="table-wrap">
         <table class="compare">
           <thead>
             <tr><th scope="col"></th><th scope="col">LitePulse</th><th scope="col">Go light client</th><th scope="col">go-pulse full node</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Memory, peak</th><td>58–87 MB</td><td>216 MB</td><td>8 GB minimum</td></tr>
-            <tr><th scope="row">Disk</th><td>20 KB</td><td>76 MB</td><td>1 TB minimum</td></tr>
-            <tr><th scope="row">Program</th><td>4.9 MB</td><td>60.7 MB</td><td></td></tr>
+            <tr><th scope="row">Memory, peak</th><td data-client="LitePulse">58–87 MB</td><td data-client="Go light client">216 MB</td><td data-client="go-pulse full node">8 GB minimum</td></tr>
+            <tr><th scope="row">Disk</th><td data-client="LitePulse">20 KB</td><td data-client="Go light client">76 MB</td><td data-client="go-pulse full node">1 TB minimum</td></tr>
+            <tr><th scope="row">Program</th><td data-client="LitePulse">4.9 MB</td><td data-client="Go light client">60.7 MB</td><td data-client="go-pulse full node">—</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="note">Each also needs a consensus client. lighthouse-pulse, which the installer sets up, peaked at
-        934–1,064 MB of memory and kept 119–140 MB of data in the same runs, and its program is 224 MB, so a
-        complete install takes about 370 MB; LitePulse restarts it from a fresh checkpoint
-        when its database passes 2 GB. Measured on 11 December 2026 on GitHub-hosted Ubuntu machines (4 CPUs, 16 GB) with
-        systemd's own accounting, each service from its start, with lighthouse-pulse already synced, through one round of
-        75 or more requests: LitePulse 0.2.0 in three runs; the Go light client at DevJuyoung's commit <code>53fae7a</code>
-        (9 December 2026) in one run, the same run as LitePulse's 58 MB. The full-node figures are go-pulse's stated mainnet
-        requirements, not measured here.</p>
+      <p class="note">The table excludes consensus clients. In these runs, lighthouse-pulse peaked at 934–1,064 MB of memory and kept 119–140 MB of data. With its 224 MB executable, the full installation took about 370 MB. LitePulse restarts lighthouse-pulse from a fresh checkpoint
+        when its database passes 2 GB.</p>
+      <details class="method"><summary>How we measured resource use</summary>
+      <p class="note">On December 11, 2026, we used systemd accounting on GitHub-hosted Ubuntu machines with 4 CPUs and 16 GB of RAM. We measured each RPC from startup with lighthouse-pulse already synced through a round of 75 or more requests. We tested LitePulse 0.2.0 three times. We tested DevJuyoung’s Go client at <code>53fae7a</code> once, in the run where LitePulse peaked at 58 MB. The full-node figures are go-pulse’s published mainnet requirements.</p>
       <p class="src"><a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48703782751">Run 48703782751</a> · <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48704118414">Run 48704118414</a> ·
         <a href="https://github.com/TheDarkLightX/LitePulse/actions/runs/48721135787">Run 48721135787</a> ·
         <a href="https://gitlab.com/pulsechaincom/go-pulse/-/blob/master/README.md#hardware-requirements">go-pulse requirements</a></p>
+      </details>
     </div>
   </div>
 </section>
@@ -189,6 +177,12 @@
       <p class="lead">A full node keeps the whole chain state so it can answer any question. LitePulse stores
         none of it. It asks peers for the few pieces each request needs and refuses anything that does not check out
         against the head your own consensus client follows.</p>
+      <ol class="proof-flow" aria-label="How a balance request works">
+        <li><strong>Your wallet</strong>Asks LitePulse for an account balance.</li>
+        <li><strong>PulseChain peers</strong>Supply the account data and a proof.</li>
+        <li><strong>LitePulse</strong>Checks the proof against the state root from lighthouse-pulse on your computer.</li>
+        <li><strong>Your wallet</strong>Gets the balance only if the proof matches.</li>
+      </ol>
       <figure class="diagram">
         <svg viewBox="0 0 880 300" role="img" aria-labelledby="dg-title dg-desc" xmlns="http://www.w3.org/2000/svg">
           <title id="dg-title">Where LitePulse gets its data</title>
@@ -242,103 +236,70 @@
   <div class="wrap split">
     <div class="side">
       <p class="eyebrow">03 · Speed</p>
-      <h2>Up to 12× faster than the Go version it came from.</h2>
+      <h2>Response times by request.</h2>
     </div>
     <div class="body">
-      <p class="lead"><strong>Faster than the Go version it was forked from in 10 of 23 request types, at least twice as fast in 7, up to
-        12×.</strong> Measured on 4 December 2026 at commit <code>b18b238</code>,
-        an earlier build than 0.2.0, against the Go light client's 27 November 2026 version that it was forked from, built from the same commit;
-        DevJuyoung's later versions have not been timed. Both ran on
-        one core of an AMD Ryzen Threadripper 1950X with the same 13 mainnet peers. Medians of eight runs.</p>
+      <p class="lead">An earlier LitePulse build was faster than its Go predecessor in <strong>10 of 23 request types</strong>. The biggest gap was a cold <code>eth_feeHistory</code> request, which took 0.487 ms versus 5.84 ms. These timings cover the December 4 build, before v0.2.0.</p>
       <figure class="chart-card">
-<svg class="chart" viewBox="0 0 794 494" role="img" aria-labelledby="chart-title chart-desc" xmlns="http://www.w3.org/2000/svg">
-<title id="chart-title">Median response time, the 27 November Go version against LitePulse</title>
-<desc id="chart-desc">Ten request types where LitePulse was faster, on a logarithmic time axis from 0.3 to 300 milliseconds.</desc>
-<line class="grid" x1="317.1" x2="317.1" y1="32" y2="466"/>
-<text class="tick" x="317.1" y="482" text-anchor="middle">1 ms</text>
-<line class="grid" x1="483.8" x2="483.8" y1="32" y2="466"/>
-<text class="tick" x="483.8" y="482" text-anchor="middle">10 ms</text>
-<line class="grid" x1="650.5" x2="650.5" y1="32" y2="466"/>
-<text class="tick" x="650.5" y="482" text-anchor="middle">100 ms</text>
-<rect class="b-go" x="230" y="7" width="10" height="10"/><text class="legend" x="246" y="16">Go (27 Nov)</text>
-<rect class="b-rust" x="340" y="7" width="10" height="10"/><text class="legend" x="356" y="16">LitePulse (Rust)</text>
-<text class="tick" x="790" y="16" text-anchor="end">LitePulse is</text>
-<text class="m" x="218" y="53" text-anchor="end">eth_feeHistory</text>
-<text class="ph" x="218" y="68" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="44" width="214.9" height="9"><title>Go (27 Nov): 5.84 ms</title></rect>
-<text class="v" x="450.9" y="53">5.84 ms</text>
-<rect class="b-rust" x="230" y="58" width="35.1" height="9"><title>LitePulse: 0.487 ms</title></rect>
-<text class="v vr" x="271.1" y="67">0.487 ms</text>
-<text class="ratio" x="790" y="61" text-anchor="end">12×</text>
-<text class="m" x="218" y="95" text-anchor="end">eth_getLogs</text>
-<text class="ph" x="218" y="110" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="86" width="197.8" height="9"><title>Go (27 Nov): 4.61 ms</title></rect>
-<text class="v" x="433.8" y="95">4.61 ms</text>
-<rect class="b-rust" x="230" y="100" width="41.2" height="9"><title>LitePulse: 0.53 ms</title></rect>
-<text class="v vr" x="277.2" y="109">0.53 ms</text>
-<text class="ratio" x="790" y="103" text-anchor="end">8.7×</text>
-<text class="m" x="218" y="137" text-anchor="end">eth_getBlockByHash</text>
-<text class="ph" x="218" y="152" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="128" width="332.1" height="9"><title>Go (27 Nov): 29.5 ms</title></rect>
-<text class="v" x="568.1" y="137">29.5 ms</text>
-<rect class="b-rust" x="230" y="142" width="176.6" height="9"><title>LitePulse: 3.44 ms</title></rect>
-<text class="v vr" x="412.6" y="151">3.44 ms</text>
-<text class="ratio" x="790" y="145" text-anchor="end">8.6×</text>
-<text class="m" x="218" y="179" text-anchor="end">eth_getLogs</text>
-<text class="ph" x="218" y="194" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="170" width="186.6" height="9"><title>Go (27 Nov): 3.95 ms</title></rect>
-<text class="v" x="422.6" y="179">3.95 ms</text>
-<rect class="b-rust" x="230" y="184" width="43.3" height="9"><title>LitePulse: 0.546 ms</title></rect>
-<text class="v vr" x="279.3" y="193">0.546 ms</text>
-<text class="ratio" x="790" y="187" text-anchor="end">7.2×</text>
-<text class="m" x="218" y="221" text-anchor="end">eth_getBlockByHash</text>
-<text class="ph" x="218" y="236" text-anchor="end">cold</text>
-<rect class="b-go" x="230" y="212" width="337.8" height="9"><title>Go (27 Nov): 31.9 ms</title></rect>
-<text class="v" x="573.8" y="221">31.9 ms</text>
-<rect class="b-rust" x="230" y="226" width="208.5" height="9"><title>LitePulse: 5.35 ms</title></rect>
-<text class="v vr" x="444.5" y="235">5.35 ms</text>
-<text class="ratio" x="790" y="229" text-anchor="end">6.0×</text>
-<text class="m" x="218" y="263" text-anchor="end">eth_feeHistory</text>
-<text class="ph" x="218" y="278" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="254" width="182.6" height="9"><title>Go (27 Nov): 3.74 ms</title></rect>
-<text class="v" x="418.6" y="263">3.74 ms</text>
-<rect class="b-rust" x="230" y="268" width="66.5" height="9"><title>LitePulse: 0.752 ms</title></rect>
-<text class="v vr" x="302.5" y="277">0.752 ms</text>
-<text class="ratio" x="790" y="271" text-anchor="end">5.0×</text>
-<text class="m" x="218" y="305" text-anchor="end">eth_getTransactionReceipt</text>
-<text class="ph" x="218" y="320" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="296" width="203.1" height="9"><title>Go (27 Nov): 4.96 ms</title></rect>
-<text class="v" x="439.1" y="305">4.96 ms</text>
-<rect class="b-rust" x="230" y="310" width="89.3" height="9"><title>LitePulse: 1.03 ms</title></rect>
-<text class="v vr" x="325.3" y="319">1.03 ms</text>
-<text class="ratio" x="790" y="313" text-anchor="end">4.8×</text>
-<text class="m" x="218" y="347" text-anchor="end">eth_getStorageAt</text>
-<text class="ph" x="218" y="362" text-anchor="end">first read</text>
-<rect class="b-go" x="230" y="338" width="447.4" height="9"><title>Go (27 Nov): 145 ms</title></rect>
-<text class="v" x="683.4" y="347">145 ms</text>
-<rect class="b-rust" x="230" y="352" width="349.3" height="9"><title>LitePulse: 37.4 ms</title></rect>
-<text class="v vr" x="585.3" y="361">37.4 ms</text>
-<text class="ratio" x="790" y="355" text-anchor="end">3.9×</text>
-<text class="m" x="218" y="389" text-anchor="end">eth_getBalance</text>
-<text class="ph" x="218" y="404" text-anchor="end">after a new block</text>
-<rect class="b-go" x="230" y="380" width="433.1" height="9"><title>Go (27 Nov): 119 ms</title></rect>
-<text class="v" x="669.1" y="389">119 ms</text>
-<rect class="b-rust" x="230" y="394" width="346.1" height="9"><title>LitePulse: 35.8 ms</title></rect>
-<text class="v vr" x="582.1" y="403">35.8 ms</text>
-<text class="ratio" x="790" y="397" text-anchor="end">3.3×</text>
-<text class="m" x="218" y="431" text-anchor="end">eth_getStorageAt</text>
-<text class="ph" x="218" y="446" text-anchor="end">warm</text>
-<rect class="b-go" x="230" y="422" width="107.2" height="9"><title>Go (27 Nov): 1.32 ms</title></rect>
-<text class="v" x="343.2" y="431">1.32 ms</text>
-<rect class="b-rust" x="230" y="436" width="49.0" height="9"><title>LitePulse: 0.59 ms</title></rect>
-<text class="v vr" x="285.0" y="445">0.59 ms</text>
-<text class="ratio" x="790" y="439" text-anchor="end">2.2×</text>
-</svg>
-        <figcaption>Median time per request, logarithmic axis. Shorter bars are faster.</figcaption>
+        <figcaption>Median response time for the 10 faster requests. Each pair uses its own scale. Shorter bars mean faster responses.</figcaption>
+        <ol class="timings">
+          <li>
+            <div><code>eth_feeHistory</code> <span>cold</span><strong>12×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>5.84 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="8.34" height="6"/></svg> <span>0.487 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getLogs</code> <span>cold</span><strong>8.7×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>4.61 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="11.50" height="6"/></svg> <span>0.53 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getBlockByHash</code> <span>warm</span><strong>8.6×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>29.5 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="11.66" height="6"/></svg> <span>3.44 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getLogs</code> <span>warm</span><strong>7.2×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>3.95 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="13.82" height="6"/></svg> <span>0.546 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getBlockByHash</code> <span>cold</span><strong>6.0×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>31.9 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="16.77" height="6"/></svg> <span>5.35 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_feeHistory</code> <span>warm</span><strong>5.0×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>3.74 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="20.11" height="6"/></svg> <span>0.752 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getTransactionReceipt</code> <span>warm</span><strong>4.8×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>4.96 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="20.77" height="6"/></svg> <span>1.03 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getStorageAt</code> <span>first read</span><strong>3.9×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>145 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="25.79" height="6"/></svg> <span>37.4 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getBalance</code> <span>after a new block</span><strong>3.3×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>119 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="30.08" height="6"/></svg> <span>35.8 ms</span></div>
+          </li>
+          <li>
+            <div><code>eth_getStorageAt</code> <span>warm</span><strong>2.2×</strong></div>
+            <div>Go <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/></svg> <span>1.32 ms</span></div>
+            <div>LitePulse <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="44.70" height="6"/></svg> <span>0.59 ms</span></div>
+          </li>
+        </ol>
       </figure>
-      <p class="note">In the other 13 request types no difference was shown; in one, a first <code>eth_getCode</code>,
-        LitePulse was slower: 81 ms against 72 ms. 0.2.0 was not re-measured. Method and raw data:
-        <a href="https://github.com/TheDarkLightX/LitePulse/tree/main/bench/results/2026-12-04">benchmark record</a>.</p>
+      <p class="note">The other 13 request types showed no clear difference under the test criteria. The first <code>eth_getCode</code> read had a slower median for LitePulse, 81 ms versus 72 ms.</p>
+      <details class="method"><summary>Benchmark setup and raw data</summary>
+        <p class="note">On December 4, 2026, we tested both clients at <code>b18b238</code> using one core of an AMD Ryzen Threadripper 1950X and the same 13 mainnet peers. The numbers are medians across eight runs. The baseline was the November 27 Go version. This test covers neither later Go versions nor LitePulse 0.2.0.
+          <a href="https://github.com/TheDarkLightX/LitePulse/tree/main/bench/results/2026-12-04">View all 23 results</a>.</p>
+      </details>
     </div>
   </div>
 </section>
@@ -353,6 +314,7 @@
       <ol class="steps">
         <li>
           <h3>Install</h3>
+          <p>For prerequisites and a walkthrough, <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">read the quick start</a>.</p>
           <p>On Linux with systemd, one command installs LitePulse and lighthouse-pulse as services and waits until
             LitePulse answers a balance read it has verified. Run it as root for system services, or as yourself for
             user services. To see the plan without installing, end the command with <code>sh -s -- --dry-run</code>
@@ -360,9 +322,9 @@
           <div class="install small">
             <div class="install-head">
               <span class="label">Linux with systemd</span>
-              <button class="copy" type="button" data-copy="install-cmd-2" aria-label="Copy install command" hidden></button>
+              <button class="copy" type="button" data-copy="install-cmd" aria-label="Copy install command" hidden></button>
             </div>
-            <pre><code id="install-cmd-2">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
+            <pre><code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh</code></pre>
           </div>
         </li>
         <li>
