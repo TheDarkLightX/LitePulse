@@ -77,17 +77,26 @@ peer_count() {
 purge=""
 [ "$FRESH" = true ] && purge="--purge-db"
 discovery=on
-[ -s "$PEERS" ] && discovery=off
+discover_on_start=${LH_DISCOVERY_ON_START:-false}
+if [ "$discover_on_start" != true ] && [ -s "$PEERS" ]; then
+  discovery=off
+fi
 pid=""
 trap '[ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; [ -n "$pid" ] && wait "$pid"; exit 0' TERM INT
 
 while :; do
   [ -n "$purge" ] && echo "lighthouse-run: starting from a fresh checkpoint sync (--purge-db)"
   disc=""
-  if [ "$discovery" = off ]; then
-    disc="--disable-discovery --libp2p-addresses=$(cut -d' ' -f2 "$PEERS" | paste -sd, -)"
-    echo "lighthouse-run: discovery off, dialing $(wc -l < "$PEERS") known peers"
+  if [ "$discovery" = off ] || { [ "$discover_on_start" = true ] && [ -s "$PEERS" ]; }; then
+    disc="--libp2p-addresses=$(cut -d' ' -f2 "$PEERS" | paste -sd, -)"
+    if [ "$discovery" = off ]; then
+      disc="--disable-discovery $disc"
+      echo "lighthouse-run: discovery off, dialing $(wc -l < "$PEERS") known peers"
+    else
+      echo "lighthouse-run: discovery on, dialing $(wc -l < "$PEERS") known peers"
+    fi
   fi
+  discover_on_start=false
   # shellcheck disable=SC2086 # word lists
   "$LIGHTHOUSE" bn \
     --network="$NETWORK" \

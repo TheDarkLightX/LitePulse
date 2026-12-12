@@ -32,6 +32,7 @@ FIXTURE_CACHE_BYTES = str(1 << 30)
 NO_DISK_GUARD = ("--min-free-bytes", "0")
 # More than any filesystem holds: a 64-bit byte count's largest value.
 UNREACHABLE_FREE_BYTES = (1 << 64) - 1
+REQUIRES_LINUX = unittest.skipUnless(sys.platform == "linux", "comparison driver requires Linux process APIs")
 
 
 def command(*args):
@@ -73,6 +74,7 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reserved by runner: no-transaction-relay"):
             extra_limits(["--no-transaction-relay"], RUST_RESERVED)
 
+    @REQUIRES_LINUX
     def test_limits_are_the_callers_to_state(self):
         cpu = str(min(os.sched_getaffinity(0)))
         base = ("attach", "--out", "unused", "--driver", "unused", "--driver-cpus", cpu, "--workload", "unused",
@@ -84,6 +86,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertIn(flag, result.stderr)
 
     @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    @REQUIRES_LINUX
     def test_free_space_guard_stops_before_any_request(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
@@ -108,6 +111,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertFalse((out / "cohort-0001" / "rpc.jsonl").exists())
 
     @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    @REQUIRES_LINUX
     def test_attach_and_report_replay(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
@@ -145,6 +149,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(list(findings(out)), [])
 
     @unittest.skipUnless(os.environ.get("LITEPULSE_BENCH_BINARY"), "build the driver and set LITEPULSE_BENCH_BINARY")
+    @REQUIRES_LINUX
     def test_interrupt_keeps_driver_prefix_and_seals(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
@@ -195,6 +200,7 @@ class ComparisonTest(unittest.TestCase):
     @unittest.skipUnless(all(os.environ.get(key) for key in
                              ("LITEPULSE_BENCH_BINARY", "LITEPULSE_GO_BINARY", "LITEPULSE_RUST_BINARY")),
                          "build all three binaries and set LITEPULSE_*_BINARY")
+    @REQUIRES_LINUX
     def test_empty_peer_startup_and_reap(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)

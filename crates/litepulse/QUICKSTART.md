@@ -34,7 +34,8 @@ The installer's own options:
 - `--no-wait` returns once the services have started.
 - `--dry-run` downloads and checks both archives, prints the two unit files
   the install would write, and exits without binding ports, installing or
-  starting services.
+  starting services. The dry run works on supported Linux architectures even
+  when systemd is not running; a real service install still requires it.
 - `-h` or `--help` prints the installer's usage and exits before any check or
   download. Under `curl ... | sh`, pass options after `sh -s --`.
 
@@ -242,10 +243,11 @@ settings manually.
 
 ### Other systems
 
-macOS (launchd) and Windows are not supported by the installer or by
-`litepulse service` yet: neither could be tested here. On those systems, run
-LitePulse from source or in Docker as described below, with your own
-lighthouse-pulse.
+The published v0.2.0 installer and archives support Linux with systemd.
+The [Apple Silicon port](../../deploy/macos/README.md) has a separate build
+and per-user LaunchAgent installer, with native release qualification pending.
+Windows users can follow the source or Docker instructions below with their
+own lighthouse-pulse.
 
 ## Run from source
 

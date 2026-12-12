@@ -1,0 +1,137 @@
+# The node test of bench/NODE-TEST-0.2.0.md on a GitHub-hosted Apple Silicon Mac: build both
+# programs from this commit with deploy/macos/build.sh, install them as the logged-in runner
+# user's LaunchAgents with `litepulse service install`, wait for readiness, compare answers with a
+# reference node at a pinned block (bench/node_test.py), check the dashboard, restart, compare
+# again, uninstall with --purge. The build is unsigned: Developer ID signing and notarization need
+# the publisher's identity (deploy/macos/README.md), so this tests the runtime, not the signed
+# package. The unsigned binaries are kept as an artifact for testers.
+# Push a branch named node-test-macos/... to run it, or start it from the Actions tab once it is
+# on main. It sends no transaction except one deliberately invalid one, which must be refused.
+# The steps print no service log or status body, so no peer address appears in the public log.
+name: Node test (macOS)
+
+on:
+  push:
+    branches: ["node-test-macos/**"]
+  workflow_dispatch:
+    inputs:
+      job_minutes:
+        description: Minutes the job may run (default GitHub's limit for one job)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-test-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  node:
+    name: Native Apple Silicon build against a reference node
+    runs-on: macos-26
+    strategy:
+      matrix:
+        # Written once so that timeout-minutes and the deadline below read the same value. The
+        # default is GitHub's limit for one job on a hosted runner. Neither the native build time
+        # nor the time to the first verified read has a measured upper bound on this runner, so
+        # the waits use what the job has left.
+        job_minutes: ["${{ inputs.job_minutes || 360 }}"]
+    timeout-minutes: ${{ fromJSON(matrix.job_minutes) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      RESULTS: ${{ github.workspace }}/node-test-results
+      JOB_MINUTES: ${{ matrix.job_minutes }}
+    steps:
+      - name: Set the deadline for every wait
+        # The job limit, less 200 s for the two agents to stop, as in node-test.yml.
+        # The runner context is not available in a job's env, so the build paths are set here.
+        run: |
+          echo "CHECK_DEADLINE=$(($(date +%s) + JOB_MINUTES * 60 - 200))" >> "$GITHUB_ENV"
+          echo "BUILD=$RUNNER_TEMP/litepulse-build" >> "$GITHUB_ENV"
+          echo "LP=$RUNNER_TEMP/litepulse-build/payload/litepulse" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record the machine
+        run: |
+          mkdir -p "$RESULTS"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "runner: $ImageOS $ImageVersion, $(uname -srm)"
+            echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            echo "CPUs: $(sysctl -n hw.logicalcpu), memory: $(($(sysctl -n hw.memsize) / 1048576)) MiB"
+            echo "cmake: $(cmake --version | head -n 1)"
+            echo "launchd domain: gui/$(id -u) $(launchctl print "gui/$(id -u)" > /dev/null 2>&1 && echo present || echo missing)"
+          } | tee "$RESULTS/summary.txt"
+      - name: Preflight, can this machine reach PulseChain peers
+        run: python3 bench/node_test.py preflight | tee -a "$RESULTS/summary.txt"
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Build both programs natively
+        run: |
+          start=$(date +%s)
+          sh deploy/macos/build.sh "$BUILD" > "$RESULTS/build.txt" 2>&1 \
+            || { echo "build: FAIL exit $?" | tee -a "$RESULTS/summary.txt"; tail -n 40 "$RESULTS/build.txt"; exit 1; }
+          echo "build: PASS in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+          cp "$BUILD/payload/build-info.txt" "$BUILD/payload.sha256" "$RESULTS/"
+      - name: C1 install both LaunchAgents and wait for a verified read
+        run: |
+          "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay --dry-run \
+            > "$RESULTS/install-preview.txt" 2>&1
+          start=$(date +%s)
+          "$LP" service install --lighthouse "$BUILD/payload/lighthouse" --no-transaction-relay \
+            --wait $((CHECK_DEADLINE - $(date +%s))) > "$RESULTS/install.txt" 2>&1 \
+            || { echo "C1: FAIL install exit $?" | tee -a "$RESULTS/summary.txt"; exit 1; }
+          echo "C1: PASS installed and verified a balance read in $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+          echo "jwt mode: $(stat -f '%Lp' "$HOME/Library/Application Support/LitePulse/data/jwt.hex" 2>/dev/null || echo unknown)" \
+            | tee -a "$RESULTS/summary.txt"
+          lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR == 1 || /litepulse|lighthous/ { print $1, $9 }' > "$RESULTS/listeners.txt"
+          if awk 'NR > 1 && $2 !~ /^(127\.0\.0\.1|\[::1\]):/ && $2 ~ /:(8545|8551|5052)$/' "$RESULTS/listeners.txt" | grep -q .; then
+            echo "loopback: FAIL an RPC port listens beyond loopback" | tee -a "$RESULTS/summary.txt"; exit 1
+          fi
+          echo "loopback: PASS RPC, Engine and Beacon REST listen on loopback only" | tee -a "$RESULTS/summary.txt"
+      - name: C2 ready
+        run: python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C2 /' | tee -a "$RESULTS/summary.txt"
+      - name: C10 dashboard, status and metrics
+        run: python3 bench/node_test.py surface | sed 's/^/C10 /' | tee -a "$RESULTS/summary.txt"
+      - name: C3 to C9 compare with the reference node, round 1
+        run: python3 bench/node_test.py compare --round round-1 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: Memory after round 1
+        run: |
+          echo "rss after round 1: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
+      - name: C11 restart both agents, then ready again
+        run: |
+          start=$(date +%s)
+          "$LP" service restart > "$RESULTS/restart.txt" 2>&1
+          python3 bench/node_test.py wait-ready --deadline "$CHECK_DEADLINE" | sed 's/^/C11 /' | tee -a "$RESULTS/summary.txt"
+          echo "C11 restart to ready: $(($(date +%s) - start)) s" | tee -a "$RESULTS/summary.txt"
+      - name: C11 compare with the reference node after the restart, round 2
+        run: python3 bench/node_test.py compare --round round-2 --out "$RESULTS" | tee -a "$RESULTS/summary.txt"
+      - name: Memory after round 2
+        run: |
+          echo "rss after round 2: $(ps -axo rss=,comm= | awk '/litepulse$/ { s += $1 } END { print s " KiB" }')" | tee -a "$RESULTS/summary.txt"
+      - name: Uninstall with --purge
+        if: always()
+        run: |
+          if [ -x "$LP" ]; then "$LP" service uninstall --purge > "$RESULTS/uninstall.txt" 2>&1 || true; fi
+          left=$(ls -d "$HOME/Library/Application Support/LitePulse" "$HOME"/Library/LaunchAgents/io.github.thedarklightx.litepulse* 2>/dev/null || true)
+          running=$(launchctl print "gui/$(id -u)" 2>/dev/null | grep -c 'io.github.thedarklightx.litepulse' || true)
+          if [ -z "$left" ] && [ "$running" = 0 ]; then echo "uninstall: PASS nothing left"; else echo "uninstall: FAIL left $left, $running agents"; fi |
+            tee -a "$RESULTS/summary.txt"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-test-macos-results-${{ github.run_id }}
+          path: node-test-results
+          if-no-files-found: error
+      - name: Keep the unsigned Apple Silicon binaries
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: litepulse-macos-arm64-unsigned-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/litepulse-build/payload
+            ${{ runner.temp }}/litepulse-build/payload.sha256

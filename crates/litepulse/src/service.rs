@@ -1,7 +1,7 @@
 //! `litepulse service`: run LitePulse and a local lighthouse-pulse consensus
-//! client as two background services under systemd.
+//! client as two background services. macOS uses the per-user launchd backend.
 //!
-//! Run as root, the commands manage system units that start at boot and run as
+//! On Linux, root commands manage systemd system units that start at boot and run as
 //! the `litepulse` account. Run as another user, they manage that user's units,
 //! which start at login, or at boot once lingering is enabled.
 
@@ -31,6 +31,8 @@ use litepulse_verify::network::Network;
 use serde_json::{Value, json};
 
 use crate::{settings, startup};
+
+mod launchd;
 
 const LITEPULSE_UNIT: &str = "litepulse.service";
 const LIGHTHOUSE_UNIT: &str = "litepulse-lighthouse.service";
@@ -77,6 +79,9 @@ const LIGHTHOUSE_STOP: &str = "3min";
 const ACCOUNT: &str = "litepulse";
 /// The address whose balance `status` reads, as the quickstart's check does.
 const PROBE_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+const INVALID_RECORD: &str = "service.json is invalid. Restore a valid install record from backup.";
+const ENABLE_TRANSACTION_RELAY: &str = "--enable-transaction-relay";
+const DISABLE_TRANSACTION_RELAY: &str = "--no-transaction-relay";
 
 const USAGE: &str = "\
 Usage: litepulse service COMMAND
@@ -117,7 +122,11 @@ pub(super) fn main(mut args: impl Iterator<Item = OsString>) -> Result<i32, Box<
     let rest: Vec<String> = args
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<_, _>>()?;
-    match command.as_ref().and_then(|command| command.to_str()) {
+    let command = command.as_ref().and_then(|command| command.to_str());
+    if cfg!(target_os = "macos") {
+        return launchd::dispatch(command, &rest);
+    }
+    match command {
         Some("install") => install(&rest),
         Some("start") => change("start", &rest),
         Some("stop") => change("stop", &rest),
@@ -309,17 +318,21 @@ impl Record {
         })
     }
 
-    fn read(layout: &Layout) -> Result<Option<Self>, Box<dyn Error>> {
+    fn read_json(layout: &Layout) -> Result<Option<Value>, Box<dyn Error>> {
         let text = match fs::read_to_string(layout.record()) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let invalid = || "service.json is invalid. Restore a valid install record from backup.";
-        let value: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-        Self::parse(&value)
-            .map(Some)
-            .ok_or_else(|| invalid().into())
+        Ok(Some(
+            serde_json::from_str(&text).map_err(|_| INVALID_RECORD)?,
+        ))
+    }
+
+    fn read(layout: &Layout) -> Result<Option<Self>, Box<dyn Error>> {
+        Self::read_json(layout)?
+            .map(|value| Self::parse(&value).ok_or_else(|| INVALID_RECORD.into()))
+            .transpose()
     }
 
     fn validate(&self, changing_network: bool) -> Result<(), startup::Problem> {
@@ -498,6 +511,8 @@ struct InstallOptions {
     record: Record,
     dry_run: bool,
     wait: Option<WaitLimit>,
+    /// Only launchd supports configuring relay through the service installer.
+    transaction_relay: Option<bool>,
 }
 
 /// What an install does: the lighthouse program it installs and the choices
@@ -510,15 +525,24 @@ struct Plan {
     /// Whether an earlier install left its record: an upgrade, or an install
     /// after `uninstall`, which keeps the record.
     upgrade: bool,
+    transaction_relay: Option<bool>,
 }
 
 /// Reads the choices an earlier install recorded and applies `args` to them.
 /// An upgrade without `--lighthouse` keeps the installed program; after
 /// `uninstall` the program is gone, so `--lighthouse` is needed again.
 fn plan(layout: &Layout, args: &[String]) -> Result<Plan, Box<dyn Error>> {
-    let previous = Record::read(layout)?;
+    plan_with_record(layout, args, Record::read(layout)?, None)
+}
+
+fn plan_with_record(
+    layout: &Layout,
+    args: &[String],
+    previous: Option<Record>,
+    transaction_relay: Option<bool>,
+) -> Result<Plan, Box<dyn Error>> {
     let upgrade = previous.is_some();
-    let options = install_options(args, previous)?;
+    let options = install_options(args, previous, transaction_relay)?;
     let lighthouse = match options.lighthouse {
         Some(path) => path,
         None if upgrade && layout.lighthouse().is_file() => layout.lighthouse(),
@@ -534,12 +558,14 @@ fn plan(layout: &Layout, args: &[String]) -> Result<Plan, Box<dyn Error>> {
         dry_run: options.dry_run,
         wait: options.wait,
         upgrade,
+        transaction_relay: options.transaction_relay,
     })
 }
 
 fn install_options(
     args: &[String],
     previous: Option<Record>,
+    transaction_relay: Option<bool>,
 ) -> Result<InstallOptions, Box<dyn Error>> {
     let saved_network = previous.as_ref().map(|record| record.network);
     let mut options = InstallOptions {
@@ -547,10 +573,24 @@ fn install_options(
         record: previous.unwrap_or_default(),
         dry_run: false,
         wait: None,
+        transaction_relay,
     };
+    let mut relay_flag = None;
     let mut args = args.iter().peekable();
     while let Some(name) = args.next() {
         match name.as_str() {
+            ENABLE_TRANSACTION_RELAY | DISABLE_TRANSACTION_RELAY if transaction_relay.is_some() => {
+                let enabled = name == ENABLE_TRANSACTION_RELAY;
+                if relay_flag.is_some_and(|previous| previous != enabled) {
+                    return Err(
+                        "Use only one of --enable-transaction-relay and --no-transaction-relay."
+                            .into(),
+                    );
+                }
+                relay_flag = Some(enabled);
+                options.transaction_relay = Some(enabled);
+                continue;
+            }
             "--dry-run" => {
                 options.dry_run = true;
                 continue;
@@ -602,6 +642,7 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         dry_run,
         wait,
         upgrade,
+        ..
     } = plan(&layout, args)?;
     let units = [
         (LITEPULSE_UNIT, litepulse_unit(&layout, &record)?),
@@ -1181,12 +1222,40 @@ fn poll_status(
     record: &Record,
     wait: Option<WaitLimit>,
 ) -> Result<i32, Box<dyn Error>> {
+    poll_status_with(record, wait, || {
+        Ok(UNITS
+            .iter()
+            .map(|&unit| {
+                let state = unit_state(layout, unit);
+                ServiceState {
+                    name: unit.to_owned(),
+                    running: state.running(),
+                    failed: state.active == "failed",
+                    description: state.line(),
+                }
+            })
+            .collect())
+    })
+}
+
+struct ServiceState {
+    name: String,
+    running: bool,
+    failed: bool,
+    description: String,
+}
+
+fn poll_status_with(
+    record: &Record,
+    wait: Option<WaitLimit>,
+    services: impl Fn() -> Result<Vec<ServiceState>, Box<dyn Error>>,
+) -> Result<i32, Box<dyn Error>> {
     let started = Instant::now();
     let mut last_waiting = String::new();
     loop {
-        let units = UNITS.map(|unit| (unit, unit_state(layout, unit)));
-        let failed = units.iter().any(|(_, state)| state.active == "failed");
-        let running = units.iter().all(|(_, state)| state.running());
+        let units = services()?;
+        let failed = units.iter().any(|state| state.failed);
+        let running = units.iter().all(|state| state.running);
         let beacon = Beacon::new(&record.beacon_url(), BEACON_BYTES)
             .map_err(|error| error.to_string())
             .and_then(|beacon| {
@@ -1230,8 +1299,8 @@ fn poll_status(
             thread::sleep(STATUS_POLL_INTERVAL);
             continue;
         }
-        for (unit, state) in &units {
-            println!("{unit:<30} {}", state.line());
+        for state in &units {
+            println!("{:<30} {}", state.name, state.description);
         }
         match beacon {
             Ok(line) => println!("lighthouse-pulse {}: {line}", record.beacon_url()),
@@ -1620,6 +1689,7 @@ mod tests {
                 "9100",
             ]),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(options.lighthouse, Some(PathBuf::from("/tmp/lh")));
@@ -1631,7 +1701,7 @@ mod tests {
             created_account: true,
             ..Record::default()
         };
-        let options = install_options(&args(&["--dry-run"]), Some(previous.clone())).unwrap();
+        let options = install_options(&args(&["--dry-run"]), Some(previous.clone()), None).unwrap();
         assert!(options.dry_run);
         assert_eq!(options.record, previous);
         for refused in [
@@ -1643,7 +1713,7 @@ mod tests {
             &["--lighthouse"],
         ] {
             assert!(
-                install_options(&args(refused), None).is_err(),
+                install_options(&args(refused), None, None).is_err(),
                 "{refused:?}"
             );
         }
@@ -1672,7 +1742,7 @@ mod tests {
             ),
         ] {
             let args: Vec<_> = args.iter().map(|value| (*value).to_owned()).collect();
-            let error = install_options(&args, previous)
+            let error = install_options(&args, previous, None)
                 .err()
                 .expect("invalid plan");
             assert!(error.to_string().contains(reason), "{error}");
@@ -1682,10 +1752,10 @@ mod tests {
     #[test]
     fn archive_install_can_wait_for_its_own_verified_read() {
         let args = ["--lighthouse", "fixture", "--wait", "90", "--dry-run"].map(str::to_owned);
-        let options = install_options(&args, None).unwrap();
+        let options = install_options(&args, None, None).unwrap();
         assert!(options.dry_run);
         assert_eq!(options.wait, Some(WaitLimit(Some(Duration::from_secs(90)))));
-        assert!(install_options(&["--wait".to_owned(), "soon".to_owned()], None).is_err());
+        assert!(install_options(&["--wait".to_owned(), "soon".to_owned()], None, None).is_err());
     }
 
     #[test]

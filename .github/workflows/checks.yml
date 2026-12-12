@@ -41,6 +41,34 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
+  macos:
+    name: Native Apple Silicon (offline tests and LaunchAgent preview)
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Run native regression tests
+        run: |
+          test "$(uname -sm)" = "Darwin arm64"
+          cargo test --locked --workspace
+          cargo clippy --locked -p litepulse --all-targets -- -D warnings
+      - name: Exercise the native entry point without starting services
+        run: |
+          cargo build --locked -p litepulse --bin litepulse
+          /bin/sh -n deploy/install-macos.sh
+          /bin/sh deploy/install-macos.sh --help
+          export LITEPULSE_MACOS_INSTANCE=ci
+          LITEPULSE_MACOS_HOME="$(mktemp -d "$RUNNER_TEMP/litepulse-home.XXXXXX")"
+          export LITEPULSE_MACOS_HOME
+          target/debug/litepulse service install --lighthouse /missing --dry-run > "$RUNNER_TEMP/preview.txt"
+          test "$(grep -c '^<?xml ' "$RUNNER_TEMP/preview.txt")" -eq 2
+          grep -q 'io.github.thedarklightx.litepulse-ci.rpc' "$RUNNER_TEMP/preview.txt"
+          test ! -e "$LITEPULSE_MACOS_HOME/Library"
+          rmdir "$LITEPULSE_MACOS_HOME"
+
   verus:
     name: Verus decision cores
     runs-on: ubuntu-24.04

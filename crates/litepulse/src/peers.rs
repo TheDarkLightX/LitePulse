@@ -3723,7 +3723,10 @@ mod tests {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            // macOS can spell its temporary directory through the /var symlink.
             let path = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
                 .join(format!("litepulse-peer-test-{}-{id}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path)
