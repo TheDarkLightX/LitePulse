@@ -6,33 +6,56 @@ headers anchored to that Beacon node.
 
 ## Install as a background service (Linux)
 
-One command installs LitePulse together with lighthouse-pulse, the PulseChain
-consensus client that LitePulse trusts. Both run as background services that
-start at boot and restart after a failure. The command waits until LitePulse
-answers a balance read it has verified, or until a service fails. Ctrl-C
-during that wait leaves the services running. Set `LITEPULSE_WAIT=SECONDS` to
-bound the wait.
+**Check disk writes before enabling background operation.** The installer
+checks the storage backing Lighthouse's database when possible. A small
+database can still cause heavy SSD wear. One earlier Docker run at a
+1,000 MiB threshold wrote 434 GB in 47.6 hours. Native and default rates
+are unknown. See [storage limits](../../README.md#disk-space-and-writes-rpc-mode).
+
+**The published v0.2.0 binary enables both services automatically.** While
+that version is pinned, the installer offers to compile the corrected
+code as a regular user. You need Git, a C toolchain and Rust (the repository
+pins 1.97.1 via rustup). Type `build` to allow the download and compilation.
+This uses temporary disk space and writes to the Cargo cache. Press Enter to
+cancel before either step. [Docker setup](../../README.md#quick-start)
+is another option. The startup choice follows the build.
+
+| Type at the prompt | Installer flag | Behaviour |
+| --- | --- | --- |
+| **manual** | `--manual` | Install stopped and disable both units, including on upgrade. Start later with `litepulse service start`. |
+| **once** | `--start-once` | Start both services in the background without enabling later boot or login startup. |
+| **auto** | `--autostart` | Start now and enable both for boot or login. |
+
+Blank or invalid responses and unattended installs default to manual.
+Explicit flags skip the prompt. When starting, the wrapper waits for a
+verified balance or service failure. Ctrl-C ends that wait and leaves
+the services running. Set `LITEPULSE_WAIT=SECONDS` to bound the wait.
+Run the installer from a terminal with
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
 ```
 
 The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
-and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
-release archive and checks it against the checksum file published with the
-release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
+and `perl`. The temporary build uses an exact Git commit and the checked-in
+Cargo lockfile. When a newer release is selected, the wrapper checks its
+archive against the published checksum. It downloads lighthouse-pulse
+v2.5.1 and checks it against a checksum
 written in the installer itself. For a transient HTTP error, the installer
 honours a numeric Retry-After or sleeps one second and doubles the delay on
 successive retries. Retry waits are capped at an hour per download.
 The installer's own options:
 
+- `--from-source` opts into the temporary build without a build prompt.
+  It grants no permission to start services. A noninteractive build needs
+  this flag. For a system install, use the archive procedure below.
 - `--archive FILE` installs LitePulse from a release archive already on this
   machine; `FILE.sha256` must sit beside it.
 - `--lighthouse-archive FILE` uses a lighthouse-pulse archive you already
   have. It must match the checksum built into the installer. Both archive
   options also accept the `--archive=FILE` or `--lighthouse-archive=FILE` form.
 - `--no-wait` returns once the services have started.
-- `--dry-run` downloads and checks both archives, prints the two unit files
+- `--dry-run` prepares both programs, prints the two unit files
   the install would write, and exits without binding ports, installing or
   starting services.
 - `-h` or `--help` prints the installer's usage and exits before any check or
@@ -52,14 +75,26 @@ less install.sh
 sh install.sh
 ```
 
-Run as root (for example `curl ... | sudo sh`), the install creates system
-services that run as a `litepulse` account and start at boot. systemd
+For a system install before the next release, build a local archive **as a
+regular user** from the updated repository root. Inspect the installer
+before running it with elevated privileges.
+
+```sh
+cargo build --release --locked -p litepulse
+tar -czf litepulse-local.tar.gz -C target/release litepulse
+sha256sum litepulse-local.tar.gz > litepulse-local.tar.gz.sha256
+sudo sh deploy/install.sh --archive litepulse-local.tar.gz
+```
+
+Run as root, the installer creates system
+services that run as a `litepulse` account. Auto enables boot startup. systemd
 sandboxes them: they can write only to `/var/lib/litepulse` and their own
 private temporary directories, and they cannot see home directories or devices
 or change the kernel's settings. Run as another user, it creates that user's
-services. They start at login, and at boot once lingering is on. The install
-turns lingering on where the system allows it, and otherwise prints the one
-command that does (`sudo loginctl enable-linger USER`).
+services. Auto enables login startup and requests lingering so they can
+start at boot. Lingering affects all of that user's services. Choosing manual
+or once later disables both LitePulse units and leaves unrelated user
+settings, including existing lingering, alone.
 
 | What | Root install | User install |
 | --- | --- | --- |
@@ -101,7 +136,7 @@ unit failure. An in-flight status check can finish after the budget.
 Ctrl-C ends the wait and leaves the services running.
 
 ```sh
-"$LITEPULSE_BIN" service install --lighthouse "$LIGHTHOUSE_BIN" --wait
+"$LITEPULSE_BIN" service install --lighthouse "$LIGHTHOUSE_BIN" --start-once --wait
 ```
 
 Use `litepulse service --help` or `litepulse service -h` for the native
@@ -172,14 +207,23 @@ ready, and a balance read carries the block it was verified against. It exits
 
 Running the installer again upgrades in place: it stops both services,
 replaces the programs and units, keeps the data, the JWT secret and the
-choices recorded in `service.json`, and starts both again. A plain `uninstall`
+choices recorded in `service.json`, and applies the new startup choice. A plain `uninstall`
 keeps `service.json` with the data, so installing again after it also uses the
 recorded network and ports, unless options change them. To delete the data
 after a plain `uninstall`, run `litepulse service uninstall --purge` with the
 `litepulse` program from a release archive, since the installed copy is gone.
 
-lighthouse starts from a fresh checkpoint sync each time its unit starts and
-re-checkpoints when its database outgrows 2,000 MB, as in the Compose stack.
+Lighthouse resumes from its database. Above 2,000 MiB the launcher
+stops with status 78 and records the reason in
+`lighthouse/litepulse-storage-stop` under the data directory. RPC loses
+freshness. Read `litepulse service logs` and stop both services. Review
+capacity and the total disk limit. To adjust the threshold, use
+`systemctl --user edit litepulse-lighthouse.service` (or `sudo systemctl edit
+litepulse-lighthouse.service` for system services). Set
+`Environment=LH_DB_BUDGET_MB=...` under `[Service]` to the chosen MiB.
+The same method sets `LH_WRITE_BUDGET_MB` or `LH_RANGE_SECONDS`.
+After correcting the cause, remove only the marker and run
+`litepulse service start`. An oversized database will stop again.
 LitePulse keeps its node key and remembered peers in `litepulse/`.
 
 ### How long it takes

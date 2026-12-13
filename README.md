@@ -28,6 +28,11 @@ belong in this repository, not upstream.
 [LICENSE.txt](LICENSE.txt)). You are responsible for how you use it and for any transaction you send through
 it.**
 
+**Before leaving a node running**, read [Disk space and writes](#disk-space-and-writes-rpc-mode).
+Lighthouse can generate substantial disk writes even with a small database.
+The startup choices and storage stop described here apply to builds from this
+source tree. Existing installations keep their previous behaviour until upgraded.
+
 Two things live in this repository:
 
 1. **The Go service in `pulselite/` works today.** It is upstream's service at `ea16eb2`, with updated
@@ -190,14 +195,14 @@ PulseChain peer network being available.
 |---|---|
 | **What it is** | A private RPC for one person's wallet and dapp use: balances, contract calls, gas estimates, recent receipts and logs, and sending transactions |
 | **What it isn't** | A full node, an archive node, a public or shared RPC, infrastructure for businesses, indexers, explorers or bots, or a validator (validator modes are experimental and off) |
-| **What it relies on** | Docker; the official lighthouse-pulse consensus client; PulseChain's checkpoint server (`checkpoint.pulsechain.com`) at each start; ordinary go-pulse peers on the PulseChain p2p network for state, blocks and transaction broadcast |
-| **Strengths** | ~0.25 GB of chain data at start and ~4 GB at most (vs hundreds of GB); ready ~40 s after start, even after days offline; no third-party RPC sees your queries or transactions before they're public; every balance and call result is Merkle-proof verified; private by default (only reachable from your computer) |
+| **What it relies on** | Docker; the official lighthouse-pulse consensus client; PulseChain's checkpoint server (`checkpoint.pulsechain.com`) on initial sync; ordinary go-pulse peers on the PulseChain p2p network for state, blocks and transaction broadcast |
+| **Strengths** | ~0.25 GB of chain data at first start, with storage thresholds; no third-party RPC sees your queries or transactions before they're public; every balance and call result is Merkle-proof verified; private by default (only reachable from your computer) |
 | **Weaknesses** | State only for the latest ~120 blocks and logs/receipts for ~1,000 blocks (no history, traces or `debug_*`); cold reads take ~150–500 ms instead of a few ms; depends on peers that serve state; trusts consensus (validator signatures plus the checkpoint server) without re-executing blocks; no local mempool or rebroadcast; doesn't protect against sandwiching (transactions go to the public mempool); new, unaudited software |
 
 ## Quick start
 
 Requirements: Docker (Docker Desktop on Windows/macOS) with Compose v2,
-**~8 GB free disk** (see *Disk space*), 4 GB+ RAM, and the `pulselite/` and `deploy/` folders of
+**~8 GB free disk** (see *Disk space and writes*), 4 GB+ RAM, and the `pulselite/` and `deploy/` folders of
 this repository. The image builds from source, using only
 `pulselite/vendor/` for Go dependencies; no Go modules are downloaded (see
 *Go dependencies*).
@@ -231,9 +236,20 @@ cd deploy
 bash scripts/setup.sh
 ```
 
-The script writes the settings into `deploy/.env`, runs
-`docker compose up -d --build`, and **waits until the node reports ready**
-(at most 20 minutes):
+Setup checks the data location where possible and warns about SSD wear.
+Docker Desktop, named volumes and remote engines may hide the physical disk.
+The same choice applies to every drive, including unknown devices.
+
+| Choice | Bash | PowerShell | What happens |
+|---|---|---|---|
+| **manual** (default) | `--manual` | `-Startup Manual` | Leave the configured stack stopped. Start later with `docker compose up -d`. |
+| **once** | `--start-once` | `-Startup Once` | Start in the background now, with automatic restart off. |
+| **auto** | `--autostart` | `-Startup Auto` | Start now and when Docker restarts unless explicitly stopped. |
+
+With no terminal or a blank or unrecognized answer, setup chooses manual.
+This stops a previously running stack. Setup saves the restart policy in
+`deploy/.env`. Direct Compose commands do not prompt. Use `docker compose stop`
+to stop the stack. When starting, setup waits up to 20 minutes for readiness.
 
 ```
 Dashboard + RPC: http://127.0.0.1:8545  (open it in a browser)
@@ -408,40 +424,59 @@ For scripts and monitoring:
   network, and a `{startingBlock, currentBlock, highestBlock}` object while
   catching up.
 
-**Start time:** every start (first or later) checkpoint-syncs lighthouse to
-the current finalized block; in testing the node was **ready 42 s** after
-`docker compose up`. See *Disk space* for why every start is a fresh
-checkpoint.
+## Disk space and writes (RPC mode)
 
-## Disk space (RPC mode)
+In [#54](https://github.com/TheDarkLightX/LitePulse/issues/54), the previous
+launcher recorded **434 GB of Lighthouse container writes in 47.6 hours**
+at a **1,000 MiB** threshold, with eight resets. The execution container
+wrote 0.3 GB. The 2,000 MiB default and native write rates remain unmeasured.
+Block I/O and database size measure different things. Continuous writes can
+wear an SSD even if free space barely changes.
 
-| Part | At a fresh start | Maximum | What bounds it |
+| Part | At a fresh start | Approximate threshold | What bounds it |
 |---|---|---|---|
-| Consensus database (lighthouse) | ~0.15 GB | ~2.0 GB | `LH_DB_BUDGET_MB=2000`: past it, lighthouse restarts from a fresh checkpoint (~40 s without RPC) |
+| Consensus database (lighthouse) | ~0.15 GB | ~2.0 GB | `LH_DB_BUDGET_MB=2000` stops Lighthouse above the threshold. Detection can lag by a check interval. |
 | Verified state cache | grows with use | ~1.1–1.6 GB on disk | `CACHE_MAX_BYTES` (rpc default 1 GiB, two generations evicted wholesale) |
 | Recent blocks, receipts, peers | ~0.1 GB | ~0.1 GB | fixed windows (8192 headers, 1024 blocks) |
 | **Chain data total** | **~0.25 GB** | **~3.5–4 GB** | hard stop at `TOTAL_DISK_LIMIT` (rpc default 8 GB); the execution folder alone is capped at 3 GiB |
 | Docker images + build cache | ~2.5 GB | ~2.5 GB | lighthouse 0.4 GB + pulselite 0.2 GB + Go build image 1.3 GB (measured with `golang:1.24-bookworm`; the trixie build image was not re-measured) and its cache (`docker builder prune -af` and `docker image rm golang:1.27-trixie` free ~1.5–2 GB after the first build) |
 
-**Restarts:** in RPC mode lighthouse starts from a **fresh checkpoint sync
-every time** (`LH_FRESH_START=true`): it downloads the current finalized
-state (~18 MB) from `checkpoint.pulsechain.com` and is ready in ~40 s, no
-matter how long the node was off. That way no consensus history accumulates
-between sessions, and there's no long catch-up after days offline. The lite
-node keeps its cache and block window across restarts.
+**A storage stop takes RPC offline as the head goes stale.** The first
+start uses checkpoint sync. Further starts reuse the database and may
+need time to catch up. Lighthouse-Pulse v2.5.1 still tries to backfill
+roughly 17 weeks of blocks, which can exceed the default threshold. The
+launcher checks before starting and every 300 seconds. It keeps the data
+and records the reason in `litepulse-storage-stop` under Lighthouse's data
+directory. Even an automatic restart respects that marker. Legacy settings
+of `LH_FRESH_START=true` no longer trigger deletion.
 
-Without these settings, lighthouse back-fills ~17 weeks of beacon blocks
-(~5 GB, ~210 MB/hour at ~12 slots/s) and then grows ~60 MB/day forever
-(every new block plus an ~18 MB state snapshot per ~23 h). That's fine for
-validators, which is why the experimental validator modes turn both
-settings off (`LH_FRESH_START=false`, `LH_DB_BUDGET_MB=0`).
+**Recovery.** Stop the stack and read `docker compose logs lighthouse`.
+Review available storage, the total limit and the settings in `deploy/.env`
+before allowing more writes. To resume an oversized database, choose a
+threshold above its current size that fits the total budget. Remove only
+the stop marker after addressing the cause. For the Compose volume, run
+these commands from `deploy/` with the Lighthouse profile active.
 
-Smaller footprint: `LH_DB_BUDGET_MB=1000` (re-checkpoints about every 4 h of
-uptime instead of every ~9 h) and `CACHE_MAX_BYTES=512MiB` keep chain data
-under ~2 GB. Set them in `deploy/.env` and run `docker compose up -d`: the
-setup scripts write `LH_DB_BUDGET_MB=2000` (0 in the validator modes) on every
-run, together with `PULSELITE_MODE`, `PULSELITE_EXPERIMENTAL_VALIDATOR`,
-`LH_FRESH_START`, `LIGHTHOUSE_EXTRA_FLAGS`, `COMPOSE_PROFILES` and `RPC_BIND`.
+```sh
+docker compose stop
+docker compose run --rm --no-deps --entrypoint cat lighthouse /blockchain/consensus/lighthouse/litepulse-storage-stop
+# After reviewing the stop and adjusting the limits
+docker compose run --rm --no-deps --entrypoint rm lighthouse /blockchain/consensus/lighthouse/litepulse-storage-stop
+docker compose up -d
+```
+
+`LH_WRITE_BUDGET_MB` optionally stops the RPC launcher after a chosen
+number of MiB of Linux process writes. It samples `/proc` approximately every
+10 seconds and includes child restarts. It can overshoot and resets when the
+launcher itself restarts. It defaults to 0 (off). The soak scripts use 8,192
+MiB per launcher unless a positive limit is set and turn off container
+autostart during the run. This is an experiment cutoff, not a drive rating.
+
+`LH_RANGE_SECONDS` optionally limits block range requests to 32 slots per
+peer per configured interval. It also slows forward catch-up. Leave it at
+0 for stock behaviour. Neither option disables backfill. RPC storage stops
+and throttling do not apply to validator or full mode.
+
 Lighthouse's own debug log files are disabled (`--logfile-max-number=0`).
 Docker keeps at most 3 × 10 MB of console logs for the execution and
 lighthouse containers and 3 × 50 MB for prysm; the proxy and validator
@@ -590,7 +625,7 @@ validates payloads and builds blocks.
 | Headers | eth `GetBlockHeaders` | by hash, or parent-hash linkage to a consensus-trusted header |
 | Bodies / receipts | eth `GetBlockBodies` / `GetReceipts` | transactions/withdrawals/uncles roots, receipts root |
 | Deposit logs | headers (bloom filter) + receipts of matching blocks | header chain linked back from the finalized block; receipts root |
-| Checkpoint state (consensus client) | `checkpoint.pulsechain.com`, at every start in rpc mode (`LH_FRESH_START=true`), otherwise at the first start | weak-subjectivity checkpoint (inherent to checkpoint sync) |
+| Checkpoint state (consensus client) | `checkpoint.pulsechain.com`, on initial sync | weak-subjectivity checkpoint (inherent to checkpoint sync) |
 
 No RPC provider is contacted. `--upstream` can opt in to RPC endpoints
 instead of p2p (same verification), but is empty by default.

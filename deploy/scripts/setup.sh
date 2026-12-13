@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One-command startup of the PulseChain Lite RPC:
 #   ./scripts/setup.sh [--lan] [--proxy] [lighthouse|prysm] [--no-wait]
+#   [--manual | --start-once | --autostart]
 # Experimental validator modes (blocks not yet validated within the slot):
 #   ./scripts/setup.sh validator|full --experimental-validator [--validator]
 set -euo pipefail
@@ -13,6 +14,7 @@ VALIDATOR=0
 EXPERIMENTAL=0
 LAN=0
 WAIT=1
+STARTUP=""
 WAIT_MINUTES=20
 for arg in "$@"; do
   case "$arg" in
@@ -23,6 +25,9 @@ for arg in "$@"; do
     --validator) VALIDATOR=1 ;;
     --experimental-validator) EXPERIMENTAL=1 ;;
     --no-wait) WAIT=0 ;;
+    --manual|--start-once|--autostart)
+      [ -z "$STARTUP" ] || { echo "Choose only one startup mode" >&2; exit 2; }
+      case "$arg" in --manual) STARTUP=manual ;; --start-once) STARTUP=once ;; --autostart) STARTUP=auto ;; esac ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -52,23 +57,61 @@ set_env() {
     printf '\n%s=%s\n' "$1" "$2" >> .env
   fi
 }
+# Probe the data mount, not the directory containing this installer. Docker
+# Desktop and remote engines can hide the physical backing device.
+DATA_DIR=${DATA_DIR:-$(sed -n 's/^DATA_DIR=//p' .env | tr -d '\r')}
+DATA_DIR=${DATA_DIR:-./data}
+kind="unknown (may be SSD)"
+endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}
+case "$endpoint" in
+  unix://*)
+    case "$DATA_DIR" in
+      .*|/*) storage=$DATA_DIR ;;
+      pulselite-data)
+        storage=$(docker volume inspect --format '{{.Mountpoint}}' "${COMPOSE_PROJECT_NAME:-pulselite}_pulselite-data" 2>/dev/null ||
+          docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+        [ -d "$storage" ] || storage="" ;;
+      *) storage="" ;;
+    esac
+    if [ -n "$storage" ]; then kind=$(sh scripts/storage-kind.sh "$storage/consensus/lighthouse/beacon"); fi ;;
+esac
+echo "Chain data in $DATA_DIR on $kind storage." >&2
+echo "Continuous writes can wear out an SSD even with a small database." >&2
+echo "An earlier 1,000 MiB Docker test wrote 434 GB in 47.6 hours. Your rate may differ." >&2
+if [ -z "$STARTUP" ] && [ -t 0 ] && [ -t 2 ]; then
+  echo "manual = leave stopped (stops existing services), once = run in the background until stopped or rebooted" >&2
+  echo "auto = run now and automatically when Docker restarts unless stopped" >&2
+  read -r -p "Type manual, once or auto [manual] " STARTUP || STARTUP=manual
+fi
+# Override any inherited policy for this run as well as saving the choice.
+case "$STARTUP" in
+  auto) export LITEPULSE_RESTART=unless-stopped ;;
+  once) export LITEPULSE_RESTART=no ;;
+  *) STARTUP=manual; export LITEPULSE_RESTART=no ;;
+esac
+# Stop the old selection before changing .env, including services from the
+# optional Rust overlay. An omitted profile must not retain autostart.
+previous=${COMPOSE_PROFILES:-$(sed -n 's/^COMPOSE_PROFILES=//p' .env | tr -d '\r')}
+if [ "$STARTUP" = manual ] || [ "$previous" != "$PROFILES" ]; then
+  docker compose -f docker-compose.yml -f docker-compose.litepulse.yml --profile '*' stop ||
+    docker_fail "Could not stop the previous stack. Settings are unchanged."
+fi
+export COMPOSE_PROFILES="$PROFILES"
+set_env LITEPULSE_RESTART "$LITEPULSE_RESTART"
 set_env PULSELITE_MODE "$MODE"
 if [ "$NEEDS_EXP" = 1 ]; then
   set_env PULSELITE_EXPERIMENTAL_VALIDATOR true
   set_env LIGHTHOUSE_EXTRA_FLAGS ""
-  set_env LH_FRESH_START false
-  set_env LH_DB_BUDGET_MB 0
 else
   set_env PULSELITE_EXPERIMENTAL_VALIDATOR false
   set_env LIGHTHOUSE_EXTRA_FLAGS "--disable-deposit-contract-sync"
-  set_env LH_FRESH_START true
-  set_env LH_DB_BUDGET_MB 2000
+  # Older validator setups left a zero budget in .env.
+  if grep -q '^LH_DB_BUDGET_MB=0$' .env; then set_env LH_DB_BUDGET_MB 2000; fi
 fi
 set_env COMPOSE_PROFILES "$PROFILES"
 if [ "$LAN" = 1 ]; then set_env RPC_BIND 0.0.0.0; else set_env RPC_BIND 127.0.0.1; fi
 
 # A host-path DATA_DIR gets its JWT here; a named volume gets it from pulselite.
-DATA_DIR=$(grep '^DATA_DIR=' .env | cut -d= -f2- | tr -d '\r')
 case "$DATA_DIR" in
   .*|/*)
     mkdir -p "$DATA_DIR"
@@ -78,6 +121,12 @@ case "$DATA_DIR" in
     fi ;;
 esac
 
+if [ "$STARTUP" = manual ]; then
+  docker compose create --build
+  echo "Configured and stopped. Automatic startup is off. Run 'docker compose up -d' to start."
+  exit 0
+fi
+echo "Stop the stack with 'docker compose stop'. Restart policy: $LITEPULSE_RESTART"
 echo "Starting PulseChain Lite: mode=${MODE} consensus=${CL} profiles=${PROFILES}"
 docker compose up -d --build ||
   docker_fail "Starting the containers failed (see the messages above). Fix the problem and run setup again."

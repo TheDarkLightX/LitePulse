@@ -25,7 +25,7 @@ services:
       context: ..
       dockerfile: pulselite/Dockerfile
     image: pulselite:local
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     stop_grace_period: 1m
     volumes:
       - ${DATA_DIR:-./data}:/blockchain
@@ -61,7 +61,7 @@ services:
   lighthouse:
     image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
     profiles: ["lighthouse"]
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     stop_grace_period: 3m
     depends_on:
       execution:
@@ -76,11 +76,18 @@ services:
       - "13000:13000"
       - "13000:13000/udp"
       - "127.0.0.1:${BEACON_API_PORT:-3500}:3500"
-    # lighthouse-run.sh starts "lighthouse bn" and keeps its database bounded
-    # in rpc mode (fresh checkpoint sync on start / when over budget).
+    # An auto-starting container parks on a storage stop. Surface that state
+    # without allowing the restart policy to launch another beacon process.
+    healthcheck:
+      test: ["CMD-SHELL", "test ! -e /tmp/litepulse-lighthouse-stopped"]
+      interval: 30s
+      retries: 1
     entrypoint: ["/bin/sh", "/opt/pulselite/lighthouse-run.sh"]
     environment:
-      LH_FRESH_START: ${LH_FRESH_START:-true}
+      LH_MODE: ${PULSELITE_MODE:-rpc}
+      LH_RESTART_POLICY: ${LITEPULSE_RESTART:-no}
+      LH_WRITE_BUDGET_MB: ${LH_WRITE_BUDGET_MB:-0}
+      LH_RANGE_SECONDS: ${LH_RANGE_SECONDS:-0}
       LH_DB_BUDGET_MB: ${LH_DB_BUDGET_MB:-2000}
       LH_CHECK_SECONDS: ${LH_CHECK_SECONDS:-300}
       CL_TARGET_PEERS: ${CL_TARGET_PEERS:-50}
@@ -96,7 +103,7 @@ services:
   prysm:
     image: registry.gitlab.com/pulsechaincom/prysm-pulse/beacon-chain:${PRYSM_PULSE_VERSION:-v2.3.0}
     profiles: ["prysm"]
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     stop_grace_period: 3m
     depends_on:
       execution:
@@ -133,7 +140,7 @@ services:
   proxy:
     image: nginx:1.27-alpine
     profiles: ["proxy"]
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     depends_on:
       - execution
     volumes:
@@ -149,7 +156,7 @@ services:
   validator:
     image: registry.gitlab.com/pulsechaincom/lighthouse-pulse:${LIGHTHOUSE_PULSE_VERSION:-v2.5.1}
     profiles: ["validator"]
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     volumes:
       - ${DATA_DIR:-./data}:/blockchain
     command:
@@ -163,7 +170,7 @@ services:
   validator-prysm:
     image: registry.gitlab.com/pulsechaincom/prysm-pulse/validator:${PRYSM_PULSE_VERSION:-v2.3.0}
     profiles: ["validator-prysm"]
-    restart: unless-stopped
+    restart: "${LITEPULSE_RESTART:-no}"
     volumes:
       - ${DATA_DIR:-./data}:/blockchain
     command:

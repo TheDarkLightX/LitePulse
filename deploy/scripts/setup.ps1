@@ -1,5 +1,5 @@
 # One-command startup of the PulseChain Lite RPC:
-#   .\scripts\setup.ps1 [-Lan] [-Proxy] [-Consensus lighthouse|prysm] [-NoWait]
+#   .\scripts\setup.ps1 [-Lan] [-Proxy] [-Consensus lighthouse|prysm] [-NoWait] [-Startup Manual|Once|Auto]
 # Experimental validator modes (blocks not yet validated within the slot):
 #   .\scripts\setup.ps1 -Mode validator|full -ExperimentalValidator [-Validator]
 param(
@@ -10,7 +10,8 @@ param(
     [switch]$Validator,
     [switch]$ExperimentalValidator,
     [switch]$NoWait,
-    [int]$WaitMinutes = 20
+    [int]$WaitMinutes = 20,
+    [ValidateSet("Manual", "Once", "Auto")] [string]$Startup
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
@@ -40,17 +41,60 @@ function Set-EnvValue([string]$key, [string]$value) {
         $script:envText = $script:envText.TrimEnd() + "`n$key=$value`n"
     }
 }
+# A named Docker Desktop volume lives in a VM. Only label a host disk
+# when the bind mount resolves to a single identifiable physical disk.
+$dataDir = if ($env:DATA_DIR) { $env:DATA_DIR } else {
+    ([regex]::Match($envText, "(?m)^DATA_DIR=(.*)$").Groups[1].Value).Trim()
+}
+if (-not $dataDir) { $dataDir = "./data" }
+$kind = "unknown (may be SSD)"
+if ($dataDir -match '^(\.|/|[A-Za-z]:)' -and -not $env:DOCKER_HOST) {
+    try {
+        $drive = [IO.Path]::GetPathRoot($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dataDir))
+        $disk = Get-Partition -DriveLetter $drive[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop
+        if ($disk.SerialNumber) {
+            $physical = @(Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.SerialNumber -eq $disk.SerialNumber })
+            if ($physical.Count -eq 1 -and $physical[0].MediaType -in @("SSD", "HDD")) {
+                $kind = [string]$physical[0].MediaType
+            }
+        }
+    } catch { $kind = "unknown (may be SSD)" }
+}
+Write-Warning "Chain data in $dataDir on $kind storage. Continuous writes can wear out an SSD even with a small database."
+Write-Warning "An earlier 1,000 MiB Docker test wrote 434 GB in 47.6 hours. Your rate may differ."
+if (-not $Startup) {
+    $Startup = "Manual"
+    if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+        Write-Host "Manual leaves services stopped (stops an existing stack). Once runs in the background until stopped or rebooted."
+        Write-Host "Auto runs now and when Docker restarts unless stopped."
+        try {
+            $answer = Read-Host "Type Manual, Once or Auto [Manual]"
+            if ($answer -in @("Once", "Auto")) { $Startup = $answer }
+        } catch { $Startup = "Manual" }
+    }
+}
+$env:LITEPULSE_RESTART = if ($Startup -eq "Auto") { "unless-stopped" } else { "no" }
+# Stop all previous profiles before replacing the selection in .env.
+$previous = if ($env:COMPOSE_PROFILES) { $env:COMPOSE_PROFILES } else {
+    ([regex]::Match($envText, "(?m)^COMPOSE_PROFILES=(.*)$").Groups[1].Value).Trim()
+}
+if ($Startup -eq "Manual" -or $previous -ne ($profiles -join ",")) {
+    docker compose -f docker-compose.yml -f docker-compose.litepulse.yml --profile '*' stop
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not stop the previous stack. Settings are unchanged." }
+}
+$env:COMPOSE_PROFILES = $profiles -join ","
+Set-EnvValue "LITEPULSE_RESTART" $env:LITEPULSE_RESTART
 Set-EnvValue "PULSELITE_MODE" $Mode
 Set-EnvValue "PULSELITE_EXPERIMENTAL_VALIDATOR" $(if ($experimental) { "true" } else { "false" })
 Set-EnvValue "LIGHTHOUSE_EXTRA_FLAGS" $(if ($experimental) { "" } else { "--disable-deposit-contract-sync" })
-Set-EnvValue "LH_FRESH_START" $(if ($experimental) { "false" } else { "true" })
-Set-EnvValue "LH_DB_BUDGET_MB" $(if ($experimental) { "0" } else { "2000" })
+if (-not $experimental -and $envText -match "(?m)^LH_DB_BUDGET_MB=0\r?$") {
+    Set-EnvValue "LH_DB_BUDGET_MB" "2000"
+}
 Set-EnvValue "COMPOSE_PROFILES" ($profiles -join ",")
 Set-EnvValue "RPC_BIND" $(if ($Lan) { "0.0.0.0" } else { "127.0.0.1" })
 [IO.File]::WriteAllText($EnvFile, $envText)
 
 # A host-path DATA_DIR gets its JWT here; a named volume gets it from pulselite.
-$dataDir = ([regex]::Match($envText, "(?m)^DATA_DIR=(.*)$").Groups[1].Value).Trim()
 if ($dataDir -match '^(\.|/|[A-Za-z]:)') {
     $DataPath = if ([IO.Path]::IsPathRooted($dataDir)) { $dataDir } else { Join-Path $Root $dataDir }
     New-Item -ItemType Directory -Force -Path $DataPath | Out-Null
@@ -63,6 +107,13 @@ if ($dataDir -match '^(\.|/|[A-Za-z]:)') {
     }
 }
 
+if ($Startup -eq "Manual") {
+    docker compose create --build
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not prepare the containers." }
+    Write-Host "Configured and stopped. Automatic startup is off. Run 'docker compose up -d' to start."
+    exit 0
+}
+Write-Host "Stop with 'docker compose stop'. Restart policy: $env:LITEPULSE_RESTART"
 Write-Host "Starting PulseChain Lite: mode=$Mode consensus=$Consensus profiles=$($profiles -join ',')"
 docker compose up -d --build
 if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Starting the containers failed (see the messages above). Fix the problem and run setup again." }

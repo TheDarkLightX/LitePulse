@@ -5,7 +5,7 @@
 # (only time with the stack up counts). Pass --fresh to start over.
 # Auto-resume after reboot, e.g.:  @reboot cd /path/deploy && ./scripts/soak.sh >>data/soak-run.log 2>&1
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 mkdir -p data
 HOURS="${1:-4}"; INTERVAL="${2:-10}"; LIMIT="${3:-25GB}"
 STATE=data/soak-state
@@ -23,8 +23,22 @@ save() { printf 'acc=%s\nsamples=%s\ninterruptions=%s\nlast=%s\ncomplete=%s\n' "
 maxgap=$((INTERVAL * 120 + 120))
 
 until docker info >/dev/null 2>&1; do sleep 5; done
+# Apply the launcher guard even if the stack was already running. Never
+# promote the soak to a background job on reboot. Prefer a configured limit.
+configured=$(sed -n 's/^LH_WRITE_BUDGET_MB=//p' .env | tr -d '\r')
+export LH_WRITE_BUDGET_MB=${LH_WRITE_BUDGET_MB:-${configured:-0}}
+if [ "$LH_WRITE_BUDGET_MB" = 0 ]; then LH_WRITE_BUDGET_MB=8192; fi
+export LITEPULSE_RESTART=no
+echo "Lighthouse RPC write limit per launcher: $LH_WRITE_BUDGET_MB MiB" | tee -a "$LOG"
+docker compose up -d || exit 1
 while :; do
-  docker compose ps --status running --services | grep -q execution || docker compose up -d >/dev/null
+  if ! docker compose ps --status running --services | grep -qx prysm; then
+    if ! docker compose exec -T lighthouse sh -c 'test ! -e /blockchain/consensus/lighthouse/litepulse-storage-stop'; then
+      save
+      echo "FAIL: Lighthouse stopped or reached a storage limit. Check docker compose logs lighthouse." | tee -a "$LOG"
+      exit 1
+    fi
+  fi
   now=$(date +%s)
   if [ "$last" -gt 0 ]; then
     gap=$((now - last))

@@ -6,6 +6,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY third_party/ third_party/
 COPY deploy/consensus/lighthouse-run.sh deploy/consensus/lighthouse-run.sh
+COPY deploy/scripts/storage-kind.sh deploy/scripts/storage-kind.sh
 COPY pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
 RUN cargo build --locked --release -p litepulse && strip target/release/litepulse
 

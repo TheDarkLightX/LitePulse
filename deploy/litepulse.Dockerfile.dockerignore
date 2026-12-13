@@ -7,6 +7,7 @@
 !third_party/
 !third_party/**
 !deploy/consensus/lighthouse-run.sh
+!deploy/scripts/storage-kind.sh
 !pulselite/vendor/github.com/ethereum/go-ethereum/params/bootnodes.go
 !LICENSE.txt
 **/target
