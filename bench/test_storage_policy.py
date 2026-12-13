@@ -50,6 +50,10 @@ class StorageTest(Sandbox):
         shutil.copytree(DEPLOY / "scripts", root / "scripts")
         shutil.copy(DEPLOY / ".env", root)
         self.stub("docker", '''echo "$LITEPULSE_RESTART $*" >> "$TEST_ROOT/docker.log"
+case "$*" in
+  *" stop") grep '^COMPOSE_PROFILES=' .env >> "$TEST_ROOT/docker.log"
+             if [ "$STOP_FAIL" = yes ]; then exit 1; fi ;;
+esac
 case "$1 $2" in
   "context inspect") echo unix:///var/run/docker.sock ;;
   "volume inspect") echo "$TEST_ROOT" ;;
@@ -70,6 +74,8 @@ esac''')
                     cmd = ["bash", root / "scripts/setup.sh", "--no-wait"]
                     if choice:
                         cmd += [{"manual": "--manual", "once": "--start-once", "auto": "--autostart"}[choice]]
+                if choice == "auto":
+                    cmd.append("-Proxy" if powershell else "--proxy")
                 result = subprocess.run(cmd, input="auto\n", text=True, env=self.env,
                                         capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -81,9 +87,44 @@ esac''')
                 if run:
                     self.assertIn(f"{policy} compose up -d --build", operations)
                 else:
-                    self.assertIn("no compose stop", operations)
+                    self.assertIn("docker-compose.litepulse.yml --profile * stop", operations)
+                    if choice == "manual":
+                        self.assertIn("COMPOSE_PROFILES=lighthouse,proxy", operations)
+                        self.assertIn("COMPOSE_PROFILES=lighthouse\n", (root / ".env").read_text())
                     self.assertIn("no compose create --build", operations)
                     self.assertNotIn("compose up", operations)
+
+        # An unsuccessful stop must not discard the old profile or create a new stack.
+        before = (root / ".env").read_bytes()
+        manual = cmd[:-1] + (["Manual"] if powershell else ["--manual"])
+        failed = subprocess.run(manual, env={**self.env, "STOP_FAIL": "yes"},
+                                capture_output=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual((root / ".env").read_bytes(), before)
+        self.assertNotIn("compose create", log.read_text())
+
+    def test_unchanged_peers_are_not_rewritten(self):
+        # Run the launcher's actual Perl merge with fixed REST responses.
+        function = LAUNCHER.read_text().split("save_peers() {", 1)[1].split("\n}", 1)[0]
+        script = 'api() { cat; }\nsave_peers() {' + function + '\n}\nsave_peers'
+        peers = self.root / "known-peers.txt"
+
+        def save(address):
+            data = '{"data":[{"peer_id":"one","last_seen_p2p_address":"' + address + '"}]}'
+            subprocess.run(["sh", "-c", script], input=data, text=True, check=True,
+                           env={**self.env, "PEERS": str(peers)})
+
+        peers.write_text("two /ip4/127.0.0.2/tcp/1/p2p/two\nthree /ip4/127.0.0.3/tcp/1/p2p/three\n")
+        save("/ip4/127.0.0.1/tcp/1")
+        os.utime(peers, (1, 1))
+        before = peers.stat()
+        save("/ip4/127.0.0.1/tcp/1")
+        self.assertEqual((peers.stat().st_ino, peers.stat().st_mtime_ns),
+                         (before.st_ino, before.st_mtime_ns))
+        save("/ip4/127.0.0.1/tcp/2")
+        self.assertEqual(peers.read_text().splitlines(), [
+            "one /ip4/127.0.0.1/tcp/2/p2p/one", "two /ip4/127.0.0.2/tcp/1/p2p/two",
+            "three /ip4/127.0.0.3/tcp/1/p2p/three"])
 
     def test_bash_setup(self):
         self.setup_stack()

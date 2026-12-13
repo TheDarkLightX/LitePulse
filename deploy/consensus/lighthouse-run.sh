@@ -50,7 +50,7 @@ api() {
 # when no peer is connected.
 save_peers() {
   api "/eth/v1/node/peers?state=connected&direction=outbound" | perl -e '
-    my $f = shift; local $/; my $j = <STDIN> // "";
+    my $f = shift; my $j = do { local $/; <STDIN> // "" };
     my (@out, %seen);
     while ($j =~ /\{[^{}]*\}/g) {
       my $o = $&;

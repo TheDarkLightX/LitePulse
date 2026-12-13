@@ -74,6 +74,15 @@ if (-not $Startup) {
     }
 }
 $env:LITEPULSE_RESTART = if ($Startup -eq "Auto") { "unless-stopped" } else { "no" }
+# Stop all previous profiles before replacing the selection in .env.
+$previous = if ($env:COMPOSE_PROFILES) { $env:COMPOSE_PROFILES } else {
+    ([regex]::Match($envText, "(?m)^COMPOSE_PROFILES=(.*)$").Groups[1].Value).Trim()
+}
+if ($Startup -eq "Manual" -or $previous -ne ($profiles -join ",")) {
+    docker compose -f docker-compose.yml -f docker-compose.litepulse.yml --profile '*' stop
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not stop the previous stack. Settings are unchanged." }
+}
+$env:COMPOSE_PROFILES = $profiles -join ","
 Set-EnvValue "LITEPULSE_RESTART" $env:LITEPULSE_RESTART
 Set-EnvValue "PULSELITE_MODE" $Mode
 Set-EnvValue "PULSELITE_EXPERIMENTAL_VALIDATOR" $(if ($experimental) { "true" } else { "false" })
@@ -99,8 +108,6 @@ if ($dataDir -match '^(\.|/|[A-Za-z]:)') {
 }
 
 if ($Startup -eq "Manual") {
-    docker compose stop
-    if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not stop the previous stack." }
     docker compose create --build
     if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not prepare the containers." }
     Write-Host "Configured and stopped. Automatic startup is off. Run 'docker compose up -d' to start."

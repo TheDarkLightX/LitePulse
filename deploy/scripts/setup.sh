@@ -89,6 +89,14 @@ case "$STARTUP" in
   once) export LITEPULSE_RESTART=no ;;
   *) STARTUP=manual; export LITEPULSE_RESTART=no ;;
 esac
+# Stop the old selection before changing .env, including services from the
+# optional Rust overlay. An omitted profile must not retain autostart.
+previous=${COMPOSE_PROFILES:-$(sed -n 's/^COMPOSE_PROFILES=//p' .env | tr -d '\r')}
+if [ "$STARTUP" = manual ] || [ "$previous" != "$PROFILES" ]; then
+  docker compose -f docker-compose.yml -f docker-compose.litepulse.yml --profile '*' stop ||
+    docker_fail "Could not stop the previous stack. Settings are unchanged."
+fi
+export COMPOSE_PROFILES="$PROFILES"
 set_env LITEPULSE_RESTART "$LITEPULSE_RESTART"
 set_env PULSELITE_MODE "$MODE"
 if [ "$NEEDS_EXP" = 1 ]; then
@@ -114,7 +122,6 @@ case "$DATA_DIR" in
 esac
 
 if [ "$STARTUP" = manual ]; then
-  docker compose stop
   docker compose create --build
   echo "Configured and stopped. Automatic startup is off. Run 'docker compose up -d' to start."
   exit 0
