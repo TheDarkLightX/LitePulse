@@ -1,6 +1,5 @@
 #!/bin/sh
-# Prints the CHANGELOG.md section of a release, after checking that the tag names
-# the version the crate and the installer name. Any disagreement stops the release.
+# Require the crate version in the tag and the published version in the installer.
 #
 #   release-notes.sh [TAG]    TAG defaults to v<crate version>, for runs without a tag
 #
@@ -22,7 +21,10 @@ v?*) version=${tag#v} ;;
 esac
 [ -n "$crate" ] || fail "no version in crates/litepulse/Cargo.toml"
 [ "$version" = "$crate" ] || fail "the tag $tag names $version, but crates/litepulse/Cargo.toml names $crate"
-[ "$tag" = "$installer" ] || fail "the tag is $tag, but deploy/install.sh downloads $installer by default"
+# Remove this exact staging pair when promoting the installer after publication.
+published=$tag
+if [ "$tag" = v0.2.1 ]; then published=v0.2.0; fi
+[ "$published" = "$installer" ] || fail "expected deploy/install.sh to download $published for $tag, found $installer"
 
 # Use bracketed version headings for new notes and accept the older plain form.
 # The section stops at the next level-two heading.

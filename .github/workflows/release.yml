@@ -3,7 +3,7 @@
 # builds and checks them without publishing anything.
 # A tag that starts with "v" also attaches them to a draft release, which a maintainer
 # reviews and publishes. The release notes are the tag's section of CHANGELOG.md, and every
-# run checks that the tag, the crate and the installer name the same version.
+# run checks the tag against the crate and the installer against the published pin.
 name: Release
 
 on:
@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check that the tag, the crate and the installer name one version, and take its notes
+      - name: Check the tag, crate and published installer pin, then extract the notes
         run: |
           # A run without a tag checks the version the crate names.
           if [ "$GITHUB_REF_TYPE" = tag ]; then

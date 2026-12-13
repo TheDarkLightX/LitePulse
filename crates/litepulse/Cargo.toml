@@ -1,6 +1,6 @@
 [package]
 name = "litepulse"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ publish = false
 alloc-profile = ["dep:allocation-counter"]
 
 [dependencies]
-litepulse-proof-core = { path = "../litepulse-proof-core", version = "0.2.0" }
+litepulse-proof-core = { path = "../litepulse-proof-core", version = "0.2.1" }
 allocation-counter = { version = "=0.8.1", optional = true }
 base64 = "=0.22.1"
 hex = "0.4"

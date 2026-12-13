@@ -1290,7 +1290,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litepulse"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "allocation-counter",
  "base64 0.22.1",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "num-bigint",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-cache-probe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "allocation-counter",
  "litepulse-verify",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-exec-probe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "allocation-counter",
  "litepulse",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-netprobe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "k256",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-peers"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "k256",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-proof-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-serve-probe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "allocation-counter",
  "http-body-util",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-verify"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "litepulse-proof-core",
  "serde_json",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "litepulse-wire"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "concat-kdf",
