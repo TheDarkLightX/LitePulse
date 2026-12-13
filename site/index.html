@@ -101,7 +101,7 @@
       </a>
       <a class="button" href="https://github.com/TheDarkLightX/LitePulse/releases/latest">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
-        Download v0.2.0
+        Releases
       </a>
       <a class="button" href="https://github.com/TheDarkLightX/LitePulse">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>
@@ -317,9 +317,10 @@
           <p>For prerequisites and a walkthrough, <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">read the quick start</a>.</p>
           <p><strong>Continuous writes can wear an SSD.</strong> Check the
             <a href="https://github.com/TheDarkLightX/LitePulse/issues/54">disk write report</a> before leaving
-            the node running. Older releases enable background startup automatically. The updated installer
-            requires a compatible build and asks whether to leave the node stopped, start once or start
-            automatically. Choose <code>once</code> for a single session. Stop it with
+            the node running. The v0.2.0 release automatically starts both services.
+            While it is the default, run the installer below as a regular user with Git, Rust and a C compiler.
+            Type <code>build</code> to compile the fix locally. Then choose whether to leave the node stopped,
+            start once or start automatically. Choose <code>once</code> for a single session. Stop it with
             <code>litepulse service stop</code>.</p>
           <div class="install small">
             <div class="install-head">

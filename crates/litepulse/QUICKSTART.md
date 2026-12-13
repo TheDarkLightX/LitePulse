@@ -12,11 +12,13 @@ database can still cause heavy SSD wear. One earlier Docker run at a
 1,000 MiB threshold wrote 434 GB in 47.6 hours. Native and default rates
 are unknown. See [storage limits](../../README.md#disk-space-and-writes-rpc-mode).
 
-These choices require a build containing this change. An older release
-such as v0.2.0 automatically enabled both services. Until a compatible
-release is published, use a build from this source tree with the
-[unpacked install](#install-from-unpacked-archives). The updated wrapper
-refuses a real install of an older binary.
+**The published v0.2.0 binary enables both services automatically.** While
+that version is pinned, the installer offers to compile the corrected
+code as a regular user. You need Git, a C toolchain and Rust (the repository
+pins 1.97.1 via rustup). Type `build` to allow the download and compilation.
+This uses temporary disk space and writes to the Cargo cache. Press Enter to
+cancel before either step. [Docker setup](../../README.md#quick-start)
+is another option. The startup choice follows the build.
 
 | Type at the prompt | Installer flag | Behaviour |
 | --- | --- | --- |
@@ -28,28 +30,32 @@ Blank or invalid responses and unattended installs default to manual.
 Explicit flags skip the prompt. When starting, the wrapper waits for a
 verified balance or service failure. Ctrl-C ends that wait and leaves
 the services running. Set `LITEPULSE_WAIT=SECONDS` to bound the wait.
-Once a compatible release is available, the regular installer command is
+Run the installer from a terminal with
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
 ```
 
 The installer needs Linux with systemd, `curl` or `wget`, `tar`, `sha256sum`
-and `perl` (Debian and Ubuntu have all of them). It downloads the LitePulse
-release archive and checks it against the checksum file published with the
-release. It downloads lighthouse-pulse v2.5.1 and checks it against a checksum
+and `perl`. The temporary build uses an exact Git commit and the checked-in
+Cargo lockfile. When a newer release is selected, the wrapper checks its
+archive against the published checksum. It downloads lighthouse-pulse
+v2.5.1 and checks it against a checksum
 written in the installer itself. For a transient HTTP error, the installer
 honours a numeric Retry-After or sleeps one second and doubles the delay on
 successive retries. Retry waits are capped at an hour per download.
 The installer's own options:
 
+- `--from-source` opts into the temporary build without a build prompt.
+  It grants no permission to start services. A noninteractive build needs
+  this flag. For a system install, use the archive procedure below.
 - `--archive FILE` installs LitePulse from a release archive already on this
   machine; `FILE.sha256` must sit beside it.
 - `--lighthouse-archive FILE` uses a lighthouse-pulse archive you already
   have. It must match the checksum built into the installer. Both archive
   options also accept the `--archive=FILE` or `--lighthouse-archive=FILE` form.
 - `--no-wait` returns once the services have started.
-- `--dry-run` downloads and checks both archives, prints the two unit files
+- `--dry-run` prepares both programs, prints the two unit files
   the install would write, and exits without binding ports, installing or
   starting services.
 - `-h` or `--help` prints the installer's usage and exits before any check or
@@ -69,7 +75,18 @@ less install.sh
 sh install.sh
 ```
 
-Run as root (for example `curl ... | sudo sh`), the install creates system
+For a system install before the next release, build a local archive **as a
+regular user** from the updated repository root. Inspect the installer
+before running it with elevated privileges.
+
+```sh
+cargo build --release --locked -p litepulse
+tar -czf litepulse-local.tar.gz -C target/release litepulse
+sha256sum litepulse-local.tar.gz > litepulse-local.tar.gz.sha256
+sudo sh deploy/install.sh --archive litepulse-local.tar.gz
+```
+
+Run as root, the installer creates system
 services that run as a `litepulse` account. Auto enables boot startup. systemd
 sandboxes them: they can write only to `/var/lib/litepulse` and their own
 private temporary directories, and they cannot see home directories or devices

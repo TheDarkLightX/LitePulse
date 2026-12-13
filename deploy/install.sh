@@ -12,9 +12,13 @@ manual, once or auto at the prompt. A missing answer installs stopped.
 
 Run as root for system services or as another user for user services.
 Automatic startup is opt-in on each install, including upgrades.
+The v0.2.0 binary lacks these protections. While it is the default, the
+installer offers a local build to non-root users with Git, Rust and a C
+toolchain. Declining or ignoring that separate prompt cancels the install.
 
 Options:
   -h, --help       print this text and exit, before any check or download
+  --from-source    opt in to compiling the pinned v0.2.0 fix as a regular user
   --archive FILE   install LitePulse from a release archive already on this
                    machine; FILE.sha256 must sit beside it
   --lighthouse-archive FILE
@@ -24,7 +28,7 @@ Options:
   --start-once     run now in the background without automatic startup
   --autostart      run now and at boot or login (requests user lingering)
   --no-wait        skip waiting for a verified read when starting
-  --dry-run        download and check both archives, print the two unit
+  --dry-run        prepare the executables, print the two unit
                    files the install would write, and exit without binding
                    ports, installing or starting services
   Service options: --network NAME, --listen IP:PORT, --engine-port PORT,
@@ -67,6 +71,7 @@ lighthouse_local=""
 wait=yes
 dry_run=no
 startup=""
+from_source=no
 # Check option names and arity before doing any archive work. Rust checks
 # the service values against the effective install record.
 want=""
@@ -99,12 +104,16 @@ for arg in "$@"; do
       [ -z "$startup" ] || fail "choose only one of --manual, --start-once or --autostart"
       startup=$arg
       set -- "$@" "$arg" ;;
+    --from-source) from_source=yes ;;
     --no-wait) wait=no ;;
     --dry-run) dry_run=yes && set -- "$@" "$arg" ;;
     *) fail "$arg is not an install option. Run the installer with --help." ;;
   esac
 done
 [ -z "$want" ] || fail "$want needs a value. Run the installer with --help for the accepted format."
+if [ "$from_source" = yes ] && { [ -n "$archive" ] || [ "$LITEPULSE_VERSION" != v0.2.0 ]; }; then
+  fail "--from-source is only for the v0.2.0 transition. Omit --archive and version overrides."
+fi
 case $WAIT in
   *[!0-9]*) fail "LITEPULSE_WAIT must be a whole number of seconds. Set it to a whole number or unset it." ;;
 esac
@@ -163,42 +172,75 @@ fetch() {
 
 started=$(date +%s)
 work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 
-if [ -n "$archive" ]; then
-  [ -f "$archive" ] && [ -f "$archive.sha256" ] ||
-    fail "--archive needs the release archive and its adjacent .sha256 file. Supply both files."
-  cp -- "$archive" "$archive.sha256" "$work/"
-  archive=$(basename "$archive")
+# Temporary bridge until the release pin includes startup consent. Never run
+# the v0.2.0 service installer or start an expensive build without permission.
+if [ -z "$archive" ] && [ "$LITEPULSE_VERSION" = v0.2.0 ]; then
+  echo "LitePulse v0.2.0 starts services automatically and can cause repeated SSD writes." >&2
+  guide=$REPOSITORY/blob/main/crates/litepulse/QUICKSTART.md
+  [ "$(id -u)" != 0 ] || fail "Build as a regular user first, then use --archive for system services. See $guide"
+  for tool in git cargo cc; do
+    command -v "$tool" > /dev/null || fail "The corrected build needs $tool. See $guide for build and Docker options."
+  done
+  if [ "$from_source" != yes ]; then
+    echo "Building the fix downloads source and dependencies and writes temporary build files." >&2
+    answer=""
+    if [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
+      printf 'Type build to compile locally with Git and Cargo, or press Enter to cancel: ' >&2
+      IFS= read -r answer </dev/tty || answer=""
+    fi
+    [ "$answer" = build ] || fail "Nothing installed. Use --from-source to opt in or --archive with a compatible build."
+  fi
+  revision=d512982e3cf7eb1ad68fb6b99bb8198f7092a907
+  echo "Building LitePulse from $revision"
+  (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    git init -q "$work/source"
+    cd "$work/source"
+    git fetch -q --depth=1 "$REPOSITORY.git" "$revision"
+    git checkout -q --detach "$revision"
+    [ "$(git rev-parse HEAD)" = "$revision" ] || fail "Unexpected source revision"
+    cargo build --release --locked -p litepulse --target-dir "$work/target"
+  ) </dev/null
+  litepulse=$work/target/release/litepulse
 else
-  archive=litepulse-$LITEPULSE_VERSION-$arch-unknown-linux-musl.tar.gz
-  echo "Downloading LitePulse $LITEPULSE_VERSION"
-  release=$REPOSITORY/releases/download/$LITEPULSE_VERSION
-  fetch "$release/$archive" "$work/$archive" \
-    || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it), or build from source (QUICKSTART.md)"
-  fetch "$release/$archive.sha256" "$work/$archive.sha256" \
-    || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
-fi
-# Consume exactly one digest and check the archive selected above. Do not
-# let a checksum sidecar choose a different file to hash.
-expected=$(awk '
-  NR == 1 && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ { digest = tolower($1) }
-  END { if (NR != 1 || digest == "") exit 1; print digest }
-' "$work/$archive.sha256") ||
-  fail "The LitePulse checksum file must contain one SHA-256 digest. Use the checksum for the selected release archive."
-actual=$(sha256sum < "$work/$archive")
-[ "${actual%% *}" = "$expected" ] ||
-  fail "LitePulse archive checksum mismatch. Supply the archive and checksum from the same release."
-mkdir "$work/litepulse"
-tar -xzf "$work/$archive" -C "$work/litepulse" ||
-  fail "The LitePulse archive could not be unpacked. Download the release archive again."
-litepulse=$(find "$work/litepulse" -type f -name litepulse)
-case $litepulse in
-  "" | *'
+  if [ -n "$archive" ]; then
+    [ -f "$archive" ] && [ -f "$archive.sha256" ] ||
+      fail "--archive needs the release archive and its adjacent .sha256 file. Supply both files."
+    cp -- "$archive" "$archive.sha256" "$work/"
+    archive=$(basename "$archive")
+  else
+    archive=litepulse-$LITEPULSE_VERSION-$arch-unknown-linux-musl.tar.gz
+    echo "Downloading LitePulse $LITEPULSE_VERSION"
+    release=$REPOSITORY/releases/download/$LITEPULSE_VERSION
+    fetch "$release/$archive" "$work/$archive" \
+      || fail "could not download $release/$archive. Run the installer again later, or pass --archive FILE with that archive downloaded another way (FILE.sha256 beside it), or build from source (QUICKSTART.md)"
+    fetch "$release/$archive.sha256" "$work/$archive.sha256" \
+      || fail "could not download $release/$archive.sha256. Run the installer again later, or pass --archive FILE with the archive and its .sha256 file downloaded another way"
+  fi
+  # Consume exactly one digest and check the archive selected above. Do not
+  # let a checksum sidecar choose a different file to hash.
+  expected=$(awk '
+    NR == 1 && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ { digest = tolower($1) }
+    END { if (NR != 1 || digest == "") exit 1; print digest }
+  ' "$work/$archive.sha256") ||
+    fail "The LitePulse checksum file must contain one SHA-256 digest. Use the checksum for the selected release archive."
+  actual=$(sha256sum < "$work/$archive")
+  [ "${actual%% *}" = "$expected" ] ||
+    fail "LitePulse archive checksum mismatch. Supply the archive and checksum from the same release."
+  mkdir "$work/litepulse"
+  tar -xzf "$work/$archive" -C "$work/litepulse" ||
+    fail "The LitePulse archive could not be unpacked. Download the release archive again."
+  litepulse=$(find "$work/litepulse" -type f -name litepulse)
+  case $litepulse in
+    "" | *'
 '*) fail "The release archive must contain exactly one litepulse executable. Use the packaged archive for this architecture." ;;
-esac
-[ -x "$litepulse" ] ||
-  fail "The release archive's litepulse file is not executable. Use the packaged archive for this architecture."
+  esac
+  [ -x "$litepulse" ] ||
+    fail "The release archive's litepulse file is not executable. Use the packaged archive for this architecture."
+fi
 
 # A planning run catches invalid service values before obtaining the
 # larger consensus archive. It needs no consensus executable.
@@ -228,7 +270,7 @@ tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse" ||
   fail "The lighthouse-pulse archive could not be unpacked. Download the portable archive again."
 [ -f "$work/lighthouse/lighthouse" ] && [ -x "$work/lighthouse/lighthouse" ] ||
   fail "The portable archive needs an executable named lighthouse at its top level. Use the portable archive for this architecture."
-echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
+echo "Prepared LitePulse and checked lighthouse-pulse $(($(date +%s) - started)) s after the start"
 
 # The service command owns startup and the wait. A stopped install never waits.
 if [ "$wait" = yes ] && [ "$dry_run" = no ]; then
