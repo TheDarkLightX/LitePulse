@@ -1,4 +1,4 @@
-//! The status page: one static document that reads `/api/status` from the origin that served it.
+//! One static page polls `/api/status` and sends user-requested RPC lookups to its own origin.
 //!
 //! The page is compiled into the binary and loads nothing from another origin. Its content security
 //! policy admits exactly the page's own script (by hash), its own styles, its inline icon and requests
@@ -117,8 +117,27 @@ mod tests {
             .0;
         assert!(fallback.contains(r#"<a href="api/status">"#));
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml;base64,"));
-        assert_eq!(page.matches("fetch(").count(), 1);
+        assert_eq!(page.matches("fetch(").count(), 2);
         assert!(page.contains("fetch(\"api/status\""));
+        assert!(page.contains("const rpcUrl = location.origin + location.pathname"));
+        let lookup = r#"fetch(rpcUrl, { method: "POST", mode: "same-origin", redirect: "error""#;
+        assert!(page.contains(lookup));
+    }
+
+    #[test]
+    fn lookup_has_a_label_keyboard_control_and_live_feedback() {
+        let page = std::str::from_utf8(PAGE).unwrap();
+        for binding in [
+            r#"for="lookupInput""#,
+            r#"aria-describedby="lookupHelp""#,
+            r#"id="lookupButton" type="button""#,
+            r#"id="lookupMessage" role="status""#,
+            r#"$("lookupInput").addEventListener("input", clearLookup)"#,
+            r#"event.key === "Enter""#,
+            r#"$("lookupButton").addEventListener("click", lookup)"#,
+        ] {
+            assert!(page.contains(binding), "{binding}");
+        }
     }
 
     #[test]
@@ -134,6 +153,7 @@ mod tests {
             "bodiesRange",
             "receiptsRange",
             "traceDrops",
+            "privacyMode",
         ] {
             assert!(overview.contains(&format!(r#"id="{field}""#)), "{field}");
         }
@@ -235,7 +255,11 @@ mod tests {
         // Peer and chain observations are conditional. The route adds trace counts
         // when tracing is enabled.
         const OPTIONAL: [&str; 4] = ["head", "finalized", "p2p", "requestTrace"];
-        let status = Status::new().snapshot(None, Usage::default()).status_json();
+        let privacy = crate::privacy::Policy::default().status(true, true);
+        let status = Status::new()
+            .snapshot(None, Usage::default())
+            .status_with_privacy(&privacy);
+        assert_eq!(status["privacy"]["mode"], "standard");
         let script = std::str::from_utf8(script(PAGE).unwrap()).unwrap();
         let fields = status_fields(script);
         assert!(

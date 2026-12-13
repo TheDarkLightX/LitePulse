@@ -4,7 +4,7 @@
 mod direct_fixture;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     fmt,
     num::NonZeroUsize,
     sync::{Arc, Mutex, RwLock, TryLockError},
@@ -1338,7 +1338,7 @@ fn sha3(params: Option<&[Value]>) -> Result<Value, Error> {
         .and_then(|value| value.strip_prefix("0x"))
         .ok_or(Error::Parameters)?;
     let value = hex::decode(value).map_err(|_| Error::Parameters)?;
-    Ok(json!(format!("0x{}", hex::encode(Keccak.hash(&value)))))
+    Ok(history::data(Keccak.hash(&value)))
 }
 
 fn fee_header(header: &Header) -> Result<FeeHeader, Error> {
@@ -1407,8 +1407,8 @@ struct LogFilter {
     hash: Option<Digest>,
     from: Option<BlockSelector>,
     to: Option<BlockSelector>,
-    addresses: Vec<Address>,
-    topics: Vec<Vec<Digest>>,
+    addresses: Choices<20>,
+    topics: Vec<Choices<32>>,
 }
 
 impl LogFilter {
@@ -1426,14 +1426,14 @@ impl LogFilter {
             .filter(|value| !value.is_null())
             .map(decode_hash)
             .transpose()?;
-        let addresses = choices(value.get("address"))?;
+        let addresses = Choices::parse(value.get("address"))?;
         let topics = match value.get("topics") {
             None | Some(Value::Null) => Vec::new(),
             Some(topics) => topics
                 .as_array()
                 .ok_or(Error::Parameters)?
                 .iter()
-                .map(|term| choices(Some(term)))
+                .map(|term| Choices::parse(Some(term)))
                 .collect::<Result<Vec<_>, _>>()?,
         };
         Ok(Self {
@@ -1497,17 +1497,8 @@ impl LogFilter {
     }
 
     fn matches_bloom(&self, bloom: &[u8; 256]) -> bool {
-        (self.addresses.is_empty()
-            || self
-                .addresses
-                .iter()
-                .any(|address| receipts::bloom_has(bloom, address)))
-            && self.topics.iter().all(|alternatives| {
-                alternatives.is_empty()
-                    || alternatives
-                        .iter()
-                        .any(|topic| receipts::bloom_has(bloom, topic))
-            })
+        self.addresses.matches_bloom(bloom)
+            && self.topics.iter().all(|term| term.matches_bloom(bloom))
     }
 
     fn matches_terms(
@@ -1516,10 +1507,10 @@ impl LogFilter {
         topic_count: usize,
         topic_at: impl Fn(usize) -> Option<Digest>,
     ) -> bool {
-        (self.addresses.is_empty() || address.is_some_and(|key| self.addresses.contains(key)))
-            && topic_count >= self.topics.len()
+        topic_count >= self.topics.len()
+            && self.addresses.matches(address)
             && self.topics.iter().enumerate().all(|(index, options)| {
-                options.is_empty() || topic_at(index).is_some_and(|topic| options.contains(&topic))
+                options.0.is_empty() || options.matches(topic_at(index).as_ref())
             })
     }
 
@@ -1538,13 +1529,64 @@ impl LogFilter {
     }
 }
 
-fn choices<const N: usize>(value: Option<&Value>) -> Result<Vec<[u8; N]>, Error> {
-    let decode = |value: &Value| value.as_str().and_then(fixed_hex).ok_or(Error::Parameters);
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(values)) if values.iter().any(Value::is_null) => Ok(Vec::new()),
-        Some(Value::Array(values)) => values.iter().map(decode).collect(),
-        Some(value) => Ok(vec![decode(value)?]),
+/// An OR within a single address or topic position. Keep the exact bytes
+/// even when the bloom matches. A bloom hit alone never admits a log.
+struct Choices<const N: usize>(Vec<Choice<N>>);
+
+struct Choice<const N: usize> {
+    value: [u8; N],
+    // A request can span many headers. Compute at most once per alternative
+    // and retain short-circuiting for positions that are never reached.
+    bloom: OnceCell<receipts::BloomKey>,
+}
+
+impl<const N: usize> Choices<N> {
+    fn parse(value: Option<&Value>) -> Result<Self, Error> {
+        let values = match value {
+            None | Some(Value::Null) => return Ok(Self(Vec::new())),
+            Some(Value::Array(values)) if values.iter().any(Value::is_null) => {
+                return Ok(Self(Vec::new()));
+            }
+            Some(Value::Array(values)) => values.as_slice(),
+            Some(value) => std::slice::from_ref(value),
+        };
+        // Collect only validated values. A long array of invalid short
+        // terms must not reserve room for a full set of 32-byte keys.
+        let mut choices = values
+            .iter()
+            .map(|value| {
+                let value = value
+                    .as_str()
+                    .and_then(fixed_hex)
+                    .ok_or(Error::Parameters)?;
+                Ok(Choice {
+                    value,
+                    bloom: OnceCell::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        choices.sort_unstable_by_key(|choice| choice.value);
+        choices.dedup_by_key(|choice| choice.value);
+        Ok(Self(choices))
+    }
+
+    fn matches_bloom(&self, bloom: &[u8; 256]) -> bool {
+        self.0.is_empty()
+            || self.0.iter().any(|choice| {
+                choice
+                    .bloom
+                    .get_or_init(|| receipts::BloomKey::new(&choice.value))
+                    .matches(bloom)
+            })
+    }
+
+    fn matches(&self, value: Option<&[u8; N]>) -> bool {
+        self.0.is_empty()
+            || value.is_some_and(|value| {
+                self.0
+                    .binary_search_by(|choice| choice.value.cmp(value))
+                    .is_ok()
+            })
     }
 }
 
@@ -2176,6 +2218,64 @@ mod tests {
             answer("eth_blockNumber"),
             Err(Error::Header(ResolveError::NoHead))
         ));
+    }
+
+    #[test]
+    fn log_filter_reuses_bloom_keys_but_requires_exact_matches() {
+        let address = |n| history::data([n; 20]);
+        let topic = |n| history::data([n; 32]);
+        let filter = LogFilter::parse(&json!({
+            "address": [address(3), address(1), address(3)],
+            "topics": [[topic(5), topic(2), topic(5)], [topic(3), null]],
+        }))
+        .unwrap();
+        assert_eq!(filter.addresses.0.len(), 2);
+        assert_eq!(filter.topics[0].0.len(), 2);
+        // Even a long negative scan never needs to hash the topics.
+        for _ in 0..1024 {
+            assert!(!filter.matches_bloom(&[0; 256]));
+        }
+        assert!(filter.addresses.0.iter().all(|c| c.bloom.get().is_some()));
+        assert!(filter.topics[0].0.iter().all(|c| c.bloom.get().is_none()));
+        // Use a saturated bloom to force false positives, then check the
+        // exact matcher against the unoptimized positional predicate.
+        assert!(filter.matches_bloom(&[0xff; 256]));
+        for a in 0..6 {
+            for t in 0..6 {
+                let log = json!({"address": address(a), "topics": [topic(t), topic(0)]});
+                assert_eq!(
+                    filter.matches(&log),
+                    [1, 3].contains(&a) && [2, 5].contains(&t)
+                );
+            }
+        }
+        assert!(!filter.matches(&json!({"address": address(1), "topics": [topic(5)]})));
+    }
+
+    #[test]
+    fn filtered_log_ranges_keep_receipt_order_and_exact_data() {
+        let (window, blocks) = logged_chain();
+        let history = fixture_budget(&blocks, 4, 4);
+        let ctx = Context::from_window(&window, Requester::Caller);
+        for (block, receipts) in blocks {
+            let block = history.retain_body(block, 0).unwrap();
+            history.retain_receipts(&block, receipts).unwrap();
+        }
+        let params = json!([{"fromBlock": "0x1", "toBlock": "0x3",
+            "address": [history::data([4; 20]), history::data([5; 20]), history::data([4; 20])]}]);
+        let rows = history
+            .answer(Some(ctx), "eth_getLogs", Some(&params))
+            .unwrap()
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, log) in rows.iter().enumerate() {
+            assert_eq!(log["blockNumber"], format!("0x{:x}", index + 1));
+            assert_eq!(log["address"], format!("0x{}", "04".repeat(20)));
+            assert_eq!(log["topics"], json!([]));
+            assert_eq!(log["data"], "0x");
+            assert_eq!(log["removed"], false);
+        }
     }
 
     #[test]

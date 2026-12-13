@@ -227,6 +227,9 @@ impl<'a> CheckedEnvelope<'a> {
         counts: &mut WaveCounts,
         relay: Relay,
     ) -> Result<Digest, Error> {
+        if peers.cover_seed().is_some() {
+            return Err(Error::RelayOff);
+        }
         self.admit(reader, peers, root, deadline, counts)?
             .relay(relay, |admitted| peers.broadcast(admitted, deadline))
     }

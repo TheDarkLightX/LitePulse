@@ -142,6 +142,10 @@ impl Beacon {
         })
     }
 
+    pub fn numeric_loopback(&self) -> bool {
+        self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// Detect an authority that names a LitePulse listener directly.
     /// This check does not resolve external DNS names during startup.
     pub fn points_at(&self, listener: SocketAddr) -> bool {

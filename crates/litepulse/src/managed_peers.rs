@@ -73,6 +73,7 @@ pub struct Config {
     pub remembered: PathBuf,
     pub disk: Arc<DiskGuard>,
     pub discovery: bool,
+    pub proxy: Option<std::net::SocketAddr>,
     pub order: Order,
     pub adaptive: bool,
     pub dial_guard: Option<DialGuard>,
@@ -211,6 +212,7 @@ pub fn run(
         config.dial_guard.clone(),
     )
     .map_err(io::Error::other)?
+    .with_proxy(config.proxy)
     .without_attempt_payloads();
     for peer in &config.fixed {
         pool.offer_configured(peer);

@@ -365,7 +365,10 @@ each program; `eth_blockNumber`, `eth_syncing` and `net_peerCount` describe the
 node's own head, progress and peers (the Go service always answers `0x0` for
 peers); and `net_listening` says whether the node accepts connections, which
 the Go service does on its devp2p port and LitePulse, which only dials out,
-does not. The Go service is the sampler: the machine has no third wallet RPC,
+does not. The Go service has no counterpart to the Rust extension
+`litepulse_getAccount`. The Rust request fixture checks its balance and
+nonce against the two individual reads at the same pinned block.
+The Go service is the sampler: the machine has no third wallet RPC,
 and its changed cache history only matters to speed, which this run does not
 report.
 

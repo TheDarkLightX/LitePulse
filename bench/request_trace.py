@@ -10,7 +10,7 @@ import sys
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
-METHOD = re.compile(r"(?:eth|net|web3|engine)_[A-Za-z0-9]+|unknown")
+METHOD = re.compile(r"(?:eth|net|web3|engine)_[A-Za-z0-9]+|litepulse_getAccount|unknown")
 UINT64 = 1 << 64
 
 

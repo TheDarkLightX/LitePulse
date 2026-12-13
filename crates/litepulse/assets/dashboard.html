@@ -80,7 +80,24 @@ button { min-block-size: var(--target-floor); font: inherit; color: var(--text);
   border: 1px solid var(--control); border-radius: .375rem; padding: .3125rem .625rem; cursor: pointer; }
 button:hover { border-color: var(--accent); }
 button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
-button:disabled { cursor: default; color: var(--dim); }
+button:disabled, button[aria-disabled=true] { cursor: default; color: var(--dim); }
+.lookup { margin-block-end: .75rem; padding: .75rem .875rem; }
+.lookup label { font-weight: 600; }
+.lookup .row { margin-block: .375rem; }
+.lookup input { flex: 1 1 9rem; min-inline-size: 0; font: 1rem/1.4 var(--mono);
+  background: var(--bg); color: var(--text); border: 1px solid var(--control);
+  border-radius: .375rem; padding: .5rem .625rem; }
+.lookup input::placeholder { color: var(--dim); }
+.lookup input[aria-invalid=true] { border-color: var(--bad); }
+.lookup button { min-block-size: 2.625rem; color: var(--accent); font-weight: 600; }
+.lookup button svg { inline-size: 1em; block-size: 1em; vertical-align: -.125em;
+  fill: none; stroke: currentColor; stroke-width: 2; }
+#lookupMessage:not(:empty) { margin-block-start: .75rem; padding-block-start: .625rem;
+  border-block-start: 1px solid var(--line); overflow-wrap: anywhere; font-weight: 600; }
+#lookupFacts:not(:empty) { margin-block-start: .5rem; }
+#lookupFacts div { display: flex; flex-wrap: wrap; gap: .125rem .625rem; }
+#lookupFacts dt { flex: 0 0 6rem; }
+#lookupFacts dd { flex: 1 1 16rem; min-inline-size: 0; font: .8125rem/1.45 var(--mono); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 a { color: var(--accent); }
 .scroll { overflow-x: auto; }
@@ -125,10 +142,30 @@ footer { color: var(--dim); font-size: .8125rem; margin-block-start: 1rem; }
   <div class="panel"><dt>Connected peers</dt><dd id="peers">Waiting for status</dd></div>
   <div class="panel"><dt>Block bodies held</dt><dd id="bodiesRange">Waiting for status</dd></div>
   <div class="panel"><dt>Receipts held</dt><dd id="receiptsRange">Waiting for status</dd></div>
+  <div class="panel"><dt>Execution privacy</dt><dd id="privacyMode">Waiting for status</dd></div>
   <div class="panel"><dt>Request trace</dt><dd id="traceDrops">Waiting for status</dd></div>
 </dl>
 
+<section class="panel lookup" aria-labelledby="lookupLabel">
+  <label id="lookupLabel" for="lookupInput">Account address or transaction hash</label>
+  <div class="row">
+    <input id="lookupInput" type="search" placeholder="0x…" autocomplete="off" autocapitalize="off"
+      spellcheck="false" aria-describedby="lookupHelp" enterkeyhint="search">
+    <button id="lookupButton" type="button">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M12.5 12.5 18 18"/></svg>
+      Look up
+    </button>
+  </div>
+  <p id="lookupHelp" class="hint">Public data only. Never paste a private key. Your node may ask peers for data.</p>
+  <div id="lookupMessage" role="status" aria-atomic="true"></div>
+  <dl id="lookupFacts" class="guidance"></dl>
+</section>
+
 <div class="details">
+  <details class="panel">
+    <summary>What does this privacy mode cover?</summary>
+    <p id="privacyInfo">Waiting for status</p>
+  </details>
   <details class="panel">
     <summary>Readiness checks</summary>
     <div class="detail"><ul id="checks" class="checks"><li>Waiting for status.</li></ul></div>
@@ -267,6 +304,21 @@ function traceDrops(trace) {
   if (trace === undefined) return "Tracing off";
   return count(trace?.dropped) ? int(trace.dropped) + " dropped since start" : "Unavailable";
 }
+function privacyView(p) {
+  const labels = new Map([["standard", "Standard · direct"], ["private", "Private · direct"],
+    ["tor", "Tor · proxy required"], ["strict", "Strict · proxy required"]]);
+  if (!labels.has(p?.mode)) return ["Unknown", "Privacy settings unavailable."];
+  const info = [
+    p.proxyRequired ? "Execution peer connections require the configured proxy. Verify Tor separately." :
+      "Execution peers can see your public IP address.",
+    p.ephemeralIdentity ? "The peer identity changes on restart." : "",
+    "Peer discovery is " + (p.discovery ? "on." : "off."),
+    "Transaction relay is " + (p.transactionRelay ? "on." : "off."),
+    p.mode === "strict" ? "Account misses use three cover lookups. Other uncached state reads may fail." : "",
+    "Peers can recognize account queries. Beacon and wallet connections are separate."
+  ];
+  return [labels.get(p.mode), info.filter(Boolean).join(" ")];
+}
 function render(s) {
   const checks = Array.isArray(s.checks) ? s.checks : [];
   const blockers = checks.filter(c => !c.ok).map(c =>
@@ -278,6 +330,7 @@ function render(s) {
     s.nextAction || "Check litepulse service status.");
   set("version", [s.networkName, s.version ? "v" + s.version : ""].filter(Boolean).join(" · "));
   set("uptime", age(s.uptimeSec));
+  if (walletChainId !== null && walletChainId !== s.chainId) clearLookup();
   walletChainId = count(s.chainId) ? s.chainId : null;
   const walletReady = walletChainId !== null && typeof s.networkName === "string" && typeof s.currencySymbol === "string";
   $("addChain").disabled = !walletReady;
@@ -361,6 +414,9 @@ function render(s) {
   set("bodiesRange", heldRange(w.bodiesFrom, w.bodiesThrough, coverage.canonicalBodies));
   set("receiptsRange", heldRange(w.receiptsFrom, w.receiptsThrough, coverage.canonicalReceipts));
   set("traceDrops", traceDrops(s.requestTrace));
+  const [mode, info] = privacyView(s.privacy);
+  set("privacyMode", mode);
+  set("privacyInfo", info);
   set("logsWin", count(h.number) && count(w.logsFrom) && h.number >= w.logsFrom
     ? "the latest " + int(h.number - w.logsFrom + 1) + " blocks" : "a recent window of blocks");
 }
@@ -411,6 +467,130 @@ $("pause").addEventListener("click", () => {
 });
 
 const rpcUrl = location.origin + location.pathname.replace(/[^/]*$/, "");
+
+// Lookup decisions use only the entered value, the RPC reply and the network unit.
+function lookupRequest(input) {
+  const key = input.trim().toLowerCase();
+  if (/^0x[0-9a-f]{40}$/.test(key))
+    return { jsonrpc: "2.0", id: 1, method: "litepulse_getAccount", params: [key, "latest"] };
+  if (/^0x[0-9a-f]{64}$/.test(key))
+    return { jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: [key] };
+  return null;
+}
+function lookupQuantity(value) {
+  return typeof value === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i.test(value) ? BigInt(value) : null;
+}
+function lookupAmount(wei, symbol) {
+  if (symbol !== "PLS" && symbol !== "tPLS") return wei.toString() + " wei";
+  const digits = wei.toString().padStart(19, "0");
+  const fraction = digits.slice(-18).replace(/0+$/, "");
+  return digits.slice(0, -18) + (fraction ? "." + fraction : "") + " " + symbol;
+}
+function lookupResult(request, reply, symbol) {
+  const invalid = { tone: "bad", message: "The node returned an unexpected reply. Try again." };
+  if (reply?.jsonrpc !== request.jsonrpc || reply.id !== request.id) return invalid;
+  const account = request.method === "litepulse_getAccount";
+  if ("error" in reply) {
+    if ("result" in reply) return invalid;
+    if (reply.error?.code === -32000) return { tone: "wait", message: account
+      ? "Verified state is unavailable. Check readiness and try again."
+      : "Recent block data is unavailable. Try again when the node has caught up." };
+    return { tone: "bad", message: "The node could not answer this request. Check the service version and status." };
+  }
+  const value = reply.result;
+  if (!account && value === null) return { tone: "wait",
+    message: "No match in the recent blocks held by this node. The transaction outcome is unknown." };
+  const hash = text => typeof text === "string" && /^0x[0-9a-f]{64}$/i.test(text);
+  const block = lookupQuantity(value?.blockNumber);
+  if (block === null || !hash(value.blockHash)) return invalid;
+  const at = " at block #" + block.toLocaleString("en-US");
+  const matches = text => typeof text === "string" && text.toLowerCase() === request.params[0];
+  if (account) {
+    const balance = lookupQuantity(value.balance), nonce = lookupQuantity(value.nonce);
+    if (!matches(value.address) || typeof value.exists !== "boolean" || balance === null || nonce === null ||
+        (!value.exists && (balance !== 0n || nonce !== 0n))) return invalid;
+    return { tone: "good", message: lookupAmount(balance, symbol) + at,
+      facts: [["Account", value.exists ? value.address : "Absent from state at this block"],
+              ["Nonce", nonce.toString()], ["Block hash", value.blockHash]] };
+  }
+  const gas = lookupQuantity(value.gasUsed), price = lookupQuantity(value.effectiveGasPrice);
+  if (!matches(value.transactionHash) || gas === null || price === null) return invalid;
+  const facts = [["Gas used", gas.toLocaleString("en-US")], ["Gas cost", lookupAmount(gas * price, symbol)],
+                 ["Block hash", value.blockHash]];
+  if ("status" in value && "root" in value) return invalid;
+  if (value.status === "0x1") return { tone: "good", message: "Transaction succeeded" + at, facts };
+  if (value.status === "0x0") return { tone: "bad", message: "Transaction failed" + at, facts };
+  if (value.status === undefined && hash(value.root))
+    return { tone: "wait", message: "Included" + at + ". This receipt has no execution status.", facts };
+  return invalid;
+}
+
+function lookupFailure(status) {
+  if (status === 503) return { tone: "wait", message: "This node is busy. Try again in a moment." };
+  if (status === 401 || status === 403)
+    return { tone: "bad", message: "This listener denied the lookup. Check its access settings." };
+  return { tone: "bad", message: "The node could not answer the lookup. Check its status and try again." };
+}
+
+// Only an explicit lookup can start a read. Editing the input retires any in-flight reply.
+let activeLookup = null;
+function showLookup({ tone, message, facts = [] }) {
+  $("lookupMessage").className = tone;
+  set("lookupMessage", message);
+  const list = $("lookupFacts");
+  list.replaceChildren();
+  for (const [name, text] of facts) {
+    const row = document.createElement("div");
+    const label = document.createElement("dt"), detail = document.createElement("dd");
+    label.textContent = name; detail.textContent = text;
+    row.append(label, detail); list.append(row);
+  }
+}
+function clearLookup() {
+  activeLookup?.abort(); activeLookup = null;
+  $("lookupButton").removeAttribute("aria-disabled");
+  $("lookupInput").removeAttribute("aria-invalid");
+  showLookup({ tone: "", message: "" });
+}
+async function lookup() {
+  if (activeLookup) return;
+  const request = lookupRequest($("lookupInput").value);
+  if (!request) {
+    $("lookupInput").setAttribute("aria-invalid", "true");
+    showLookup({ tone: "bad", message: "Enter 0x followed by 40 hexadecimal digits for an address or 64 for a transaction hash." });
+    return;
+  }
+  const query = new AbortController();
+  activeLookup = query;
+  $("lookupButton").setAttribute("aria-disabled", "true");
+  showLookup({ tone: "wait", message: "Checking with your node…" });
+  // Allow the node its 25-second RPC budget plus transport time.
+  const timeout = setTimeout(() => query.abort(), 30000);
+  try {
+    const answer = await fetch(rpcUrl, { method: "POST", mode: "same-origin", redirect: "error",
+      cache: "no-store", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request), signal: query.signal });
+    if (activeLookup !== query) return;
+    if (!answer.ok) return showLookup(lookupFailure(answer.status));
+    const reply = await answer.json();
+    if (activeLookup === query) showLookup(lookupResult(request, reply, $("currencySymbol").textContent));
+  } catch (error) {
+    if (activeLookup === query) showLookup({ tone: "bad", message: query.signal.aborted
+      ? "The lookup timed out. Try again." : "Could not read the reply. Check the node and try again." });
+  } finally {
+    clearTimeout(timeout);
+    if (activeLookup === query) {
+      activeLookup = null;
+      $("lookupButton").removeAttribute("aria-disabled");
+    }
+  }
+}
+$("lookupInput").addEventListener("input", clearLookup);
+$("lookupInput").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); lookup(); }
+});
+$("lookupButton").addEventListener("click", lookup);
+
 set("rpcUrl", rpcUrl);
 set("curl", "curl -s " + rpcUrl + " -H 'content-type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}'");
 $("hostNote").hidden = !/^(localhost|127\.|\[::1\])/.test(location.host);

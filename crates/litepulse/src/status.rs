@@ -865,6 +865,12 @@ impl Snapshot {
         )
     }
 
+    pub fn status_with_privacy(&self, privacy: &Value) -> Value {
+        let mut status = self.status_json();
+        status["privacy"] = privacy.clone();
+        status
+    }
+
     pub fn status_json(&self) -> Value {
         let mut status = self.ready_fields();
         let sample = self.consensus.sample;

@@ -640,6 +640,7 @@ fn method_name(method: &str) -> &'static str {
         "eth_mining",
         "eth_sendRawTransaction",
         "eth_syncing",
+        "litepulse_getAccount",
         "net_listening",
         "net_peerCount",
         "net_version",

@@ -42,10 +42,25 @@ fn balance(
     pool: &PeerPool,
     address: Address,
 ) -> Response {
+    state_reply(
+        rpc,
+        window,
+        pool,
+        "eth_getBalance",
+        json!([data(address), "latest"]),
+    )
+}
+
+fn state_reply(
+    rpc: &Rpc,
+    window: &RwLock<HeaderWindow>,
+    pool: &PeerPool,
+    method: &str,
+    params: Value,
+) -> Response {
     let mut context = Context::from_window(window, Requester::Caller);
     context.peers = Some(pool);
-    let request = json!({"jsonrpc": "2.0", "id": "balance", "method": "eth_getBalance",
-        "params": [format!("0x{}", hex::encode(address)), "latest"]});
+    let request = json!({"jsonrpc": "2.0", "id": "read", "method": method, "params": params});
     rpc.respond(
         Request {
             method: "POST",
@@ -226,4 +241,124 @@ fn head_advance_and_pinned_eviction_with_competing_rpc_callers() {
             replay(evict_before_second, wrong_old_proof);
         }
     }
+}
+
+#[test]
+fn account_summary_pins_one_exchange_and_distinguishes_proved_absence() {
+    const ACCOUNT: &[u8] = &[0xc4, 0x07, 0x2a, 0x80, 0x80];
+    let mut authority = fixture_authority();
+    let window = RwLock::new(
+        HeaderWindow::with_authority(WindowConfig::default(), authority.take().unwrap()).unwrap(),
+    );
+    let empty = Keccak.hash(EMPTY_TRIE);
+    let funded = fixture_singleton_root(QUERIED, ACCOUNT);
+    let first = fixture_advance(&mut window.write().unwrap(), empty);
+    let second = fixture_advance(&mut window.write().unwrap(), funded);
+    let pool = loopback_pool(&second, [1]).with_fixture_snap(move |entries, _, _| {
+        let [entry] = entries else {
+            panic!("only one account range expected")
+        };
+        let Snap::GetAccountRange {
+            id, root, origin, ..
+        } = entry.request
+        else {
+            panic!("an account summary must not fetch storage or bytecode")
+        };
+        assert_eq!(origin, Keccak.hash(&QUERIED));
+        let accounts = if root == empty {
+            Vec::new()
+        } else {
+            vec![WireAccount {
+                hash: origin,
+                body: ListItem::decode(ACCOUNT).unwrap(),
+            }]
+        };
+        entry.response = Some(WireResponse {
+            payload: Snap::AccountRange {
+                id,
+                accounts,
+                proof: Vec::new(),
+            }
+            .encode(),
+            empty: root == empty,
+        });
+    });
+    let rpc = rpc(STATE_BYTES);
+    let read = |method, params, waves: &str| {
+        let response = state_reply(&rpc, &window, &pool, method, params);
+        assert!(
+            response
+                .headers
+                .contains(&("x-litepulse-round-trips", waves.into()))
+        );
+        serde_json::from_slice::<Value>(&response.body).unwrap()
+    };
+    let address = data(QUERIED);
+    let latest = json!([address, "latest"]);
+    let method = "litepulse_getAccount";
+    for params in [
+        json!([address]),
+        json!(["0x12", "latest"]),
+        json!([address, "0x00"]),
+        json!([address, "latest", "latest"]),
+    ] {
+        assert_eq!(read(method, params, "0")["error"]["code"], -32602);
+    }
+
+    let summary = read(method, latest.clone(), "1");
+    assert_eq!(
+        summary["result"],
+        json!({
+            "address": address, "exists": true, "balance": "0x2a", "nonce": "0x7",
+            "codeHash": data(Keccak.hash(&[])), "storageRoot": data(empty),
+            "blockNumber": "0x2", "blockHash": data(second.hash()),
+        })
+    );
+    assert_eq!(
+        read("eth_getBalance", latest.clone(), "0")["result"],
+        summary["result"]["balance"]
+    );
+    assert_eq!(
+        read("eth_getTransactionCount", latest.clone(), "0")["result"],
+        summary["result"]["nonce"]
+    );
+    // Both a proved empty trie and the warm slot need no peer for storage.
+    for _ in 0..2 {
+        assert_eq!(
+            read("eth_getStorageAt", json!([address, "0x0", "latest"]), "0")["result"],
+            data([0; 32])
+        );
+    }
+    let old = json!([address, {"blockHash": data(first.hash()), "requireCanonical": true}]);
+    assert_eq!(
+        read(method, old, "1")["result"],
+        json!({
+            "address": address, "exists": false, "balance": "0x0", "nonce": "0x0",
+            "codeHash": null, "storageRoot": null, "blockNumber": "0x1", "blockHash": data(first.hash()),
+        })
+    );
+    let (header, _) = window
+        .read()
+        .unwrap()
+        .resolve_state(BlockSelector::Latest)
+        .unwrap();
+    let (_, prior) = window
+        .read()
+        .unwrap()
+        .resolve_state(BlockSelector::Number(1))
+        .unwrap();
+    let wrong = prior.verify_account(&QUERIED, &[]).unwrap();
+    assert!(
+        AccountField::Summary
+            .render(QUERIED, &header, &wrong)
+            .is_err()
+    );
+
+    // The fixture still supplies the previous funded proof at a new, different root.
+    let third = fixture_advance(&mut window.write().unwrap(), [9; 32]);
+    pool.set_head_claim(&third).unwrap();
+    let refused = read(method, latest, "1");
+    assert_eq!(refused["error"]["code"], -32000);
+    assert!(refused.get("result").is_none());
+    *authority = window.into_inner().unwrap().take_authority();
 }

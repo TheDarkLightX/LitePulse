@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added for 0.3
+
+- Choose [execution privacy](crates/litepulse/README.md#execution-privacy)
+  at startup and see the policy on the dashboard. Tor and strict require
+  a local SOCKS5 proxy. Strict adds account cover reads and disables relay.
+
+- Look up an address or transaction hash on the local dashboard. Account
+  balances and nonces share a verified block. Receipt results distinguish
+  an unavailable outcome from a failed transaction.
+- Read the same account snapshot via [`litepulse_getAccount`](crates/litepulse/README.md#account-lookup)
+  on the public JSON-RPC listener.
+
+### Performance
+
+- Reuse verified bytecode analysis within calls and gas estimates. Skip
+  unnecessary account lookups on warm storage reads.
+- Reuse log filter bloom keys across blocks, move log arrays into receipt
+  replies and encode hexadecimal data directly into prefixed strings.
+- Borrow common JSON-RPC fields and cap batch scratch space at 100 entries.
+
 ### Security
 
 - Update `ecdsa` to 0.17.1 and `serde` to 1.0.230. Their publishers

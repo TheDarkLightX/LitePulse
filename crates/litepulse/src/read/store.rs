@@ -232,20 +232,21 @@ impl Store {
         root: Digest,
         address: Address,
     ) -> Option<Digest> {
+        // The arena inserts snapshots in digest order. Pick the first
+        // eligible account before checking the content cache, so a cached
+        // prediction never causes a second, different speculative request.
         self.arena
             .snapshots
             .iter()
-            .filter_map(|(prior, snapshot)| {
+            .find_map(|(prior, snapshot)| {
                 if *prior == root {
                     return None;
                 }
                 let Value::Account(account) = snapshot.get(&Key::Account(address))? else {
                     return None;
                 };
-                Some((*prior, account.value().as_ref()?.code_hash))
+                Some(account.value().as_ref()?.code_hash)
             })
-            .min_by_key(|(prior, _)| *prior)
-            .map(|(_, code_hash)| code_hash)
             .filter(|hash| {
                 self.code
                     .as_ref()
@@ -438,6 +439,50 @@ mod tests {
         fn uniquely_owned(&mut self) -> bool {
             Arc::get_mut(self).is_some()
         }
+    }
+
+    #[test]
+    fn prediction_uses_the_first_other_root_even_when_its_code_is_cached() {
+        use crate::read::{Keccak, proof::fixture_singleton_leaf};
+        use litepulse_verify::trie::{EMPTY_TRIE, Hasher};
+
+        let address = [4; 20];
+        let mut store = Store::new(
+            NonZeroUsize::new(8).unwrap(),
+            Some(crate::limits::CODE_BYTES),
+        );
+        let (_, empty) = crate::head::fixture_state_root(Keccak.hash(EMPTY_TRIE));
+        let absent = empty.verify_account(&address, &[]).unwrap();
+        store.admit_account(address, Arc::new(absent)).unwrap();
+        assert_eq!(store.uncached_prior_code_hash([0; 32], address), None);
+
+        let mut candidates = [[0x60, 0x01], [0x60, 0x02]].map(|bytes| {
+            let hash = Keccak.hash(&bytes);
+            let mut slim = vec![0xe4, 0x80, 0x80, 0x80, 0xa0];
+            slim.extend_from_slice(&hash);
+            let leaf = fixture_singleton_leaf(address, &slim);
+            let (_, root) = crate::head::fixture_state_root(Keccak.hash(&leaf));
+            let account = root.verify_account(&address, &[&leaf]).unwrap();
+            let code = CheckedCode::verify(&root, &account, &bytes).unwrap();
+            (root.digest(), hash, Arc::new(account), code)
+        });
+        candidates.sort_by_key(|(root, ..)| *root);
+        let [(first, hash, one, code), (second, other, two, _)] = candidates;
+        store.admit_account(address, two).unwrap();
+        store.admit_account(address, one).unwrap();
+
+        assert_eq!(store.uncached_prior_code_hash(first, address), Some(other));
+        assert_eq!(store.uncached_prior_code_hash(second, address), Some(hash));
+        assert_eq!(
+            store.uncached_prior_code_hash(empty.digest(), address),
+            Some(hash)
+        );
+        store.retain_code(code);
+        assert_eq!(
+            store.uncached_prior_code_hash(empty.digest(), address),
+            None
+        );
+        assert_eq!(store.uncached_prior_code_hash(first, address), Some(other));
     }
 
     #[test]

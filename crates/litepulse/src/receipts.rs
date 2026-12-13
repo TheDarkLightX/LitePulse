@@ -15,11 +15,11 @@ use litepulse_wire::{
     session::EthVersion,
 };
 use revm::primitives::U256;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     head::Header,
-    history::{HeaderFields, VerifiedBody},
+    history::{HeaderFields, VerifiedBody, data, object_fields, quantity},
     peers::{PeerPool, PoolError, Requester, WaveCounts},
     read::Keccak,
     transaction::{Transaction, TxError},
@@ -256,32 +256,37 @@ fn receipt_json(
         base_fee,
     } = location;
     let to = transaction.to();
-    let mut fields = json!({
-        "blockHash": data_hex(&header.hash()),
-        "blockNumber": format!("0x{:x}", header.number()),
-        "transactionHash": data_hex(&hash),
-        "transactionIndex": format!("0x{index:x}"),
-        "from": data_hex(&sender),
-        "to": to.map(|address| data_hex(&address)),
-        "contractAddress": to.is_none().then(|| data_hex(&created_address(sender, transaction.nonce()))),
-        "gasUsed": format!("0x{:x}", receipt.gas_used),
-        "cumulativeGasUsed": format!("0x{:x}", receipt.cumulative_gas),
-        "logs": receipt.logs,
-        "logsBloom": data_hex(receipt.bloom),
-        "type": format!("0x{:x}", receipt.kind),
-        "effectiveGasPrice": format!("0x{:x}", transaction.effective_gas_price(base_fee)),
-    });
-    if let Some(fields) = fields.as_object_mut() {
-        match receipt.outcome {
-            Outcome::Status(status) => {
-                fields.insert("status".into(), json!(if status { "0x1" } else { "0x0" }));
-            }
-            Outcome::PostState(root) => {
-                fields.insert("root".into(), json!(data_hex(&root)));
-            }
-        }
-    }
-    fields
+    let outcome = match receipt.outcome {
+        Outcome::Status(status) => ("status", quantity(u8::from(status))),
+        Outcome::PostState(root) => ("root", data(root)),
+    };
+    // Move the complete log array into the result. Serializing it through
+    // json! would recursively copy each log, including its payload and topics.
+    Value::Object(object_fields([
+        ("blockHash", data(header.hash())),
+        ("blockNumber", quantity(header.number())),
+        ("transactionHash", data(hash)),
+        ("transactionIndex", quantity(index)),
+        ("from", data(sender)),
+        ("to", to.map_or(Value::Null, data)),
+        (
+            "contractAddress",
+            match to {
+                Some(_) => Value::Null,
+                None => data(created_address(sender, transaction.nonce())),
+            },
+        ),
+        ("gasUsed", quantity(receipt.gas_used)),
+        ("cumulativeGasUsed", quantity(receipt.cumulative_gas)),
+        ("logs", Value::Array(receipt.logs)),
+        ("logsBloom", data(receipt.bloom)),
+        ("type", quantity(receipt.kind)),
+        (
+            "effectiveGasPrice",
+            quantity(transaction.effective_gas_price(base_fee)),
+        ),
+        outcome,
+    ]))
 }
 
 pub fn fetch(
@@ -449,24 +454,20 @@ fn log_json(
     log_index: u64,
     address: &[u8; 20],
     topics: impl Iterator<Item = Digest>,
-    data: &[u8],
+    payload: &[u8],
 ) -> Value {
-    json!({
-        "address": data_hex(address),
-        "topics": topics.map(|topic| data_hex(&topic)).collect::<Vec<_>>(),
-        "data": data_hex(data),
-        "blockHash": data_hex(&header.hash()),
-        "blockNumber": format!("0x{:x}", header.number()),
-        "blockTimestamp": format!("0x{:x}", header.timestamp()),
-        "transactionHash": data_hex(&hash),
-        "transactionIndex": format!("0x{index:x}"),
-        "logIndex": format!("0x{log_index:x}"),
-        "removed": false,
-    })
-}
-
-fn data_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
+    Value::Object(object_fields([
+        ("address", data(address)),
+        ("topics", Value::Array(topics.map(data).collect())),
+        ("data", data(payload)),
+        ("blockHash", data(header.hash())),
+        ("blockNumber", quantity(header.number())),
+        ("blockTimestamp", quantity(header.timestamp())),
+        ("transactionHash", data(hash)),
+        ("transactionIndex", quantity(index)),
+        ("logIndex", quantity(log_index)),
+        ("removed", Value::Bool(false)),
+    ]))
 }
 
 fn created_address(sender: [u8; 20], nonce: u64) -> [u8; 20] {
@@ -482,7 +483,7 @@ fn created_address(sender: [u8; 20], nonce: u64) -> [u8; 20] {
     output
 }
 
-fn bloom_bits(digest: &Digest) -> impl Iterator<Item = (usize, u8)> {
+fn bloom_bits(digest: &[u8]) -> impl Iterator<Item = (usize, u8)> {
     digest
         .chunks_exact(2)
         .take(BLOOM_POSITIONS)
@@ -500,9 +501,22 @@ fn add_bloom(bloom: &mut [u8; BLOOM_BYTES], value: &[u8]) {
     }
 }
 
+/// Only the first three pairs of digest bytes participate in a bloom check.
+pub(crate) struct BloomKey([u8; 2 * BLOOM_POSITIONS]);
+
+impl BloomKey {
+    pub(crate) fn new(value: &[u8]) -> Self {
+        let digest = Keccak.hash(value);
+        Self(std::array::from_fn(|i| digest[i]))
+    }
+
+    pub(crate) fn matches(&self, bloom: &[u8; BLOOM_BYTES]) -> bool {
+        bloom_bits(&self.0).all(|(byte, bit)| bloom[byte] & bit != 0)
+    }
+}
+
 pub fn bloom_has(bloom: &[u8; BLOOM_BYTES], value: &[u8]) -> bool {
-    bloom_bits(&Keccak.hash(value))
-        .all(|(byte, bit)| bloom.get(byte).is_some_and(|byte| byte & bit != 0))
+    BloomKey::new(value).matches(bloom)
 }
 
 #[cfg(test)]
@@ -548,6 +562,50 @@ mod tests {
             Err(Error::Shape)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn allocations_and_wire_format_for_one_log() {
+        let body = crate::history::empty_body_fixture();
+        let header = body.header();
+        let payload = [0x00, 0x0a, 0xbe, 0xff];
+        let render = || {
+            log_json(
+                header,
+                [3; 32],
+                15,
+                16,
+                &[1; 20],
+                [[2; 32]].into_iter(),
+                &payload,
+            )
+        };
+        // Previous projection, including its temporary strings and topic array.
+        let old_hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+        let reference = || {
+            serde_json::json!({
+                "address": old_hex(&[1; 20]),
+                "topics": [old_hex(&[2; 32])],
+                "data": old_hex(&payload),
+                "blockHash": format!("0x{}", hex::encode(header.hash())),
+                "blockNumber": format!("0x{:x}", header.number()),
+                "blockTimestamp": format!("0x{:x}", header.timestamp()),
+                "transactionHash": old_hex(&[3; 32]),
+                "transactionIndex": format!("0x{:x}", 15), "logIndex": format!("0x{:x}", 16), "removed": false
+            })
+        };
+        assert_eq!(render(), reference());
+        #[cfg(feature = "alloc-profile")]
+        {
+            let before = allocation_counter::measure(|| drop(std::hint::black_box(reference())));
+            let after = allocation_counter::measure(|| drop(std::hint::black_box(render())));
+            eprintln!(
+                "One log: {} -> {} allocations, {} -> {} allocated bytes",
+                before.count_total, after.count_total, before.bytes_total, after.bytes_total
+            );
+            assert!(after.count_total < before.count_total);
+            assert!(after.bytes_total < before.bytes_total);
+        }
     }
 
     #[test]
