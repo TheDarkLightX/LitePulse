@@ -4,15 +4,14 @@
 usage() {
   cat << 'EOF'
 Installs LitePulse and a local lighthouse-pulse consensus client as two
-background services on Linux with systemd, then waits until LitePulse answers
-a verified balance read.
+services on Linux with systemd. Continuous writes can wear an SSD. Choose
+manual, once or auto at the prompt. A missing answer installs stopped.
 
   curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh
   curl -fsSL https://raw.githubusercontent.com/TheDarkLightX/LitePulse/main/deploy/install.sh | sh -s -- OPTIONS
 
-Run as root, the services are system services that start at boot. Run as
-another user, they are that user's services, which start at login, or at
-boot once lingering is on (the install turns it on where it is allowed).
+Run as root for system services or as another user for user services.
+Automatic startup is opt-in on each install, including upgrades.
 
 Options:
   -h, --help       print this text and exit, before any check or download
@@ -21,7 +20,10 @@ Options:
   --lighthouse-archive FILE
                    use a lighthouse-pulse portable archive already on this
                    machine; it must match the checksum in this installer
-  --no-wait        return once the services are started
+  --manual         install stopped and disable automatic startup
+  --start-once     run now in the background without automatic startup
+  --autostart      run now and at boot or login (requests user lingering)
+  --no-wait        skip waiting for a verified read when starting
   --dry-run        download and check both archives, print the two unit
                    files the install would write, and exit without binding
                    ports, installing or starting services
@@ -64,6 +66,7 @@ archive=""
 lighthouse_local=""
 wait=yes
 dry_run=no
+startup=""
 # Check option names and arity before doing any archive work. Rust checks
 # the service values against the effective install record.
 want=""
@@ -92,6 +95,10 @@ for arg in "$@"; do
       lighthouse_local=${arg#--lighthouse-archive=}
       [ -n "$lighthouse_local" ] || fail "--lighthouse-archive needs a file. Supply the portable archive." ;;
     -h | --help) usage && exit 0 ;;
+    --manual | --start-once | --autostart)
+      [ -z "$startup" ] || fail "choose only one of --manual, --start-once or --autostart"
+      startup=$arg
+      set -- "$@" "$arg" ;;
     --no-wait) wait=no ;;
     --dry-run) dry_run=yes && set -- "$@" "$arg" ;;
     *) fail "$arg is not an install option. Run the installer with --help." ;;
@@ -197,6 +204,12 @@ esac
 # larger consensus archive. It needs no consensus executable.
 "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@" --dry-run > /dev/null
 
+# An old executable always enables both units, even with no terminal. Never
+# let an older downloaded release silently opt a user into that behaviour.
+if [ "$dry_run" = no ] && ! "$litepulse" service --help | grep -q -- '--manual'; then
+  fail "This archive predates startup consent and the write guard. Use --archive with a build that supports --manual. Nothing was installed."
+fi
+
 lighthouse_archive=lighthouse-$LIGHTHOUSE_VERSION-$arch-unknown-linux-gnu-portable.tar.gz
 if [ -n "$lighthouse_local" ]; then
   [ -f "$lighthouse_local" ] ||
@@ -217,29 +230,14 @@ tar -xzf "$work/$lighthouse_archive" -C "$work/lighthouse" ||
   fail "The portable archive needs an executable named lighthouse at its top level. Use the portable archive for this architecture."
 echo "Downloaded and checked both archives $(($(date +%s) - started)) s after the start"
 
-"$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@"
-# A dry run installed nothing, so there is nothing to wait for.
-[ "$dry_run" = no ] || exit 0
-
-if [ "$(id -u)" = 0 ]; then
-  installed=/usr/local/bin/litepulse
-else
-  installed=$HOME/.local/bin/litepulse
+# The service command owns startup and the wait. A stopped install never waits.
+if [ "$wait" = yes ] && [ "$dry_run" = no ]; then
+  set -- "$@" --wait
+  [ -z "$WAIT" ] || set -- "$@" "$WAIT"
 fi
-if [ "$wait" = no ]; then
-  echo "Started in $(($(date +%s) - started)) s. Check with: $installed service status"
-  exit 0
-fi
-if [ -n "$WAIT" ]; then
-  echo "Waiting up to $WAIT s for a verified answer"
+# curl | sh supplies script bytes on stdin. Only a terminal may supply consent.
+if [ -z "$startup" ] && [ "$dry_run" = no ] && [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
+  "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@" </dev/tty
 else
-  echo "Waiting for a verified answer; Ctrl-C ends the wait, and the services keep running"
-fi
-# $WAIT is empty or digits (checked above); unquoted, it adds nothing or one argument.
-# shellcheck disable=SC2086
-if "$installed" service status --wait $WAIT; then
-  echo "LitePulse answered a verified read $(($(date +%s) - started)) s after the install started."
-else
-  echo "Not verified yet after $(($(date +%s) - started)) s. The services keep trying; check with: $installed service status" >&2
-  exit 1
+  "$litepulse" service install --lighthouse "$work/lighthouse/lighthouse" "$@" </dev/null
 fi

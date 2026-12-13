@@ -315,10 +315,12 @@
         <li>
           <h3>Install</h3>
           <p>For prerequisites and a walkthrough, <a href="https://github.com/TheDarkLightX/LitePulse/blob/main/crates/litepulse/QUICKSTART.md">read the quick start</a>.</p>
-          <p>On Linux with systemd, one command installs LitePulse and lighthouse-pulse as services and waits until
-            LitePulse answers a balance read it has verified. Run it as root for system services, or as yourself for
-            user services. To see the plan without installing, end the command with <code>sh -s -- --dry-run</code>
-            instead of <code>sh</code>.</p>
+          <p><strong>Continuous writes can wear an SSD.</strong> Check the
+            <a href="https://github.com/TheDarkLightX/LitePulse/issues/54">disk write report</a> before leaving
+            the node running. Older releases enable background startup automatically. The updated installer
+            requires a compatible build and asks whether to leave the node stopped, start once or start
+            automatically. Choose <code>once</code> for a single session. Stop it with
+            <code>litepulse service stop</code>.</p>
           <div class="install small">
             <div class="install-head">
               <span class="label">Linux with systemd</span>

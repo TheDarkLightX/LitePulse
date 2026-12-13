@@ -47,9 +47,12 @@ function Wait-Docker {
 
 function Ensure-Stack {
     $running = docker compose ps --status running --services 2>$null
-    if (-not ($running -contains "execution") -or -not (($running -contains "lighthouse") -or ($running -contains "prysm"))) {
-        Write-Log "Stack not running, starting it (DATA_DIR=$DataDir)..."
-        docker compose up -d *> $null
+    if (-not ($running -contains "prysm")) {
+        docker compose exec -T lighthouse sh -c 'test ! -e /blockchain/consensus/lighthouse/litepulse-storage-stop' *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "FAIL: Lighthouse stopped or reached a storage limit. Check docker compose logs lighthouse."
+            exit 1
+        }
     }
     for ($i = 0; $i -lt 90; $i++) {
         docker compose exec -T execution litecheck health *> $null
@@ -78,6 +81,18 @@ if ((Test-Path $stateFile) -and -not $Fresh) {
 }
 $target = [double]$state.targetHours * 3600
 $maxGap = [double]$state.intervalMin * 60 * 2 + 120
+
+# Apply the guard to existing containers too, without enabling autostart.
+if (-not $env:LH_WRITE_BUDGET_MB) {
+    $config = Get-Content (Join-Path $Root ".env") -Raw
+    $env:LH_WRITE_BUDGET_MB = ([regex]::Match($config, "(?m)^LH_WRITE_BUDGET_MB=(.*)$").Groups[1].Value).Trim()
+}
+if (-not $env:LH_WRITE_BUDGET_MB -or $env:LH_WRITE_BUDGET_MB -eq "0") { $env:LH_WRITE_BUDGET_MB = "8192" }
+$env:LITEPULSE_RESTART = "no"
+Write-Log "Lighthouse RPC write limit per launcher: $env:LH_WRITE_BUDGET_MB MiB"
+Wait-Docker
+docker compose up -d
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
 while ($true) {
     Wait-Docker

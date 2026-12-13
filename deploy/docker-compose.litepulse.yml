@@ -17,6 +17,6 @@ services:
       - "127.0.0.1:8546:8546"
     volumes:
       - litepulse-data:/var/lib/litepulse
-    restart: on-failure
+    restart: "${LITEPULSE_RESTART:-no}"
     # Two application shutdown windows, one to drain and one to reap.
     stop_grace_period: 20s

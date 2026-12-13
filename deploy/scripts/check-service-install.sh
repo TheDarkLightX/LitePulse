@@ -55,7 +55,7 @@ install_from_empty() {
   local start took output
   output=$(mktemp)
   start=$(date +%s.%N)
-  "$@" "$installer" --archive "$archive" "${extra[@]}" | tee "$output"
+  "$@" "$installer" --autostart --archive "$archive" "${extra[@]}" | tee "$output"
   took=$(since "$start")
   cd /
   rmdir "$empty" || fail "the installer left files in the folder it was run from"

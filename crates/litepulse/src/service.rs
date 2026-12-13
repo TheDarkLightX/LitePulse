@@ -1,9 +1,9 @@
 //! `litepulse service`: run LitePulse and a local lighthouse-pulse consensus
 //! client as two background services under systemd.
 //!
-//! Run as root, the commands manage system units that start at boot and run as
+//! Run as root, the commands manage system units running as
 //! the `litepulse` account. Run as another user, they manage that user's units,
-//! which start at login, or at boot once lingering is enabled.
+//! which can start at login or boot. Automatic startup requires explicit consent.
 
 use std::{
     collections::BTreeMap,
@@ -11,7 +11,7 @@ use std::{
     error::Error,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -41,8 +41,7 @@ const UNITS: [&str; 2] = [LITEPULSE_UNIT, LIGHTHOUSE_UNIT];
 const MARKER: &str =
     "# Written by `litepulse service install`; `litepulse service uninstall` removes it.";
 
-/// The Compose stack's lighthouse launcher. It bounds the database by
-/// re-checkpointing and restarts lighthouse on the peers it last held.
+/// The same launcher and storage probe as Compose. The database survives restarts.
 const LAUNCHER: &str = include_str!("../../../deploy/consensus/lighthouse-run.sh");
 
 /// lighthouse-pulse's `--version` output contains this; upstream Lighthouse
@@ -59,12 +58,11 @@ const P2P_PORT: u16 = 9000;
 
 /// The lighthouse settings of the Compose stack (deploy/docker-compose.yml,
 /// service `lighthouse`), so the local consensus client runs as it does there:
-/// every start begins from a fresh checkpoint sync, the database is
-/// re-checkpointed when it outgrows 2,000 MB (checked every 300 seconds), it
+/// it stops at the 2,000 MiB database threshold (checked every 300 seconds),
 /// keeps 50 target peers, and it skips the deposit contract, which only
 /// validators need.
 const COMPOSE_LIGHTHOUSE: [(&str, &str); 5] = [
-    ("LH_FRESH_START", "true"),
+    ("LH_MODE", "rpc"),
     ("LH_DB_BUDGET_MB", "2000"),
     ("LH_CHECK_SECONDS", "300"),
     ("CL_TARGET_PEERS", "50"),
@@ -86,8 +84,13 @@ Commands:
   install [--lighthouse FILE] [--network NAME] [--listen IP:PORT]
           [--engine-port PORT] [--beacon-port PORT] [--p2p-port PORT] [--dry-run]
           [--wait [SECONDS]]
-      Install LitePulse and lighthouse-pulse as two services that start at boot
-      (root) or at login (other users), restart on failure, and start now.
+          [--manual | --start-once | --autostart]
+      Install both services. Choose at the prompt or pass one of these flags.
+      --manual leaves both stopped and disabled (default without a terminal).
+      --start-once starts both now without enabling future starts.
+      --autostart starts both now and at boot or login. For user installs,
+      this also tries to enable lingering, which affects all user services.
+      Only a running install waits for a verified read. Upgrades ask again.
       A fresh install needs --lighthouse. An upgrade keeps the data and uses
       the installed lighthouse when --lighthouse is omitted. Use a loopback
       --listen and distinct nonzero TCP ports. Leave the UDP port after
@@ -485,6 +488,8 @@ fn lighthouse_unit(layout: &Layout, record: &Record) -> Result<String, Box<dyn E
         "ExecStart=/bin/sh {}\n\
          # The launcher restarts lighthouse itself; systemd restarts the launcher.\n\
          Restart=on-failure\n\
+         # A storage stop needs operator action. Never restart through a limit.\n\
+         RestartPreventExitStatus=78\n\
          # The Compose stack's stop_grace_period for lighthouse.\n\
          TimeoutStopSec={LIGHTHOUSE_STOP}\n",
         word(&layout.launcher())?,
@@ -493,9 +498,80 @@ fn lighthouse_unit(layout: &Layout, record: &Record) -> Result<String, Box<dyn E
     Ok(text)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Startup {
+    Manual,
+    Once,
+    Auto,
+}
+
+impl Startup {
+    fn from_answer(answer: &str) -> Self {
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "once" => Self::Once,
+            "auto" => Self::Auto,
+            _ => Self::Manual,
+        }
+    }
+
+    fn choose(layout: &Layout, requested: Option<Self>) -> Self {
+        let data = layout.data.join("lighthouse/beacon");
+        let kind = Command::new("/bin/sh")
+            .args([
+                "-c",
+                include_str!("../../../deploy/scripts/storage-kind.sh"),
+                "storage-kind",
+            ])
+            .arg(&data)
+            .output()
+            .ok()
+            .filter(|output| output.status.success() && !output.stdout.is_empty())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_else(|| "unknown (may be SSD)".into());
+        eprintln!("Lighthouse data at {} on {kind} storage.", data.display());
+        eprintln!("Continuous writes can wear out an SSD even when the database stays small.");
+        eprintln!(
+            "An earlier 1,000 MiB Docker test wrote 434 GB in 47.6 hours. Your rate may differ."
+        );
+        if let Some(mode) = requested {
+            return mode;
+        }
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Self::Manual;
+        }
+        eprintln!("manual = install stopped (also stops and disables an existing install)");
+        eprintln!("once = run in the background until stopped or rebooted");
+        eprintln!("auto = run now and automatically at boot or login");
+        if layout.scope == Scope::User {
+            eprintln!("Auto also requests lingering, so other user services can run after logout.");
+        }
+        eprint!("Type manual, once or auto [manual] ");
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return Self::Manual;
+        }
+        Self::from_answer(&answer)
+    }
+
+    fn apply(self, layout: &Layout) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Auto => run(layout.systemctl().args(["enable", "--now"]).args(UNITS)),
+            Self::Manual | Self::Once => {
+                // Remove old enablement on upgrades as well as stopping any old process.
+                run(layout.systemctl().args(["disable", "--now"]).args(UNITS))?;
+                if self == Self::Once {
+                    run(layout.systemctl().arg("start").args(UNITS))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct InstallOptions {
     lighthouse: Option<PathBuf>,
     record: Record,
+    startup: Option<Startup>,
     dry_run: bool,
     wait: Option<WaitLimit>,
 }
@@ -505,6 +581,7 @@ struct InstallOptions {
 struct Plan {
     lighthouse: PathBuf,
     record: Record,
+    startup: Option<Startup>,
     dry_run: bool,
     wait: Option<WaitLimit>,
     /// Whether an earlier install left its record: an upgrade, or an install
@@ -531,6 +608,7 @@ fn plan(layout: &Layout, args: &[String]) -> Result<Plan, Box<dyn Error>> {
     Ok(Plan {
         lighthouse,
         record: options.record,
+        startup: options.startup,
         dry_run: options.dry_run,
         wait: options.wait,
         upgrade,
@@ -545,12 +623,24 @@ fn install_options(
     let mut options = InstallOptions {
         lighthouse: None,
         record: previous.unwrap_or_default(),
+        startup: None,
         dry_run: false,
         wait: None,
     };
     let mut args = args.iter().peekable();
     while let Some(name) = args.next() {
         match name.as_str() {
+            "--manual" | "--start-once" | "--autostart" => {
+                if options.startup.is_some() {
+                    return Err("choose only one of --manual, --start-once or --autostart".into());
+                }
+                options.startup = Some(match name.as_str() {
+                    "--autostart" => Startup::Auto,
+                    "--start-once" => Startup::Once,
+                    _ => Startup::Manual,
+                });
+                continue;
+            }
             "--dry-run" => {
                 options.dry_run = true;
                 continue;
@@ -599,6 +689,7 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let Plan {
         lighthouse,
         mut record,
+        startup,
         dry_run,
         wait,
         upgrade,
@@ -650,6 +741,7 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
             .into());
         }
     }
+    let startup = Startup::choose(&layout, startup);
     if upgrade {
         // Stop the running services so their ports and programs are free.
         let _ = layout.systemctl().arg("stop").args(UNITS).status();
@@ -706,19 +798,34 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         format!("{:#}\n", record.json()).as_bytes(),
         0o644,
     )?;
-    let lingering = layout.scope == Scope::User && linger();
     run(layout.systemctl().arg("daemon-reload"))?;
-    run(layout.systemctl().args(["enable", "--now"]).args(UNITS))?;
+    startup.apply(&layout)?;
+    if startup == Startup::Manual {
+        println!(
+            "Installed stopped. Automatic startup is off. Start with {} service start",
+            layout.executable.display()
+        );
+        return Ok(0);
+    }
+    let lingering = startup == Startup::Auto && layout.scope == Scope::User && linger();
 
     let params = record.network.params();
     println!("LitePulse and lighthouse-pulse are running as background services.");
-    match (layout.scope, lingering) {
-        (Scope::System, _) => println!("They start at boot."),
-        (Scope::User, true) => println!("They start at boot (lingering is on for this user)."),
-        (Scope::User, false) => println!(
-            "They start when you log in. To start them at boot, run: sudo loginctl enable-linger {}",
-            env::var("USER").unwrap_or_else(|_| "$USER".into())
-        ),
+    println!(
+        "Stop both with {} service stop",
+        layout.executable.display()
+    );
+    if startup == Startup::Once {
+        println!("Automatic startup is off.");
+    } else {
+        match (layout.scope, lingering) {
+            (Scope::System, _) => println!("They start at boot."),
+            (Scope::User, true) => println!("They start at boot (lingering is on for this user)."),
+            (Scope::User, false) => println!(
+                "They start when you log in. To start them at boot, run: sudo loginctl enable-linger {}",
+                env::var("USER").unwrap_or_else(|_| "$USER".into())
+            ),
+        }
     }
     println!(
         "\nRPC endpoint: http://{0}\nDashboard:    http://{0}/dashboard\n\
@@ -1409,7 +1516,9 @@ mod tests {
         let compose = include_str!("../../../deploy/docker-compose.yml");
         for (name, value) in COMPOSE_LIGHTHOUSE {
             // Compose's `${NAME-value}` keeps an empty setting; `${NAME:-value}` does not.
-            let default = if name == "LIGHTHOUSE_EXTRA_FLAGS" {
+            let default = if name == "LH_MODE" {
+                format!("{name}: ${{PULSELITE_MODE:-{value}}}")
+            } else if name == "LIGHTHOUSE_EXTRA_FLAGS" {
                 format!("{name}: ${{{name}-{value}}}")
             } else {
                 format!("{name}: ${{{name}:-{value}}}")
@@ -1605,6 +1714,32 @@ mod tests {
             .unwrap();
         assert!(compose.contains(&format!("${{LIGHTHOUSE_PULSE_VERSION:-{lighthouse}}}")));
         assert!(installer.contains("\"$litepulse\" service install --lighthouse"));
+    }
+
+    #[test]
+    fn only_explicit_choices_permit_background_startup() {
+        for answer in ["", "  ", "y", "no", "automatic", "auto please"] {
+            assert_eq!(Startup::from_answer(answer), Startup::Manual);
+        }
+        assert_eq!(Startup::from_answer("ONCE\n"), Startup::Once);
+        assert_eq!(Startup::from_answer("auto"), Startup::Auto);
+        assert!(
+            install_options(&[], Some(Record::default()))
+                .unwrap()
+                .startup
+                .is_none()
+        );
+        for (flag, mode) in [
+            ("--manual", Startup::Manual),
+            ("--start-once", Startup::Once),
+            ("--autostart", Startup::Auto),
+        ] {
+            assert_eq!(
+                install_options(&[flag.to_owned()], None).unwrap().startup,
+                Some(mode)
+            );
+            assert!(install_options(&[flag.to_owned(), "--autostart".to_owned()], None).is_err());
+        }
     }
 
     #[test]
